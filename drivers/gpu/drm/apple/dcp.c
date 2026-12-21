@@ -918,6 +918,27 @@ static bool t8103_ext_idle;
 module_param(t8103_ext_idle, bool, 0444);
 MODULE_PARM_DESC(t8103_ext_idle, "Power off idle T8103 firmware-13.5 external display");
 
+/*
+ * T8103 (M1) internal DCP on 13.5 firmware uses the same retaining-context
+ * stop/wake sequence (A500 + RTKit idle + T8020 DART save/restore + PMGR DISP0
+ * domain power-off). Keep runtime DPMS-off power-down opt-in until verified on
+ * bare-metal J313/J293 hardware.
+ */
+static bool t8103_dpms_idle;
+module_param(t8103_dpms_idle, bool, 0444);
+MODULE_PARM_DESC(t8103_dpms_idle, "Power off T8103 firmware-13.5 internal display on DPMS off");
+
+/*
+ * T8142 (M5) on firmware 27 uses the default V27 method table (including A352
+ * runtime-property negotiation and SwapIdleBuffer replay). Keep static-frame
+ * idle caching opt-in until verified on bare-metal J813/J815 hardware;
+ * firmware refusal latches v27_idle_unavailable cleanly.
+ */
+static bool t8142_idle_cache;
+module_param(t8142_idle_cache, bool, 0444);
+MODULE_PARM_DESC(t8142_idle_cache,
+		 "Enable static-frame idle caching on T8142 firmware-27 internal panel");
+
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
 static struct platform_driver apple_platform_driver;
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
@@ -927,6 +948,9 @@ static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp);
 static bool dcp_t8103_ext_idle_supported(struct apple_dcp *dcp);
 static int dcp_t8103_ext_idle_off(struct apple_dcp *dcp);
 static int dcp_t8103_ext_idle_wake(struct apple_dcp *dcp);
+static bool dcp_t8103_dpms_idle_supported(struct apple_dcp *dcp);
+static int dcp_t8103_dpms_idle_off(struct apple_dcp *dcp);
+static int dcp_t8103_dpms_idle_wake(struct apple_dcp *dcp);
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp);
 static void dcp_ext_idle_off_work(struct work_struct *work);
 static void dcp_ext_idle_open(struct apple_dcp *dcp);
@@ -7909,6 +7933,14 @@ int dcp_poweron(struct platform_device *pdev)
 	}
 
 	dcp_clamshell_crtc(dcp, true);
+	if (dcp->t8103_dpms_stopped) {
+		ret = dcp_t8103_dpms_idle_wake(dcp);
+		if (ret) {
+			dcp_fabric_pmp_crtc_off(dcp, false);
+			dcp_ext_release(dcp);
+			return ret;
+		}
+	}
 	if (dcp_uses_soft_dpms(dcp)) {
 		dcp_dpms_power_on(dcp);
 		if ((dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
@@ -8362,6 +8394,8 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	stop_confirmed = _dcp_poweroff(dcp, false);
+	if (dcp->t8103_dpms_idle && stop_confirmed)
+		dcp_t8103_dpms_idle_off(dcp);
 
 	if (dcp_is_typec_output(dcp)) {
 		ret = 0;
@@ -10491,6 +10525,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);
 	dcp->t8103_ext_idle = t8103_ext_idle && dcp_t8103_ext_idle_supported(dcp);
+	dcp->t8103_dpms_idle = t8103_dpms_idle && dcp_t8103_dpms_idle_supported(dcp);
 	/* After a warm restart its log counters need echoing, or it refuses its next idle. */
 	if (dcp->hw.s2r || dcp->hw.s2r_ext || dcp->ext272 || dcp->t6041_ext_idle)
 		apple_rtkit_set_oslog_echo(dcp->rtk, true);
@@ -11581,6 +11616,23 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
+static void dcp_t8142_apply_v27_quirks(struct apple_dcp *dcp,
+				       enum dcp_firmware_version fw_compat,
+				       bool is_t8142)
+{
+	/*
+	 * T8142 on firmware 27 runs as the T6050's firmware-27 instance, with
+	 * the default method profile: with H17G every swap fails with status 4.
+	 * Static-frame idle caching (SwapIdleBuffer via A352) is opt-in via
+	 * t8142_idle_cache until bare-metal J813/J815 confirmation.
+	 */
+	if (fw_compat != DCP_FIRMWARE_V_27_0 || !is_t8142)
+		return;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	if (READ_ONCE(t8142_idle_cache))
+		dcp->hw.v27_idle_cache = true;
+}
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -11785,13 +11837,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	 */
 	if (dcp->hw.v27_early_stop && fw_compat != DCP_FIRMWARE_V_27_0)
 		dcp->hw.s2r_layout = NULL;
-	/*
-	 * T8142 on firmware 27 runs as the T6050's firmware-27 instance, with
-	 * the default method profile: with H17G every swap fails with status 4.
-	 */
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8142-dcp"))
-		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp_t8142_apply_v27_quirks(dcp, fw_compat,
+				   of_device_is_compatible(dev->of_node, "apple,t8142-dcp"));
 	/*
 	 * The T8122 external processor on firmware 27: the boot loader leaves
 	 * it unpowered (its DISPEXT domains are off at handoff), so Linux
@@ -12750,6 +12797,8 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 
 	dcp_ext_idle_close(dcp, dcp && (dcp->t6041_ext_idle || dcp->t8103_ext_idle) &&
 			   !dcp_hibernating());
+	if (dcp && dcp->t8103_dpms_stopped && !dcp_hibernating())
+		dcp_t8103_dpms_idle_wake(dcp);
 
 	/*
 	 * The S4 power-off after the image is on disk: the compositor is
@@ -17157,6 +17206,31 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	ext = dcp_s2r_13_5_is_ext(dcp);
 	t8103 = dcp->hw.s2r_13_5_retaining_context;
 
+	if (t8103 && !ext && READ_ONCE(dcp->t8103_dpms_stopped)) {
+		guard(mutex)(&dcp->s2r_prewarm_lock);
+		if (dcp->t8103_dpms_stopped) {
+			/*
+			 * Already idled, DART streams stopped/saved, and DISP0
+			 * domains powered off by runtime DPMS off: hand off to
+			 * S2R resume without sending A500 or RTKit idle again.
+			 */
+			dcp_s2r_find_darts(dcp);
+			if (!dcp->s2r_dcp_dart) {
+				dev_warn(dcp->dev,
+					 "13.5 S2R: DCP DART unavailable during DPMS handoff\n");
+				dcp_s2r_put_darts(dcp);
+				return -ENODEV;
+			}
+			WRITE_ONCE(dcp->t8103_dpms_stopped, false);
+			dcp->dpms_powered_off = false;
+			dcp->s2r_13_5_stopped = true;
+			device_set_wakeup_path(dcp->dev);
+			dev_info(dcp->dev,
+				 "13.5 S2R: handing off DPMS-stopped T8103 firmware to sleep\n");
+			return 0;
+		}
+	}
+
 	if (t8103) {
 		/*
 		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off and must
@@ -17396,6 +17470,7 @@ static bool dcp_s2r_13_5_t8103_resume(struct apple_dcp *dcp, bool real)
 		WRITE_ONCE(dcp->sleep_cold_stopped, true);
 		return false;
 	}
+	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dev_info(dcp->dev, "13.5 S2R: T8103 firmware restarted%s\n",
 		 real ? "" : " after a refused sleep");
 	return true;
@@ -17519,6 +17594,158 @@ static int dcp_t8103_ext_idle_wake(struct apple_dcp *dcp)
 		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 		return ret;
 	}
+	return 0;
+}
+
+static bool dcp_t8103_dpms_idle_supported(struct apple_dcp *dcp)
+{
+	return dcp->hw.s2r &&
+	       dcp->hw.s2r_layout == &dcp_s2r_t8103 &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       !dcp->external &&
+	       !dcp->hw.external_processor &&
+	       dcp_has_panel(dcp) &&
+	       of_property_present(dcp->dev->of_node, "apple,display-power");
+}
+
+/*
+ * Runtime DPMS-off power-down for T8103 (M1) internal panel on 13.5
+ * firmware: after _dcp_poweroff() blanks the pipe, reuse the verified T8103
+ * retaining-context A500 + RTKit idle + T8020 DART save/stop + PMGR DISP0
+ * domain power-off sequence. Returns 0 on power-off, 1 if skipped or cleanly
+ * rolled back while firmware stays live, or a negative errno.
+ */
+static int dcp_t8103_dpms_idle_off(struct apple_dcp *dcp)
+{
+	void __iomem *ctl;
+	int ret;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	if (!dcp->t8103_dpms_idle || READ_ONCE(dcp->t8103_dpms_idle_unsupported) ||
+	    dcp->t8103_dpms_stopped || READ_ONCE(dcp->crashed) ||
+	    READ_ONCE(dcp->s2r_fw_down) || !dcp->coproc_reg || IS_ERR_OR_NULL(dcp->rtk) ||
+	    system_state > SYSTEM_RUNNING || dcp_hibernating() ||
+	    (pm_suspend_target_state != PM_SUSPEND_ON && pm_suspend_via_firmware()))
+		return 1;
+
+	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	dcp_s2r_find_darts(dcp);
+	if (!dcp->s2r_dcp_dart || !dcp->s2r_disp_dart) {
+		dcp_s2r_put_darts(dcp);
+		return -ENODEV;
+	}
+
+	if (iomfb_wait_channels_idle(dcp, 100)) {
+		dev_dbg(dcp->dev, "DPMS: T8103 firmware calls still in flight before A500\n");
+		dcp_s2r_put_darts(dcp);
+		return -EBUSY;
+	}
+	ret = dcp_s2r_13_5_a500(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "DPMS: T8103 A500 failed: %d\n", ret);
+		dcp_s2r_put_darts(dcp);
+		return ret;
+	}
+	usleep_range(5000, 6000);
+	if (iomfb_wait_channels_idle(dcp, 100)) {
+		dev_warn(dcp->dev, "DPMS: T8103 firmware calls still in flight before idle\n");
+		dcp_s2r_put_darts(dcp);
+		return -EBUSY;
+	}
+	ret = dcp_t8103_ext_idle_rtkit_idle(dcp);
+	if (ret) {
+		bool crashed = READ_ONCE(dcp->crashed) || dcp_s2r_rtkit_crashed(dcp);
+
+		if (!crashed && (readl(ctl) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
+			dcp_s2r_idle_undo(dcp);
+			WRITE_ONCE(dcp->t8103_dpms_idle_unsupported, true);
+			dev_info(dcp->dev,
+				 "DPMS: T8103 internal firmware refused idle (%d), leaving pipe on\n",
+				 ret);
+			dcp_s2r_put_darts(dcp);
+			return 1;
+		}
+		dcp_s2r_put_darts(dcp);
+		return ret;
+	}
+
+	dcp_t8103_ext_idle_rtkit_mailbox_off(dcp);
+	dcp->ch_cmd.depth = 0;
+	dcp->ch_oobcmd.depth = 0;
+	dcp->ch_cb.depth = 0;
+	dcp->ch_oobcb.depth = 0;
+	dcp->ch_async.depth = 0;
+	dcp->ch_oobasync.depth = 0;
+	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	ret = dcp_s2r_stop_streams(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "DPMS: T8103 DART stream stop failed: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		dcp_s2r_put_darts(dcp);
+		return ret;
+	}
+	ret = dcp_s2r_domains_off(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "DPMS: T8103 domain power-off failed: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		dcp_s2r_put_darts(dcp);
+		return ret;
+	}
+	dcp_s2r_put_darts(dcp);
+	dcp->dpms_powered_off = true;
+	WRITE_ONCE(dcp->t8103_dpms_stopped, true);
+	dev_dbg(dcp->dev, "DPMS: T8103 internal display powered off\n");
+	return 0;
+}
+
+static int dcp_t8103_dpms_idle_wake(struct apple_dcp *dcp)
+{
+	void __iomem *ctl;
+	int ret;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	if (!dcp->t8103_dpms_stopped)
+		return 0;
+	if (!dcp->coproc_reg || IS_ERR_OR_NULL(dcp->rtk))
+		return -ENODEV;
+	if (dcp->s2r_start_stuck)
+		return -EIO;
+
+	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	dcp_s2r_find_darts(dcp);
+	if (!dcp->s2r_dcp_dart || !dcp->s2r_disp_dart) {
+		dcp_s2r_put_darts(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		return -ENODEV;
+	}
+
+	dcp_s2r_forget_crash(dcp);
+	ret = dcp_s2r_domains_on(dcp);
+	if (!ret)
+		ret = dcp_s2r_wake_darts(dcp);
+	dcp_s2r_put_darts(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "DPMS: T8103 domain/DART wake failed: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return ret;
+	}
+
+	ret = dcp_s2r_13_5_t8103_rtkit_wake(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "DPMS: T8103 RTKit wake failed: %d\n", ret);
+		dcp_t8103_ext_idle_rtkit_mailbox_off(dcp);
+		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		WRITE_ONCE(dcp->crashed, true);
+		return ret;
+	}
+
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	dcp->dpms_powered_off = false;
+	WRITE_ONCE(dcp->t8103_dpms_stopped, false);
+	dev_dbg(dcp->dev, "DPMS: T8103 internal display woken\n");
 	return 0;
 }
 

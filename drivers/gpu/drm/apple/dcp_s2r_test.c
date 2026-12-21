@@ -1929,6 +1929,226 @@ static void dcp_s2r_poweroff_drains_swaps_and_rejects_late_test(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->iomfb.poweroff_paused));
 }
 
+static void dcp_s2r_t8103_dpms_idle_init_locks(struct apple_dcp *dcp)
+{
+	mutex_init(&dcp->s2r_prewarm_lock);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+}
+
+static void dcp_s2r_t8103_dpms_idle_gate(struct kunit *test)
+{
+	struct property power = { .name = "apple,display-power" };
+	struct device_node node = {
+		.name = "dcp",
+		.full_name = "dcp",
+		.properties = &power,
+	};
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->dev->of_node = &node;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->panel.width_mm = 286;
+	KUNIT_EXPECT_TRUE(test, dcp_t8103_dpms_idle_supported(dcp));
+
+	/* Missing apple,display-power is rejected. */
+	node.properties = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_dpms_idle_supported(dcp));
+	node.properties = &power;
+
+	/* Headless / panel-less configuration is rejected. */
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_dpms_idle_supported(dcp));
+	dcp->panel.width_mm = 286;
+
+	/* External layout / processor is rejected. */
+	dcp->hw.s2r_layout = &dcp_s2r_t8103_ext;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_dpms_idle_supported(dcp));
+	dcp->hw.s2r_layout = &dcp_s2r_t8103;
+
+	dcp->external = true;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_dpms_idle_supported(dcp));
+	dcp->external = false;
+
+	/* Wrong firmware generation is rejected. */
+	dcp->fw_compat = DCP_FIRMWARE_V_12_3;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_dpms_idle_supported(dcp));
+
+	dcp->dev->of_node = NULL;
+}
+
+static void dcp_s2r_t8103_dpms_idle_off_and_wake_order(struct kunit *test)
+{
+	static const enum dcp_s2r_test_op expected[] = {
+		DCP_S2R_TEST_T8103_13_5_A500,
+		DCP_S2R_TEST_T8103_RTKIT_IDLE,
+		DCP_S2R_TEST_T8103_MBOX_OFF,
+		DCP_S2R_TEST_DISP_STREAMS_OFF,
+		DCP_S2R_TEST_DCP_STREAMS_OFF,
+		DCP_S2R_TEST_DOMAINS_OFF,
+		DCP_S2R_TEST_DOMAINS_ON,
+		DCP_S2R_TEST_DCP_STREAMS_ON,
+		DCP_S2R_TEST_DISP_STREAMS_ON,
+		DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE,
+	};
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int i;
+
+	dcp_s2r_t8103_dpms_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_dpms_idle = true;
+	dcp->panel.width_mm = 286;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	dcp->rtk = (struct apple_rtkit *)0x1;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->allow_streams_off = true;
+	ctx->record_13_5_a500 = true;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_s2r_test_13_5_a500);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_idle,
+				   dcp_s2r_test_t8103_rtkit_idle);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_mailbox_off,
+				   dcp_s2r_test_t8103_mbox_off);
+	kunit_activate_static_stub(test, dcp_s2r_dart_display_streams,
+				   dcp_s2r_test_display_streams);
+	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark, dcp_s2r_test_power_dark);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+	kunit_activate_static_stub(test, dcp_s2r_domains_on, dcp_s2r_test_domains_on);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+				   dcp_s2r_test_t8103_13_5_rtkit_wake);
+
+	KUNIT_ASSERT_EQ(test, dcp_t8103_dpms_idle_off(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8103_dpms_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_streams_off, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams_off, (u32)(BIT(0) | BIT(4)));
+
+	KUNIT_ASSERT_EQ(test, dcp_t8103_dpms_idle_wake(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8103_dpms_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_streams, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams, (u32)(BIT(0) | BIT(4)));
+	KUNIT_ASSERT_EQ(test, ctx->nops, (unsigned int)ARRAY_SIZE(expected));
+	for (i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ_MSG(test, ctx->ops[i], expected[i], "op[%u]", i);
+}
+
+static void dcp_s2r_t8103_dpms_idle_refusal_rollback(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_s2r_t8103_dpms_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_dpms_idle = true;
+	dcp->panel.width_mm = 286;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	dcp->rtk = (struct apple_rtkit *)0x1;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->idle_ret = -EBUSY;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_s2r_test_13_5_a500);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_idle,
+				   dcp_s2r_test_t8103_rtkit_idle);
+	kunit_activate_static_stub(test, dcp_s2r_rtkit_crashed, dcp_s2r_test_rtkit_crashed);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_s2r_test_idle_undo);
+
+	KUNIT_EXPECT_EQ(test, dcp_t8103_dpms_idle_off(dcp), 1);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->t8103_dpms_idle_unsupported);
+	KUNIT_EXPECT_FALSE(test, dcp->t8103_dpms_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)],
+			(u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
+	/* Latched unsupported: a second DPMS off skips immediately without calling A500/idle. */
+	KUNIT_EXPECT_EQ(test, dcp_t8103_dpms_idle_off(dcp), 1);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+}
+
+static void dcp_s2r_t8103_dpms_idle_s2r_handoff(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_s2r_t8103_dpms_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_dpms_idle = true;
+	dcp->t8103_dpms_stopped = true;
+	dcp->dpms_powered_off = true;
+	dcp->s2r_fw_down = true;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	dcp->rtk = (struct apple_rtkit *)0x1;
+
+	kunit_activate_static_stub(test, dcp_s2r_13_5_wanted, dcp_s2r_test_13_5_wanted);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_s2r_test_13_5_a500);
+
+	/* Already stopped by DPMS off: S2R hands off cleanly without issuing A500. */
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_13_5_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp->t8103_dpms_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->s2r_dcp_dart, &ctx->dcp_dart);
+}
+
+static void dcp_s2r_t8142_v27_idle_cache_gate(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	bool saved = READ_ONCE(t8142_idle_cache);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Default (opt-in off): T8142 switches to DEFAULT methods, idle cache stays off. */
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 286;
+	WRITE_ONCE(t8142_idle_cache, false);
+	dcp_t8142_apply_v27_quirks(dcp, DCP_FIRMWARE_V_27_0, true);
+	KUNIT_EXPECT_EQ(test, dcp->hw.iomfb_method_profile, DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.v27_idle_cache);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* Opt-in on: T8142 V27 internal panel enables SwapIdleBuffer static-frame idle cache. */
+	dcp->hw = apple_dcp_hw_t8142;
+	WRITE_ONCE(t8142_idle_cache, true);
+	dcp_t8142_apply_v27_quirks(dcp, DCP_FIRMWARE_V_27_0, true);
+	KUNIT_EXPECT_EQ(test, dcp->hw.iomfb_method_profile, DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_TRUE(test, dcp->hw.v27_idle_cache);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* Non-V27 firmware or non-T8142 instance is untouched even with opt-in on. */
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp_t8142_apply_v27_quirks(dcp, DCP_FIRMWARE_H17P, true);
+	KUNIT_EXPECT_EQ(test, dcp->hw.iomfb_method_profile, DCP_IOMFB_METHODS_H17G);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.v27_idle_cache);
+
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp_t8142_apply_v27_quirks(dcp, DCP_FIRMWARE_V_27_0, false);
+	KUNIT_EXPECT_EQ(test, dcp->hw.iomfb_method_profile, DCP_IOMFB_METHODS_H17G);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.v27_idle_cache);
+
+	WRITE_ONCE(t8142_idle_cache, saved);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1945,6 +2165,11 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_ext_idle_refusal_rollback),
 	KUNIT_CASE(dcp_s2r_t8103_ext_idle_suspend_wakes_and_fails_closed),
 	KUNIT_CASE(dcp_s2r_t8103_ext_idle_busy_eligibility),
+	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_gate),
+	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_off_and_wake_order),
+	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_refusal_rollback),
+	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_s2r_handoff),
+	KUNIT_CASE(dcp_s2r_t8142_v27_idle_cache_gate),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
