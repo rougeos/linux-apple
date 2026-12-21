@@ -58,3 +58,5 @@ btusb-y				:= btusb_main.o
 
 CONTEXT_ANALYSIS := y
 obj-$(CONFIG_BT_HCICENTAURI) += btcentauri_t6050.o
+
+btcentauri-y := btcentauri-main.o apple_passive_wake.o
