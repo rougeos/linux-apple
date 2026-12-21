@@ -2,6 +2,7 @@
 // Copyright 2026 Dj
 
 use core::cell::UnsafeCell;
+use kernel::prelude::*;
 use kernel::soc::apple::mailbox::Message;
 use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
 
@@ -23,12 +24,17 @@ unsafe impl Sync for RxRing {}
 unsafe impl Send for RxRing {}
 
 impl RxRing {
-    pub(crate) fn new() -> Self {
-        RxRing {
-            slots: core::array::from_fn(|_| UnsafeCell::new(Message { msg0: 0, msg1: 0 })),
-            head: Atomic::new(0),
-            tail: Atomic::new(0),
-            dropped: Atomic::new(0),
+    /// Initializes an empty `RxRing` directly in place to keep its 1 KiB slot
+    /// array off the kernel stack during `SepData` construction.
+    pub(crate) fn init() -> impl Init<Self> {
+        // SAFETY: `RxRing` contains only `[UnsafeCell<Message>; RING_LEN]`
+        // (plain integer fields `msg0`/`msg1`) and `Atomic<u32>` counters, so
+        // all-zero bytes represent a valid empty ring.
+        unsafe {
+            pin_init::init_from_closure(|slot: *mut Self| {
+                slot.write_bytes(0, 1);
+                Ok(())
+            })
         }
     }
 

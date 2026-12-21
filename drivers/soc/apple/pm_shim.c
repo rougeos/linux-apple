@@ -273,7 +273,8 @@ void sep_pm_dart_restore(void *ptr)
 }
 
 #define SEP_PM_POLL_US		20
-#define SEP_PM_TIMEOUT_US	(5000 * USEC_PER_MSEC)
+/* 15 s sleep ack timeout. */
+#define SEP_PM_TIMEOUT_US	(15000 * USEC_PER_MSEC)
 
 /*
  * .suspend only stages this request and holds RX. The platform sends it after

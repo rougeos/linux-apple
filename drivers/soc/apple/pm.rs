@@ -302,6 +302,7 @@ pub(crate) enum NapState {
 pub(crate) struct NapPolicy {
     pub(crate) enabled: bool,
     pub(crate) ap_sleep_ready: bool,
+    pub(crate) wake_timebase_sync: bool,
     pub(crate) idle_ms: u32,
     pub(crate) wake_timeout_ms: u32,
     pub(crate) wake_max_retries: u32,
@@ -313,6 +314,7 @@ impl NapPolicy {
         NapPolicy {
             enabled: false,
             ap_sleep_ready: false,
+            wake_timebase_sync: true,
             idle_ms: 1000,
             wake_timeout_ms: proto::NAP_WAKE_TIMEOUT_MS,
             wake_max_retries: proto::NAP_WAKE_MAX_RETRIES,
@@ -329,6 +331,7 @@ pub(crate) struct NapStats {
     pub(crate) wake_successes: u32,
     pub(crate) wake_timeouts: u32,
     pub(crate) ap_sleep_ready_sent: u32,
+    pub(crate) timebase_syncs_sent: u32,
 }
 
 /// Ordered wire steps executed during SEP S2R quiesce.
@@ -363,6 +366,7 @@ impl NapMachine {
                 wake_successes: 0,
                 wake_timeouts: 0,
                 ap_sleep_ready_sent: 0,
+                timebase_syncs_sent: 0,
             },
         }
     }
@@ -569,6 +573,23 @@ impl NapMachine {
         self.endpoints.unhold_after_sleep();
         if self.state != NapState::WakeFailed {
             self.state = NapState::Awake;
+        }
+    }
+
+    /// Completes S2R resume: unholds power-managed endpoints, returns the
+    /// post-wake `EP 0xFE` (`opcode = 0x01`) timebase sync message when
+    /// `real_wake` is true and `policy.wake_timebase_sync` is enabled, and
+    /// restores `NapState::Awake`.
+    pub(crate) fn on_s2r_resume_message(
+        &mut self,
+        real_wake: bool,
+    ) -> Option<kernel::soc::apple::mailbox::Message> {
+        self.on_s2r_resume();
+        if real_wake && self.policy.wake_timebase_sync {
+            self.stats.timebase_syncs_sent = self.stats.timebase_syncs_sent.saturating_add(1);
+            Some(proto::encode_timebase_sync(0))
+        } else {
+            None
         }
     }
 }
@@ -957,6 +978,7 @@ mod nap_tests {
         NapPolicy {
             enabled: true,
             ap_sleep_ready,
+            wake_timebase_sync: true,
             idle_ms: 1000,
             wake_timeout_ms: proto::NAP_WAKE_TIMEOUT_MS,
             wake_max_retries: proto::NAP_WAKE_MAX_RETRIES,
@@ -1228,6 +1250,37 @@ mod nap_tests {
         let default_nap = NapMachine::new(NapPolicy::safe_default());
         assert!(!default_nap.policy().enabled);
         assert!(!default_nap.policy().ap_sleep_ready);
+        assert!(default_nap.policy().wake_timebase_sync);
         assert!(!default_nap.can_enter_nap(SleepGate::Open));
+    }
+
+    #[test]
+    fn post_wake_timebase_sync_emits_ep_fe_opcode_01_only_on_real_resume() {
+        let mut nap = NapMachine::new(NapPolicy::safe_default());
+        nap.register_discovered(0x12, u32::from_be_bytes(*b"sks "));
+        nap.endpoints_mut().hold_for_sleep();
+
+        // Aborted sleep (not a real firmware wake) unholds PM endpoints without emitting EP 0xFE.
+        assert!(nap.on_s2r_resume_message(false).is_none());
+        assert!(!nap.endpoints().is_held(0x12));
+        assert_eq!(nap.stats().timebase_syncs_sent, 0);
+
+        // Real firmware wake emits EP 0xFE opcode 0x01 timebase sync message.
+        nap.endpoints_mut().hold_for_sleep();
+        let msg = nap.on_s2r_resume_message(true).unwrap();
+        assert_eq!(msg.msg0, 0x0000_0000_0001_00fe);
+        assert_eq!(msg.msg1, 0);
+        let f = proto::decode(&msg);
+        assert_eq!(f.ep, proto::EP_TIMEBASE);
+        assert_eq!(f.ty, proto::OP_TIMEBASE_SYNC);
+        assert_eq!(nap.stats().timebase_syncs_sent, 1);
+        assert!(!nap.endpoints().is_held(0x12));
+
+        // Explicit policy disable suppresses emission cleanly.
+        let mut disabled_pol = NapPolicy::safe_default();
+        disabled_pol.wake_timebase_sync = false;
+        let mut nap_off = NapMachine::new(disabled_pol);
+        assert!(nap_off.on_s2r_resume_message(true).is_none());
+        assert_eq!(nap_off.stats().timebase_syncs_sent, 0);
     }
 }

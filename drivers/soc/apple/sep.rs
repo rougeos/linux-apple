@@ -337,20 +337,7 @@ unsafe fn cancel_arc_delayed_work<T>(owner: *const T, work: *mut c_void) -> bool
     cancelled
 }
 
-const MAX_ENDPOINTS: usize = 64;
-
-#[derive(Clone, Copy)]
-struct Endpoint {
-    id: u8,
-}
-
-impl Endpoint {
-    fn new(id: u8) -> Self {
-        Endpoint {
-            id,
-        }
-    }
-}
+use proto::{EndpointTable, MAX_ENDPOINTS};
 
 struct OolPair {
     endpoint: u8,
@@ -809,30 +796,6 @@ impl XarmState {
     }
 }
 
-struct EndpointTable {
-    eps: KVec<Endpoint>,
-}
-
-impl EndpointTable {
-    fn new() -> Self {
-        EndpointTable {
-            eps: KVec::new(),
-        }
-    }
-
-    fn slot(&mut self, id: u8) -> Result<usize> {
-        if let Some(i) = self.eps.iter().position(|e| e.id == id) {
-            return Ok(i);
-        }
-        if self.eps.len() >= MAX_ENDPOINTS {
-            return Err(ENOSPC);
-        }
-        self.eps.push(Endpoint::new(id), GFP_KERNEL)?;
-        Ok(self.eps.len() - 1)
-    }
-}
-
-
 struct MachineRefKey {
     blob: KVec<u8>,
     pub_raw: KVec<u8>,
@@ -874,7 +837,9 @@ struct SepData {
     shmem: Mutex<Option<shmem::ShMem>>,
 
     #[pin]
-    endpoints: Mutex<EndpointTable>,
+    endpoints: Mutex<proto::EndpointTable>,
+    #[pin]
+    panic_log: Mutex<Option<KBox<proto::PanicLogDecoder>>>,
     #[pin]
     trusted_ready: CondVar,
 
@@ -1408,12 +1373,13 @@ unsafe impl Send for SepData {}
 unsafe impl Sync for SepData {}
 
 impl SepData {
+    #[inline(never)]
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
         dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
 
-        let mut endpoints = EndpointTable::new();
+        let mut endpoints = proto::EndpointTable::new();
         let handoff = handoff::SepHandoff::load(dev, &mut endpoints).inspect_err(|e| {
             dev_err_ratelimited!(
                 dev,
@@ -1428,57 +1394,312 @@ impl SepData {
         } else {
             Some(shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?.buf)
         };
+
+        let keystore_only = attach::requested();
+        let keystore_user_bags = keystore_only && attach::user_bags_requested();
+
+        let nap_policy = pm::NapPolicy {
+            enabled: module_parameters::runtime_nap.value() != 0,
+            ap_sleep_ready: module_parameters::ap_sleep_ready.value() != 0,
+            wake_timebase_sync: module_parameters::wake_timebase_sync.value() != 0,
+            idle_ms: module_parameters::nap_idle_ms.value(),
+            wake_timeout_ms: proto::NAP_WAKE_TIMEOUT_MS,
+            wake_max_retries: proto::NAP_WAKE_MAX_RETRIES,
+        };
+        let nap_machine = pm::NapMachine::new_boxed(nap_policy)?;
+
+        // Allocate `SepData` in place first and populate the OOL pairs, DMA
+        // ring, panic decoder, and backing stores afterwards so the
+        // `try_pin_init!` closure does not capture ~1.5 KiB of locals by value
+        // on the kernel stack.
+        let data = Arc::pin_init(
+            try_pin_init!(SepData {
+                dev: ARef::<device::Device>::from(dev),
+                profile,
+                attach_phase <- new_mutex!(attach::Phase::new(keystore_only)),
+                keystore_only: Atomic::new(keystore_only),
+                keystore_user_bags,
+                keystore_write_refusals: Atomic::new(0),
+                identity_keybag <- new_mutex!(None),
+                fw_map <- new_mutex!(None),
+                mbox <- new_mutex!(None),
+                handoff,
+                shmem <- new_mutex!(buf),
+                endpoints <- new_mutex!(endpoints),
+                panic_log <- new_mutex!(None),
+                trusted_ready <- new_condvar!("SepData::trusted_ready"),
+                control <- new_mutex!(control::ControlState::new()),
+                control_wq <- new_condvar!("SepData::control_wq"),
+                sks_seq: Atomic::new(sks_seq),
+                sks_header_version: Atomic::new(1),
+                sks_initialized: Atomic::new(false),
+                sks_wedged: Atomic::new(0),
+                bringup: Atomic::new(BRINGUP_FRESH),
+                sensor_held: Atomic::new(false),
+                serial_unfinished: Atomic::new(false),
+                sensor_test_fault_done: Atomic::new(false),
+                late_attach_wanted: Atomic::new(false),
+                late_attach_defers: Atomic::new(0),
+                keybag_designated: Atomic::new(false),
+                bringup_started: Atomic::new(false),
+                touchid_started: Atomic::new(false),
+                touchid_failed: Atomic::new(false),
+                enrol_open: Atomic::new(false),
+                xart_refusal_logged: Atomic::new(false),
+                capture_refusal_logged: Atomic::new(false),
+                sensor_calibrated: Atomic::new(false),
+                sensor_key_loaded: Atomic::new(false),
+                factory_records <- new_mutex!(None),
+                templates_restored: Atomic::new(false),
+                cold_restore_candidate: Atomic::new(false),
+                components_restored: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
+                enrol_material <- new_mutex!(None),
+                match_context <- new_mutex!(None),
+                match_scope_subject <- new_mutex!(None),
+                match_context_generation: Atomic::new(0),
+                cold_match_contexts <- new_mutex!(KVec::new()),
+                user_bags <- new_mutex!(userbag::LoadedBags::new()),
+                account_gates <- new_mutex!(userbag::AccountGates::new()),
+                bio_subject <- new_mutex!(None),
+                sensor_kept: Atomic::new(false),
+                sensor_reset_in_capture: Atomic::new(false),
+                no_frame_in_capture: Atomic::new(false),
+                bg_ops_ready: Atomic::new(false),
+                persistence_owed: Atomic::new(false),
+                enrol_identity_candidates <- new_mutex!(KVec::new()),
+                paused_at_ns: Atomic::new(0),
+                sensor_power_ns: Atomic::new(0),
+                device_view_synced: Atomic::new(false),
+                phase: Atomic::new(PHASE_ATTACH),
+                sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
+                nap <- new_mutex!(nap_machine),
+                nap_wake_lock <- new_mutex!(()),
+                sleep_rx_held: Atomic::new(false),
+                sleep_at_suspend: Atomic::new(false),
+                sleep_unanswered: Atomic::new(false),
+                ool_xarm <- new_mutex!(None),
+                ool_sbio <- new_mutex!(None),
+                ool_sks <- new_mutex!(None),
+                sks_exchange_lock <- new_mutex!(()),
+                scrd_exchange_lock <- new_mutex!(()),
+                sks_probe <- new_mutex!(SksProbe::new()),
+                sks_wq <- new_condvar!("SepData::sks_wq"),
+                ool_scrd <- new_mutex!(None),
+                scrd_probe <- new_mutex!(ScrdProbe::new()),
+                scrd_wq <- new_condvar!("SepData::scrd_wq"),
+                ool_stac <- new_mutex!(None),
+                stac_exchange_lock <- new_mutex!(()),
+                stac_rx <- new_mutex!(stac::Exchange::new()),
+                stac_wq <- new_condvar!("SepData::stac_wq"),
+                stac_named: Atomic::new(false),
+                stac_layout: Atomic::new(0),
+                stac_absent_logged: Atomic::new(false),
+                stac_accessory_present: Atomic::new(false),
+                stac_bio_sync_pending: Atomic::new(false),
+                ool_hdcp <- new_mutex!(None),
+                hdcp_state <- new_mutex!(hdcp::State::new()),
+                hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
+                hdcp_wq <- new_condvar!("SepData::hdcp_wq"),
+                hdcp_named: Atomic::new(false),
+                hdcp_layout: Atomic::new(0),
+                hdcp_quarantined: Atomic::new(false),
+                ool_pnon <- new_mutex!(None),
+                ool_hibe <- new_mutex!(None),
+                pnon_rx <- new_mutex!(pnon::Exchange::new()),
+                pnon_wq <- new_condvar!("SepData::pnon_wq"),
+                pnon_named: Atomic::new(false),
+                pnon_layout: Atomic::new(0),
+                pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                attest_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
+                hibe_rx <- new_mutex!(hibe::Exchange::new()),
+                hibe_wq <- new_condvar!("SepData::hibe_wq"),
+                hibernating: Atomic::new(false),
+                sep_unusable: Atomic::new(false),
+                ool_xars <- new_mutex!(None),
+                xars_barrier_lock <- new_mutex!(xars::BarrierState::Idle),
+                xars_barrier_state: Atomic::new(xars::BarrierState::Idle as u32),
+                xars_rx <- new_mutex!(xars::Exchange::new()),
+                xars_wq <- new_condvar!("SepData::xars_wq"),
+                xars_named: Atomic::new(false),
+                xars_layout: Atomic::new(0),
+                xars_shutdown_writes: Atomic::new(0),
+                sse_named: Atomic::new(false),
+                sse_layout: Atomic::new(0),
+                hibe_named: Atomic::new(false),
+                hibe_layout: Atomic::new(0),
+                skdl_named: Atomic::new(false),
+                skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
+                dma_ring <- new_mutex!(None),
+                sbio_exchange_lock <- new_mutex!(()),
+                sbio_rx <- new_mutex!(transfer::Reassembly::new()),
+                sbio_wq <- new_condvar!("SepData::sbio_wq"),
+                sbio_ready: Atomic::new(false),
+                bio_session <- new_mutex!(bio::Session::new()),
+                bio_index <- new_mutex!(bio::IdentityIndex::new()),
+                bio_dev <- new_mutex!(None),
+                rearm_dev <- new_mutex!(None),
+                key_dev <- new_mutex!(None),
+                key_calls: Atomic::new(0),
+                key_context_generation: Atomic::new(0),
+                key_contexts <- new_mutex!(KVec::new()),
+                key_context_queue: workqueue::OwnedQueue::new_ordered(c"sep_context")?,
+                key_auth_queue: workqueue::OwnedQueue::new_ordered(c"sep_auth")?,
+                key_commands <- new_mutex!(key_command::State::new()),
+                capture <- new_mutex!(capture::State::new()),
+                key_sensor_waiting: Atomic::new(false),
+                key_bag_lock <- new_mutex!(()),
+                key_touch <- new_mutex!(None),
+                key_touch_active: Atomic::new(false),
+                key_touch_cancel: Atomic::new(false),
+                bio_wants_sensor: Atomic::new(0),
+                key_context_failed: Atomic::new(false),
+                last_key_status: Atomic::new(0),
+                bio_lockout: Atomic::new(false),
+                bio_after_boot: Atomic::new(false),
+                bio_after_boot_asked: Atomic::new(false),
+                bio_lockout_logged: Atomic::new(false),
+                bio_nomatch_streak: Atomic::new(0),
+                enclave_failures_owed: Atomic::new(false),
+                lockout_import_pending: Atomic::new(false),
+                bio_open_gen: Atomic::new(0),
+                match_scope_gen: Atomic::new(0),
+                match_scope_touches: Atomic::new(0),
+                match_scope_misses: Atomic::new(0),
+                bio_lock_state: Atomic::new(0),
+                bio_lock_state_seq: Atomic::new(0),
+                bio_lock_logged: [Atomic::new(0), Atomic::new(0), Atomic::new(0), Atomic::new(0)],
+                store <- new_mutex!(None),
+                host_store <- new_mutex!(None),
+                xarm <- new_mutex!(XarmState::new()),
+                rng <- new_mutex!(None),
+                machine_refkey <- new_mutex!(None),
+                fv_volumes <- new_mutex!(KVec::new()),
+                fv_unsettled <- new_mutex!(KVec::new()),
+                enrol_frames_accepted: Atomic::new(0),
+                rng_shutdown: Atomic::new(false),
+                rng_failures: Atomic::new(0),
+                rng_survey_attempts: Atomic::new(0),
+                rx <- rxring::RxRing::init(),
+                rx_count: Atomic::new(0),
+                settle_mark: Atomic::new(0),
+                settle_idle_ticks: Atomic::new(0),
+                registered: Atomic::new(false),
+                shutting_down: Atomic::new(false),
+                capture_epoch: Atomic::new(0),
+                suspending: Atomic::new(false),
+                sleep_over <- new_condvar!("SepData::sleep_over"),
+                captures_running: Atomic::new(0),
+                worker_gone <- new_condvar!("SepData::worker_gone"),
+                catacomb_writer <- new_mutex!(()),
+                deletion_unsaved: Atomic::new(false),
+                empty_context_prepared: Atomic::new(false),
+                rx_work <- new_work!("SepData::rx_work"),
+                enrol_work <- new_work!("SepData::enrol_work"),
+                verify_work <- new_work!("SepData::verify_work"),
+                settle_work <- new_delayed_work!("SepData::settle_work"),
+                late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
+                stac_work <- new_work!("SepData::stac_work"),
+                pnon_work <- new_work!("SepData::pnon_work"),
+                nap_work <- new_delayed_work!("SepData::nap_work"),
+            }),
+            GFP_KERNEL,
+        )?;
+
+        Self::init_ool_and_rings(&data, dev)?;
+        Self::init_stores(&data, dev, profile, keystore_only, keystore_user_bags)?;
+
+        Ok(data)
+    }
+
+    #[inline(never)]
+    fn init_ool_and_rings(
+        data: &SepData,
+        dev: &device::Device<device::Core<'_>>,
+    ) -> Result<()> {
         let pair = |ep, size, declared| {
-            if let Some(h) = &handoff {
+            if let Some(h) = &data.handoff {
                 if let Some(pair) = h.pair(dev, ep)? {
                     return Ok(pair);
                 }
             }
             Self::alloc_ool(dev, ep, size, declared)
         };
-        let ool_xarm = pair(xarm::EP_XARM, OOL_SIZE_XARM, (OOL_SIZE_XARM, OOL_SIZE_XARM))?;
-        let ool_sbio = Self::alloc_ool(
+        *data.panic_log.lock() = Some(proto::PanicLogDecoder::new_boxed()?);
+        *data.ool_xarm.lock() = Some(pair(
+            xarm::EP_XARM,
+            OOL_SIZE_XARM,
+            (OOL_SIZE_XARM, OOL_SIZE_XARM),
+        )?);
+        *data.ool_sbio.lock() = Some(Self::alloc_ool(
             dev,
             proto::EP_SBIO,
             OOL_SIZE_SBIO,
             (OOL_SIZE_SBIO, OOL_SIZE_SBIO),
-        )?;
+        )?);
         let sks_declared = sks_declared_sizes();
-        let ool_sks = pair(proto::EP_SKS, SKS_ALLOC, sks_declared)?;
-        let ool_scrd = Self::alloc_ool(
+        *data.ool_sks.lock() = Some(pair(proto::EP_SKS, SKS_ALLOC, sks_declared)?);
+        *data.ool_scrd.lock() = Some(Self::alloc_ool(
             dev,
             proto::EP_SCRD,
             OOL_SIZE_SCRD,
             (OOL_SIZE_SCRD, OOL_SIZE_SCRD),
-        )?;
-        let ool_stac = Self::alloc_ool(
+        )?);
+        *data.ool_stac.lock() = Some(Self::alloc_ool(
             dev,
             stac::EP_STAC,
             stac::OOL_SIZE_STAC,
             (stac::OOL_SIZE_STAC, stac::OOL_SIZE_STAC),
-        )?;
-        let ool_hdcp = Self::alloc_ool(
+        )?);
+        *data.ool_hdcp.lock() = Some(Self::alloc_ool(
             dev,
             hdcp::EP_HDCP,
             hdcp::OOL_SIZE_HDCP,
             (hdcp::OOL_SIZE_HDCP, hdcp::OOL_SIZE_HDCP),
-        )?;
+        )?);
         // Sized from the endpoint's layout before it is registered.
-        let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
+        *data.ool_pnon.lock() = Some(Self::alloc_ool(
+            dev,
+            pnon::EP_PNON,
+            pnon::OOL_SIZE_PNON,
+            (0, 0),
+        )?);
         // hibe: one enclave page each way; sized from its layout on discovery.
-        let ool_hibe = Self::alloc_ool(dev, hibe::EP_HIBE, hibe::HIBE_OOL_INBOUND, (0, 0))?;
-        let ool_xars = Self::alloc_ool(
+        *data.ool_hibe.lock() = Some(Self::alloc_ool(
+            dev,
+            hibe::EP_HIBE,
+            hibe::HIBE_OOL_INBOUND,
+            (0, 0),
+        )?);
+        *data.ool_xars.lock() = Some(Self::alloc_ool(
             dev,
             xars::EP_XARS,
             xars::OOL_SIZE_XARS,
             (xars::OOL_SIZE_XARS, xars::OOL_SIZE_XARS),
-        )?;
+        )?);
         // SAFETY: a failed probe drops the ring, and `remove()` drops or leaks it.
         let dma_dev = unsafe { shmem::bound_static(dev) };
-        let dma_ring = dma::Coherent::<u8>::zeroed_slice(dma_dev, DMA_RING_SIZE, GFP_KERNEL)?;
+        *data.dma_ring.lock() =
+            Some(dma::Coherent::<u8>::zeroed_slice(dma_dev, DMA_RING_SIZE, GFP_KERNEL)?);
+        Ok(())
+    }
 
-        let keystore_only = attach::requested();
-        let keystore_user_bags = keystore_only && attach::user_bags_requested();
+    #[inline(never)]
+    fn init_stores(
+        data: &SepData,
+        dev: &device::Device<device::Core<'_>>,
+        profile: &'static profile::PlatformProfile,
+        keystore_only: bool,
+        keystore_user_bags: bool,
+    ) -> Result<()> {
         let xart_start = module_parameters::xart_start_sector.value();
         let xart_guard =
             xart_guard::level(module_parameters::xart_guard.value(), profile.xart_guard);
@@ -1543,6 +1764,7 @@ impl SepData {
                 return Err(e);
             }
         };
+        *data.store.lock() = store;
 
         let mut host_store = if keystore_only {
             None
@@ -1566,216 +1788,10 @@ impl SepData {
             Some(Err(_)) => bio::IdentityIndex::new(),
             None => bio::IdentityIndex::new(),
         };
+        *data.host_store.lock() = host_store;
+        *data.bio_index.lock() = bio_index;
 
-        let nap_policy = pm::NapPolicy {
-            enabled: module_parameters::runtime_nap.value() != 0,
-            ap_sleep_ready: module_parameters::ap_sleep_ready.value() != 0,
-            idle_ms: module_parameters::nap_idle_ms.value(),
-            wake_timeout_ms: proto::NAP_WAKE_TIMEOUT_MS,
-            wake_max_retries: proto::NAP_WAKE_MAX_RETRIES,
-        };
-        let nap_machine = pm::NapMachine::new_boxed(nap_policy)?;
-
-        Arc::pin_init(
-            try_pin_init!(SepData {
-                dev: ARef::<device::Device>::from(dev),
-                profile,
-                attach_phase <- new_mutex!(attach::Phase::new(keystore_only)),
-                keystore_only: Atomic::new(keystore_only),
-                keystore_user_bags,
-                keystore_write_refusals: Atomic::new(0),
-                identity_keybag <- new_mutex!(None),
-                fw_map <- new_mutex!(None),
-                mbox <- new_mutex!(None),
-                handoff,
-                shmem <- new_mutex!(buf),
-                endpoints <- new_mutex!(endpoints),
-                trusted_ready <- new_condvar!("SepData::trusted_ready"),
-                control <- new_mutex!(control::ControlState::new()),
-                control_wq <- new_condvar!("SepData::control_wq"),
-                sks_seq: Atomic::new(sks_seq),
-                sks_header_version: Atomic::new(1),
-                sks_initialized: Atomic::new(false),
-                sks_wedged: Atomic::new(0),
-                bringup: Atomic::new(BRINGUP_FRESH),
-                sensor_held: Atomic::new(false),
-                serial_unfinished: Atomic::new(false),
-                sensor_test_fault_done: Atomic::new(false),
-                late_attach_wanted: Atomic::new(false),
-                late_attach_defers: Atomic::new(0),
-                keybag_designated: Atomic::new(false),
-                bringup_started: Atomic::new(false),
-                touchid_started: Atomic::new(false),
-                touchid_failed: Atomic::new(false),
-                enrol_open: Atomic::new(false),
-                xart_refusal_logged: Atomic::new(false),
-                capture_refusal_logged: Atomic::new(false),
-                sensor_calibrated: Atomic::new(false),
-                sensor_key_loaded: Atomic::new(false),
-                factory_records <- new_mutex!(None),
-                templates_restored: Atomic::new(false),
-                cold_restore_candidate: Atomic::new(false),
-                components_restored: Atomic::new(false),
-                stored_set_refused: Atomic::new(false),
-                enrol_material <- new_mutex!(None),
-                match_context <- new_mutex!(None),
-                match_scope_subject <- new_mutex!(None),
-                match_context_generation: Atomic::new(0),
-                cold_match_contexts <- new_mutex!(KVec::new()),
-                user_bags <- new_mutex!(userbag::LoadedBags::new()),
-                account_gates <- new_mutex!(userbag::AccountGates::new()),
-                bio_subject <- new_mutex!(None),
-                sensor_kept: Atomic::new(false),
-                sensor_reset_in_capture: Atomic::new(false),
-                no_frame_in_capture: Atomic::new(false),
-                bg_ops_ready: Atomic::new(false),
-                persistence_owed: Atomic::new(false),
-                enrol_identity_candidates <- new_mutex!(KVec::new()),
-                paused_at_ns: Atomic::new(0),
-                sensor_power_ns: Atomic::new(0),
-                device_view_synced: Atomic::new(false),
-                phase: Atomic::new(PHASE_ATTACH),
-                sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
-                nap <- new_mutex!(nap_machine),
-                nap_wake_lock <- new_mutex!(()),
-                sleep_rx_held: Atomic::new(false),
-                sleep_at_suspend: Atomic::new(false),
-                sleep_unanswered: Atomic::new(false),
-                ool_xarm <- new_mutex!(Some(ool_xarm)),
-                ool_sbio <- new_mutex!(Some(ool_sbio)),
-                ool_sks <- new_mutex!(Some(ool_sks)),
-                sks_exchange_lock <- new_mutex!(()),
-                scrd_exchange_lock <- new_mutex!(()),
-                sks_probe <- new_mutex!(SksProbe::new()),
-                sks_wq <- new_condvar!("SepData::sks_wq"),
-                ool_scrd <- new_mutex!(Some(ool_scrd)),
-                scrd_probe <- new_mutex!(ScrdProbe::new()),
-                scrd_wq <- new_condvar!("SepData::scrd_wq"),
-                ool_stac <- new_mutex!(Some(ool_stac)),
-                stac_exchange_lock <- new_mutex!(()),
-                stac_rx <- new_mutex!(stac::Exchange::new()),
-                stac_wq <- new_condvar!("SepData::stac_wq"),
-                stac_named: Atomic::new(false),
-                stac_layout: Atomic::new(0),
-                stac_absent_logged: Atomic::new(false),
-                stac_accessory_present: Atomic::new(false),
-                stac_bio_sync_pending: Atomic::new(false),
-                ool_hdcp <- new_mutex!(Some(ool_hdcp)),
-                hdcp_state <- new_mutex!(hdcp::State::new()),
-                hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
-                hdcp_wq <- new_condvar!("SepData::hdcp_wq"),
-                hdcp_named: Atomic::new(false),
-                hdcp_layout: Atomic::new(0),
-                hdcp_quarantined: Atomic::new(false),
-                ool_pnon <- new_mutex!(Some(ool_pnon)),
-                ool_hibe <- new_mutex!(Some(ool_hibe)),
-                pnon_rx <- new_mutex!(pnon::Exchange::new()),
-                pnon_wq <- new_condvar!("SepData::pnon_wq"),
-                pnon_named: Atomic::new(false),
-                pnon_layout: Atomic::new(0),
-                pnon_done: Atomic::new(false),
-                pnon_serial <- new_mutex!(()),
-                pnon_dev <- new_mutex!(None),
-                attest_dev <- new_mutex!(None),
-                pnon_open: Atomic::new(false),
-                pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
-                pnon_signed: Atomic::new(false),
-                pnon_owner <- new_mutex!(None),
-                hibe_rx <- new_mutex!(hibe::Exchange::new()),
-                hibe_wq <- new_condvar!("SepData::hibe_wq"),
-                hibernating: Atomic::new(false),
-                sep_unusable: Atomic::new(false),
-                ool_xars <- new_mutex!(Some(ool_xars)),
-                xars_barrier_lock <- new_mutex!(xars::BarrierState::Idle),
-                xars_barrier_state: Atomic::new(xars::BarrierState::Idle as u32),
-                xars_rx <- new_mutex!(xars::Exchange::new()),
-                xars_wq <- new_condvar!("SepData::xars_wq"),
-                xars_named: Atomic::new(false),
-                xars_layout: Atomic::new(0),
-                xars_shutdown_writes: Atomic::new(0),
-                sse_named: Atomic::new(false),
-                sse_layout: Atomic::new(0),
-                hibe_named: Atomic::new(false),
-                hibe_layout: Atomic::new(0),
-                skdl_named: Atomic::new(false),
-                skdl_layout: Atomic::new(0),
-                srep_named: Atomic::new(false),
-                srep_layout: Atomic::new(0),
-                dma_ring <- new_mutex!(Some(dma_ring)),
-                sbio_exchange_lock <- new_mutex!(()),
-                sbio_rx <- new_mutex!(transfer::Reassembly::new()),
-                sbio_wq <- new_condvar!("SepData::sbio_wq"),
-                sbio_ready: Atomic::new(false),
-                bio_session <- new_mutex!(bio::Session::new()),
-                bio_index <- new_mutex!(bio_index),
-                bio_dev <- new_mutex!(None),
-                rearm_dev <- new_mutex!(None),
-                key_dev <- new_mutex!(None),
-                key_calls: Atomic::new(0),
-                key_context_generation: Atomic::new(0),
-                key_contexts <- new_mutex!(KVec::new()),
-                key_context_queue: workqueue::OwnedQueue::new_ordered(c"sep_context")?,
-                key_auth_queue: workqueue::OwnedQueue::new_ordered(c"sep_auth")?,
-                key_commands <- new_mutex!(key_command::State::new()),
-                capture <- new_mutex!(capture::State::new()),
-                key_sensor_waiting: Atomic::new(false),
-                key_bag_lock <- new_mutex!(()),
-                key_touch <- new_mutex!(None),
-                key_touch_active: Atomic::new(false),
-                key_touch_cancel: Atomic::new(false),
-                bio_wants_sensor: Atomic::new(0),
-                key_context_failed: Atomic::new(false),
-                last_key_status: Atomic::new(0),
-                bio_lockout: Atomic::new(false),
-                bio_after_boot: Atomic::new(false),
-                bio_after_boot_asked: Atomic::new(false),
-                bio_lockout_logged: Atomic::new(false),
-                bio_nomatch_streak: Atomic::new(0),
-                enclave_failures_owed: Atomic::new(false),
-                lockout_import_pending: Atomic::new(false),
-                bio_open_gen: Atomic::new(0),
-                match_scope_gen: Atomic::new(0),
-                match_scope_touches: Atomic::new(0),
-                match_scope_misses: Atomic::new(0),
-                bio_lock_state: Atomic::new(0),
-                bio_lock_state_seq: Atomic::new(0),
-                bio_lock_logged: [Atomic::new(0), Atomic::new(0), Atomic::new(0), Atomic::new(0)],
-                store <- new_mutex!(store),
-                host_store <- new_mutex!(host_store),
-                xarm <- new_mutex!(XarmState::new()),
-                rng <- new_mutex!(None),
-                machine_refkey <- new_mutex!(None),
-                fv_volumes <- new_mutex!(KVec::new()),
-                fv_unsettled <- new_mutex!(KVec::new()),
-                enrol_frames_accepted: Atomic::new(0),
-                rng_shutdown: Atomic::new(false),
-                rng_failures: Atomic::new(0),
-                rng_survey_attempts: Atomic::new(0),
-                rx: rxring::RxRing::new(),
-                rx_count: Atomic::new(0),
-                settle_mark: Atomic::new(0),
-                settle_idle_ticks: Atomic::new(0),
-                registered: Atomic::new(false),
-                shutting_down: Atomic::new(false),
-                capture_epoch: Atomic::new(0),
-                suspending: Atomic::new(false),
-                sleep_over <- new_condvar!("SepData::sleep_over"),
-                captures_running: Atomic::new(0),
-                worker_gone <- new_condvar!("SepData::worker_gone"),
-                catacomb_writer <- new_mutex!(()),
-                deletion_unsaved: Atomic::new(false),
-                empty_context_prepared: Atomic::new(false),
-                rx_work <- new_work!("SepData::rx_work"),
-                enrol_work <- new_work!("SepData::enrol_work"),
-                verify_work <- new_work!("SepData::verify_work"),
-                settle_work <- new_delayed_work!("SepData::settle_work"),
-                late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
-                stac_work <- new_work!("SepData::stac_work"),
-                pnon_work <- new_work!("SepData::pnon_work"),
-                nap_work <- new_delayed_work!("SepData::nap_work"),
-            }),
-            GFP_KERNEL,
-        )
+        Ok(())
     }
 
     /// Bring the shared-memory table to the SEP using the profile's bootstrap.
@@ -1846,12 +1862,14 @@ impl SepData {
         self.send(msg)
     }
 
-    /// Handle a message from the boot endpoint during the cold-boot handshake.
+    /// Handle a message from the boot endpoint during the cold-boot handshake
+    /// or a SEPROM/SEPOS panic stream (`EP 0xFF`, `opcode = 0xCA`).
     fn on_boot(&self, msg: Message) {
         if self.handoff.is_some() {
             return;
         }
-        let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
+        let f = proto::decode(&msg);
+        let ty = u64::from(f.ty);
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
                 dev_info_ratelimited!(self.dev, "boot: first TZ0 acknowledgement\n");
@@ -1876,6 +1894,18 @@ impl SepData {
                 );
                 self.registered.store(true, Relaxed);
             }
+            proto::MSG_BOOT_PANIC_LOG => {
+                self.on_boot_panic_word(f.data_lo);
+            }
+            proto::MSG_BOOT_ERR_C6 | proto::MSG_BOOT_ERR_C9 => {
+                self.flush_boot_panic_log();
+                dev_err_ratelimited!(
+                    self.dev,
+                    "boot: fatal SEPROM/SEPOS error {:#04x} (msg0 {:#018x})\n",
+                    ty,
+                    msg.msg0
+                );
+            }
             _ => {
                 dev_warn_ratelimited!(
                     self.dev,
@@ -1884,6 +1914,28 @@ impl SepData {
                     msg.msg0
                 );
             }
+        }
+    }
+
+    #[inline(never)]
+    fn on_boot_panic_word(&self, data_lo: u32) {
+        let mut guard = self.panic_log.lock();
+        let slot: &mut Option<KBox<proto::PanicLogDecoder>> = &mut guard;
+        if let Some(dec) = slot.as_mut() {
+            dec.push_word(data_lo, |line| {
+                dev_err_ratelimited!(self.dev, "sep panic: {}\n", line);
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn flush_boot_panic_log(&self) {
+        let mut guard = self.panic_log.lock();
+        let slot: &mut Option<KBox<proto::PanicLogDecoder>> = &mut guard;
+        if let Some(dec) = slot.as_mut() {
+            dec.flush(|line| {
+                dev_err_ratelimited!(self.dev, "sep panic: {}\n", line);
+            });
         }
     }
 
@@ -2527,8 +2579,8 @@ impl SepData {
         match answered {
             Ok(()) => {
                 self.sleep_at_suspend.store(false, Relaxed);
+                self.finish_s2r_resume(real);
                 self.set_sleep_gate(pm::SleepGate::Open);
-                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
@@ -2665,8 +2717,8 @@ impl SepData {
         let answered = self.sleep_kick();
         match answered {
             Ok(()) => {
+                self.finish_s2r_resume(true);
                 self.set_sleep_gate(pm::SleepGate::Open);
-                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
@@ -2680,6 +2732,24 @@ impl SepData {
                 self.sleep_hold_rx();
                 self.set_sleep_gate(pm::SleepGate::Lost);
                 false
+            }
+        }
+    }
+
+    /// Unholds power-managed endpoints and, on a real firmware wake with
+    /// `wake_timebase_sync` enabled, emits `EP 0xFE` (`opcode = 0x01`) to
+    /// resynchronize SEP timebase.
+    fn finish_s2r_resume(&self, real_wake: bool) {
+        let tb_msg = self.nap.lock().on_s2r_resume_message(real_wake);
+        if let Some(msg) = tb_msg {
+            if let Some(mbox) = self.mbox.lock().as_ref() {
+                if let Err(e) = Self::ring(mbox, msg) {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "pm: post-wake EP 0xFE timebase sync failed ({:?})\n",
+                        e
+                    );
+                }
             }
         }
     }
@@ -3100,6 +3170,8 @@ impl SepData {
 
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
+
+        let endpoint = self.resolve_tx_endpoint(endpoint);
 
         for op in [
             proto::op_ool_inbound_size(endpoint, declared_in as u32),
@@ -4213,7 +4285,21 @@ impl SepData {
     }
 
     fn endpoint_present(&self, id: u8) -> bool {
-        self.endpoints.lock().eps.iter().any(|e| e.id == id)
+        let table = self.endpoints.lock();
+        if table.has_id(id) {
+            return true;
+        }
+        if let Some(role) = proto::EndpointRole::from_default_id(id) {
+            return table.has_role(role);
+        }
+        false
+    }
+
+    fn resolve_tx_endpoint(&self, default_id: u8) -> u8 {
+        match proto::EndpointRole::from_default_id(default_id) {
+            Some(role) => self.endpoints.lock().id_for_role(role),
+            None => default_id,
+        }
     }
 
     fn endpoint_count(&self) -> usize {
@@ -4224,43 +4310,43 @@ impl SepData {
         let f = proto::decode(&msg);
 
         match f.ep {
-            proto::EP_DISCOVER => self.on_discovery(msg, f),
+            proto::EP_DISCOVER => {
+                self.on_discovery(msg, f);
+                return;
+            }
+            proto::EP_SHMEM => return,
+            proto::EP_BOOT => {
+                self.on_boot(msg);
+                return;
+            }
+            _ => {}
+        }
 
-            proto::EP_SHMEM => {},
-
-            proto::EP_CONTROL => self.on_control(msg, f),
-
-            xarm::EP_XARM => self.on_xarm(msg),
-
-            xars::EP_XARS => self.on_xars(msg),
-
-            proto::EP_SBIO => self.on_sbio(msg),
-
-            proto::EP_SKS => self.on_sks(msg),
-
-            proto::EP_SCRD => self.on_scrd(msg),
-
-            stac::EP_STAC => self.on_stac(msg),
-
-            hdcp::EP_HDCP => self.on_hdcp(msg),
-
-            pnon::EP_PNON => self.on_pnon(msg),
-
-            sse::EP_SSE => self.on_sse(msg),
-
-            hibe::EP_HIBE => self.on_hibe(msg),
-
-            skdl::EP_SKDL => self.on_skdl(msg),
-
-            srep::EP_SREP => self.on_srep(msg),
-
-            proto::EP_BOOT => self.on_boot(msg),
-
-            ep => {
+        let role = self.endpoints.lock().resolve_rx(f.ep);
+        match role {
+            Some(proto::EndpointRole::Control) => self.on_control(msg, f),
+            Some(proto::EndpointRole::Xarm) => self.on_xarm(msg),
+            Some(proto::EndpointRole::Xars) => self.on_xars(msg),
+            Some(proto::EndpointRole::Sbio) => self.on_sbio(msg),
+            Some(proto::EndpointRole::Sks) => self.on_sks(msg),
+            Some(proto::EndpointRole::Scrd) => self.on_scrd(msg),
+            Some(proto::EndpointRole::Stac) => self.on_stac(msg),
+            Some(proto::EndpointRole::Hdcp) => self.on_hdcp(msg),
+            Some(proto::EndpointRole::Pnon) => self.on_pnon(msg),
+            Some(proto::EndpointRole::Sse) => self.on_sse(msg),
+            Some(proto::EndpointRole::Hibe) => self.on_hibe(msg),
+            Some(proto::EndpointRole::Skdl) => self.on_skdl(msg),
+            Some(proto::EndpointRole::Srep) => self.on_srep(msg),
+            None => {
                 // Counted in diag/unhandled_messages; logged the first few
                 // times only, so a chatty endpoint cannot flood the log.
                 if diag::unhandled() <= UNHANDLED_LOG_LIMIT {
-                    dev_info_ratelimited!(self.dev, "rx: unhandled endpoint {:#04x} (msg0 {:#018x})\n", ep, msg.msg0);
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "rx: unhandled endpoint {:#04x} (msg0 {:#018x})\n",
+                        f.ep,
+                        msg.msg0
+                    );
                 }
             }
         }
@@ -4304,41 +4390,94 @@ impl SepData {
     }
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
-        let mut late_ep = None;
+        let mut late_role: Option<proto::EndpointRole> = None;
         let mut discovered_desc: Option<(u8, u32)> = None;
         {
             let mut table = self.endpoints.lock();
             match f.ty {
-                proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
-                    let _ = table.slot(f.param);
-                    self.stac_discovered(&f);
-                    self.hdcp_discovered(&f);
-                    self.pnon_discovered(&f);
-                    self.xars_discovered(&f);
-                    self.sse_discovered(&f);
-                    self.hibe_discovered(&f);
-                    self.skdl_discovered(&f);
-                    self.srep_discovered(&f);
-                    diag::endpoints(table.eps.len());
-                    if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                        let name = (msg.msg0 >> 32) as u32;
-                        diag::endpoint(f.param, name);
-                        discovered_desc = Some((f.param, name));
+                proto::DISCOVER_TYPE_DESCRIPTOR => {
+                    let name = (msg.msg0 >> 32) as u32;
+                    match table.register_descriptor(f.param, name) {
+                        Ok(proto::DiscoverResult::Registered) => {
+                            self.stac_discovered(&f);
+                            self.hdcp_discovered(&f);
+                            self.pnon_discovered(&f);
+                            self.xars_discovered(&f);
+                            self.sse_discovered(&f);
+                            self.hibe_discovered(&f);
+                            self.skdl_discovered(&f);
+                            self.srep_discovered(&f);
+                            diag::endpoints(table.eps.len());
+                            diag::endpoint(f.param, name);
+                            discovered_desc = Some((f.param, name));
+                            if self.phase.load(Relaxed) == PHASE_READY {
+                                late_role = proto::EndpointRole::from_name(name);
+                            }
+                            dev_dbg!(
+                                self.dev,
+                                "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                                f.param,
+                                f.ty,
+                                msg.msg0,
+                                table.eps.len()
+                            );
+                        }
+                        Ok(proto::DiscoverResult::Duplicate) => {
+                            dev_dbg!(
+                                self.dev,
+                                "discover: ignoring duplicate endpoint {:#04x} name {:#010x}\n",
+                                f.param,
+                                name
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            dev_err_ratelimited!(
+                                self.dev,
+                                "discover: rejected conflicting/invalid endpoint {:#04x} name {:#010x} ({:?})\n",
+                                f.param,
+                                name,
+                                err
+                            );
+                            return;
+                        }
                     }
-                    late_ep =
-                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
-                    // One summary line follows at the end of the bring-up, and
-                    // diag/endpoint_names lists them; keep the per-message trace
-                    // at debug level.
-                    dev_dbg!(
-                        self.dev,
-                        "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
-                        f.param,
-                        f.ty,
-                        msg.msg0,
-                        table.eps.len()
-                    );
                 }
+                proto::DISCOVER_TYPE_CONFIG => match table.register_config(f.param) {
+                    Ok(role) => {
+                        self.stac_discovered(&f);
+                        self.hdcp_discovered(&f);
+                        self.pnon_discovered(&f);
+                        self.xars_discovered(&f);
+                        self.sse_discovered(&f);
+                        self.hibe_discovered(&f);
+                        self.skdl_discovered(&f);
+                        self.srep_discovered(&f);
+                        diag::endpoints(table.eps.len());
+                        if let Some(ep) =
+                            ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param)
+                        {
+                            late_role = role.or_else(|| proto::EndpointRole::from_default_id(ep));
+                        }
+                        dev_dbg!(
+                            self.dev,
+                            "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                            f.param,
+                            f.ty,
+                            msg.msg0,
+                            table.eps.len()
+                        );
+                    }
+                    Err(err) => {
+                        dev_err_ratelimited!(
+                            self.dev,
+                            "discover: rejected invalid config for endpoint {:#04x} ({:?})\n",
+                            f.param,
+                            err
+                        );
+                        return;
+                    }
+                },
                 ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
         }
@@ -4347,12 +4486,12 @@ impl SepData {
         }
         // Refresh attach-only endpoint diagnostics if discovery arrived after
         // bring-up settled (with `self.endpoints` released).
-        match late_ep {
-            Some(hdcp::EP_HDCP) => self.hdcp_attach(),
-            Some(sse::EP_SSE) => self.sse_attach(),
-            Some(hibe::EP_HIBE) => self.hibe_attach(),
-            Some(skdl::EP_SKDL) => self.skdl_attach(),
-            Some(srep::EP_SREP) => self.srep_attach(),
+        match late_role {
+            Some(proto::EndpointRole::Hdcp) => self.hdcp_attach(),
+            Some(proto::EndpointRole::Sse) => self.sse_attach(),
+            Some(proto::EndpointRole::Hibe) => self.hibe_attach(),
+            Some(proto::EndpointRole::Skdl) => self.skdl_attach(),
+            Some(proto::EndpointRole::Srep) => self.srep_attach(),
             _ => {}
         }
     }
@@ -4998,6 +5137,10 @@ module! {
         ap_sleep_ready: u8 {
             default: 0,
             description: "Opt-in fire-and-forget EP_CONTROL 0x2A (AP_SLEEP_READY) before S2R on non-counted-FIFO mailboxes (default 0)",
+        },
+        wake_timebase_sync: u8 {
+            default: 1,
+            description: "Emit EP 0xFE opcode 0x01 post-wake timebase resync after SEP resume (default 1)",
         },
     },
 }
