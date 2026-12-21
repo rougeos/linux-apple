@@ -860,7 +860,11 @@ impl SepData {
         }
     }
 
-    fn sync_device_view(&self) -> bool {
+    pub(crate) fn has_touchid_sensor(&self) -> bool {
+        sensor::is_bound() || self.stac_accessory_present()
+    }
+
+    pub(crate) fn sync_device_view(&self) -> bool {
         let synced = matches!(
             self.sbio_call(&crate::sbio::sbio_update_device_list()),
             SbioOutcome::Ok(_)
@@ -6654,7 +6658,8 @@ impl SepData {
             self.wait_for_worker_exit(&mut session, false)?;
             if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
         }
-        if !sensor::is_bound() { return Err(ENODEV); }
+        self.stac_sync_bio_if_needed();
+        if !self.has_touchid_sensor() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
         if !ids.is_empty() {
@@ -6775,9 +6780,10 @@ impl SepData {
             bio::validate_enrol_start_arg(arg)?;
             self.preflight_enrol(live_identity_count)?;
         }
-        // The SPI probe may have deferred until its SMC power supplier bound.
-        // A saved attach-time snapshot would incorrectly reject later ioctls.
-        let sensor_present = sensor::is_bound();
+        // The SPI probe may have deferred until its SMC power supplier bound,
+        // or an external Magic Keyboard with Touch ID may have attached via stac.
+        self.stac_sync_bio_if_needed();
+        let sensor_present = self.has_touchid_sensor();
         // Also outside the locks: the accounts' own identities, for a list.
         // An unread list is an error, not an empty one: fprintd deletes the
         // records of prints a list leaves out.
