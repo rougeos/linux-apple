@@ -1413,18 +1413,25 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 */
 		dwc->usb2_gadget_lpm_disable = true;
 		/*
-		 * DWC_usb31 1.90a so09 (T6000) deadlocks its device list
-		 * processor (GDBGLSP[0]=0x20000000, DSTS.COREIDLE=0) on
-		 * STARTTRANSFER to any periodic (Interrupt) endpoint in USB2
-		 * mode, wedging ep0 (host SET_CONFIGURATION -110, teardown
-		 * "wait for SETUP phase timed out"). Later so10 steppings
-		 * (T8112, T8122) do not hit this. On USB 2.0 (FS/HS),
+		 * Pre-so10 DWC_usb31 steppings on M1-generation silicon
+		 * (T8103 <= 1.90a and T6000/T6001/T6002 1.90a so09) deadlock
+		 * the device list processor (GDBGLSP[0]=0x20000000,
+		 * DSTS.COREIDLE=0) on STARTTRANSFER to any periodic
+		 * (Interrupt) endpoint in USB2 mode, wedging ep0 (host
+		 * SET_CONFIGURATION -110, teardown "wait for SETUP phase
+		 * timed out"). Later so10 steppings (T8112, T8122) and
+		 * DWC_usb32/DWC4 (M4/M5) do not hit this. On USB 2.0 (FS/HS),
 		 * interrupt and bulk transactions are wire-identical and the
 		 * host drives the polling interval, so program Interrupt
-		 * endpoints as Bulk in DEPCFG on so09.
+		 * endpoints as Bulk in DEPCFG on pre-so10 DWC_usb31 cores.
 		 */
 		dwc->int_ep_as_bulk_quirk =
-			DWC3_VER_TYPE_IS_WITHIN(DWC31, 190A, SO09, SO09);
+			DWC3_VER_IS_PRIOR(DWC31, 190A) ||
+			DWC3_VER_TYPE_IS_WITHIN(DWC31, 190A, ANY, SO09);
+		dev_dbg(appledwc->dev,
+			"gadget mode: ip=%#x rev=%#x ver_type=%#x int_ep_as_bulk=%d\n",
+			 dwc->ip, dwc->revision, dwc->version_type,
+			 dwc->int_ep_as_bulk_quirk);
 		ret = dwc3_gadget_init(dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
