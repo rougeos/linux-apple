@@ -63,3 +63,7 @@ $(obj)/ucs_fallback_table.h: $(src)/gen_ucs_fallback_table.py
 	$(PYTHON3) $< -o $@
 
 endif
+
+ifeq ($(CONFIG_RUST),y)
+obj-$(CONFIG_VT) += apple_mtp_vt.o
+endif
