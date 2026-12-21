@@ -392,6 +392,7 @@ extern const struct apple_cio_hw apple_cio_t6050_hw;
 
 struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio);
 int apple_cio_lstx_hold(struct apple_cio *acio, bool high);
+int apple_cio_lstx_hold_for_sleep(struct apple_cio *acio);
 int apple_cio_lstx_release(struct apple_cio *acio);
 void apple_cio_cpu_halt(struct apple_cio *acio);
 void apple_cio_log_state(struct apple_cio *acio, const char *when);
