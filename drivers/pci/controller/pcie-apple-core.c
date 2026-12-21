@@ -384,6 +384,7 @@ const struct hw_info apple_pcie_t6050_pciec_hw = {
 	.port_msiaddr		= PORT_MSIADDR,
 	.port_msiaddr_hi	= PORT_MSIADDR + 4,
 	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_T6050_PCIEC_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.port_tunctrl		= PORT_T6050_TUNCTRL,
@@ -402,6 +403,7 @@ static const struct hw_info t8142_pciec_hw = {
 	.port_msiaddr		= PORT_MSIADDR,
 	.port_msiaddr_hi	= PORT_MSIADDR + 4,
 	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_T6050_PCIEC_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.port_tunctrl		= PORT_T6050_TUNCTRL,
@@ -411,6 +413,7 @@ static const struct hw_info t8142_pciec_hw = {
 	.no_port_reset		= true,
 	.msimap_by_vector	= true,
 	.mps_timers		= true,
+	.s2idle_hold_domain	= true,
 };
 
 /* T8152 PCIe-C: the T8142 layout, with a third PCIe-C bridge (CIO3). */
@@ -418,6 +421,7 @@ static const struct hw_info t8152_pciec_hw = {
 	.port_msiaddr		= PORT_MSIADDR,
 	.port_msiaddr_hi	= PORT_MSIADDR + 4,
 	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_T6050_PCIEC_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.port_tunctrl		= PORT_T6050_TUNCTRL,
@@ -9329,6 +9333,15 @@ static void apple_pcie_stop_for_sleep(struct device *dev)
 					 ret);
 			can_reset = false;
 		}
+	}
+	if (!can_reset) {
+		/*
+		 * Disable and quiesce dart-apciec commands before PORT_APPCLK_EN
+		 * is removed so no late DART command hangs on an unclocked bus.
+		 */
+		ret = apple_pcie_walk_tunnel_darts(pcie, apple_dart_quiesce_commands, false);
+		if (ret)
+			dev_warn(dev, "PCIe-C sleep DART quiesce failed: %d\n", ret);
 	}
 	list_for_each_entry(port, &pcie->ports, entry)
 		apple_pcie_port_disable_irq(port);
