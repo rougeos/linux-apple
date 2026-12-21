@@ -2271,6 +2271,108 @@ static void pmgr_ps_census_null_consumer_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+/*
+ * Enabling auto-PM on an auto-managed domain clears any stale bootloader
+ * AUTO_MIN_LEVEL (PS_MIN) to 0 so hardware can autonomously power-gate, while
+ * honoring an explicit non-zero min_state when requested by DT.
+ */
+static void pmgr_ps_auto_enable_clears_min_state_test(struct kunit *test)
+{
+	static const u32 clear_seq[][2] = {
+		{ 0, 0x0f0000ff },
+		{ 0, 0x1f0000ff },
+	};
+	static const u32 keep_seq[][2] = {
+		{ 0, 0x0f0400ff },
+		{ 0, 0x1f0400ff },
+	};
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_consumer(test,
+				   0x0f0003ff | FIELD_PREP(APPLE_PMGR_PS_MIN, APPLE_PMGR_PS_CLKGATE),
+				   &b);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_auto_enable(ps->regmap, 0), 1);
+	pmgr_ps_test_expect_log(test, b, clear_seq, ARRAY_SIZE(clear_seq));
+	KUNIT_EXPECT_TRUE(test, b->word[0] & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, b->word[0]), APPLE_PMGR_PS_PWRGATE);
+
+	ps = pmgr_ps_test_consumer(test, 0x0f0003ff, &b);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_auto_enable_min(ps->regmap, 0, APPLE_PMGR_PS_CLKGATE), 1);
+	pmgr_ps_test_expect_log(test, b, keep_seq, ARRAY_SIZE(keep_seq));
+	KUNIT_EXPECT_TRUE(test, b->word[0] & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, b->word[0]), APPLE_PMGR_PS_CLKGATE);
+}
+
+/*
+ * An auto-managed domain that iBoot already left with AUTO_ENABLE set but a
+ * stale PS_MIN (e.g. 4 = clock-gate only) must have PS_MIN lowered to 0 while
+ * keeping AUTO_ENABLE asserted and leaving W1C flags untouched.
+ */
+static void pmgr_ps_auto_enable_fixes_stale_min_when_auto_set_test(struct kunit *test)
+{
+	static const u32 seq[][2] = {
+		{ 0, 0x1f0000ff },
+	};
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_consumer(test,
+				   0x1f0003ff | FIELD_PREP(APPLE_PMGR_PS_MIN, APPLE_PMGR_PS_CLKGATE),
+				   &b);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_auto_enable(ps->regmap, 0), 1);
+	pmgr_ps_test_expect_log(test, b, seq, ARRAY_SIZE(seq));
+	KUNIT_EXPECT_TRUE(test, b->word[0] & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, b->word[0]), APPLE_PMGR_PS_PWRGATE);
+
+	/* Once PS_MIN already matches, a second call performs zero writes. */
+	b->nr_log = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_auto_enable(ps->regmap, 0), 0);
+	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
+}
+
+/*
+ * Sleep resume resync must restore an explicit DT apple,min-state = <0> if
+ * firmware left PS_MIN non-zero, without modifying domains that omitted
+ * apple,min-state.
+ */
+static void pmgr_ps_resync_clears_explicit_zero_min_state_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-resync-min0",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->has_min_state = true;
+	ps->min_state = APPLE_PMGR_PS_PWRGATE;
+	r->val |= APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_WAS_CLKGATED |
+		  FIELD_PREP(APPLE_PMGR_PS_MIN, APPLE_PMGR_PS_CLKGATE);
+
+	apple_pmgr_ps_resync(ps->dev, false);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, r->flag_writes, 0U);
+
+	/* Negative control: no explicit apple,min-state leaves hardware PS_MIN untouched. */
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-resync-unset",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->has_min_state = false;
+	ps->min_state = 0;
+	r->val |= APPLE_PMGR_AUTO_ENABLE |
+		  FIELD_PREP(APPLE_PMGR_PS_MIN, APPLE_PMGR_PS_CLKGATE);
+
+	apple_pmgr_ps_resync(ps->dev, false);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, r->val), APPLE_PMGR_PS_CLKGATE);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -2308,6 +2410,9 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
+	KUNIT_CASE(pmgr_ps_auto_enable_clears_min_state_test),
+	KUNIT_CASE(pmgr_ps_auto_enable_fixes_stale_min_when_auto_set_test),
+	KUNIT_CASE(pmgr_ps_resync_clears_explicit_zero_min_state_test),
 	KUNIT_CASE(pmgr_ps_restore_noirq_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
