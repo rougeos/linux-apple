@@ -53,6 +53,97 @@ const SBIO_NOTIFY_ENROLLED_COUNT: u8 = 0x02;
 /// Message tag of the enclave's notice that its device list changed.
 const SBIO_NOTIFY_DEVICE_LIST: u8 = 0x04;
 
+pub(crate) const SBIO_EVENT_OP_STATUS: u16 = 0x8001;
+pub(crate) const SBIO_EVENT_LOCKOUT_CHANGE: u16 = 0x800a;
+pub(crate) const SBIO_EVENT_MATCH_RESULT: u16 = 0x800b;
+pub(crate) const SBIO_EVENT_ACCESSORY_CHANGE: u16 = 0x800c;
+pub(crate) const SBIO_OP_STATUS_CANCEL_REASON: u32 = 0x63;
+
+/// Decoded unsolicited `sbio` client event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SbioEvent {
+    OpStatus { reason: u32, cancelled: bool },
+    LockoutChange { user: u32, state: u16 },
+    MatchResult { user: u32, has_identity: bool },
+    AccessoryChange { attached: bool, device_id: u32 },
+    Unknown { code: u16, detail: u32 },
+}
+
+/// Decodes an unsolicited `sbio` notification event from its 16-bit event code,
+/// optional OOL payload slice, and 32-bit mailbox fallback data word.
+pub(crate) fn decode_sbio_event(code: u16, payload: &[u8], fallback_word: u32) -> SbioEvent {
+    let le32 = |off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let bytes: [u8; 4] = payload.get(off..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let le16 = |off: usize| -> Option<u16> {
+        let end = off.checked_add(2)?;
+        let bytes: [u8; 2] = payload.get(off..end)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
+    };
+
+    match code {
+        SBIO_EVENT_OP_STATUS => {
+            let reason = le32(0).unwrap_or(fallback_word);
+            SbioEvent::OpStatus {
+                reason,
+                cancelled: reason == SBIO_OP_STATUS_CANCEL_REASON,
+            }
+        }
+        SBIO_EVENT_LOCKOUT_CHANGE => {
+            if let (Some(user), Some(state)) = (le32(0), le16(4)) {
+                SbioEvent::LockoutChange { user, state }
+            } else if let Some(state) = le16(0) {
+                SbioEvent::LockoutChange {
+                    user: fallback_word,
+                    state,
+                }
+            } else {
+                SbioEvent::LockoutChange {
+                    user: fallback_word,
+                    state: 0,
+                }
+            }
+        }
+        SBIO_EVENT_MATCH_RESULT => {
+            let user = le32(0).unwrap_or(fallback_word);
+            let has_identity = payload
+                .get(4..20)
+                .is_some_and(|uuid| uuid.iter().any(|&b| b != 0));
+            SbioEvent::MatchResult { user, has_identity }
+        }
+        SBIO_EVENT_ACCESSORY_CHANGE => {
+            if let Some(flags) = le32(0) {
+                let device_id = le32(4).unwrap_or(0);
+                SbioEvent::AccessoryChange {
+                    attached: (flags & 1) != 0,
+                    device_id,
+                }
+            } else {
+                SbioEvent::AccessoryChange {
+                    attached: (fallback_word & 1) != 0,
+                    device_id: fallback_word >> 1,
+                }
+            }
+        }
+        _ => SbioEvent::Unknown {
+            code,
+            detail: fallback_word,
+        },
+    }
+}
+
+pub(crate) const fn is_known_sbio_event(code: u16) -> bool {
+    matches!(
+        code,
+        SBIO_EVENT_OP_STATUS
+            | SBIO_EVENT_LOCKOUT_CHANGE
+            | SBIO_EVENT_MATCH_RESULT
+            | SBIO_EVENT_ACCESSORY_CHANGE
+    )
+}
+
 /// The named bits of a lock state, for the log.
 fn lock_state_names(state: u16) -> [&'static str; 7] {
     let name = |bit: u16, what: &'static str| if state & bit != 0 { what } else { "" };
@@ -557,6 +648,85 @@ mod lockout_tests {
         assert_eq!(&plain.payload[IPI_MATCH_MODE..IPI_MATCH_MODE + 4], &[0u8; 4]);
         assert_eq!(&plain.payload[IPI_CREDENTIAL_LEN..IPI_CREDENTIAL_LEN + 4], &[0u8; 4]);
         assert_eq!(plain.payload().len(), 0x97);
+    }
+
+    #[test]
+    fn lockout_user_encodes_opcode_and_payload() {
+        let op = sbio_lockout_user(1000);
+        assert_eq!(op.opcode(), OP_SBIO_LOCKOUT_USER);
+        assert_eq!(op.opcode(), 0x3d);
+        assert_eq!(op.payload(), &1000u32.to_le_bytes());
+        assert_eq!(op.payload().len(), 4);
+    }
+
+    #[test]
+    fn unsolicited_sbio_events_decode_codes() {
+        let cancel_payload = SBIO_OP_STATUS_CANCEL_REASON.to_le_bytes();
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_OP_STATUS, &cancel_payload, 0),
+            SbioEvent::OpStatus {
+                reason: 0x63,
+                cancelled: true,
+            }
+        );
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_OP_STATUS, &[], 0x12),
+            SbioEvent::OpStatus {
+                reason: 0x12,
+                cancelled: false,
+            }
+        );
+
+        let mut lock_buf = [0u8; 6];
+        lock_buf[0..4].copy_from_slice(&1000u32.to_le_bytes());
+        lock_buf[4..6].copy_from_slice(&0x0044u16.to_le_bytes());
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_LOCKOUT_CHANGE, &lock_buf, 0),
+            SbioEvent::LockoutChange {
+                user: 1000,
+                state: 0x0044,
+            }
+        );
+
+        let mut match_buf = [0u8; 20];
+        match_buf[0..4].copy_from_slice(&1000u32.to_le_bytes());
+        match_buf[4] = 0x42;
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_MATCH_RESULT, &match_buf, 0),
+            SbioEvent::MatchResult {
+                user: 1000,
+                has_identity: true,
+            }
+        );
+
+        // External Touch ID accessory attach / detach
+        let mut acc_buf = [0u8; 8];
+        acc_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        acc_buf[4..8].copy_from_slice(&0x029au32.to_le_bytes());
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_ACCESSORY_CHANGE, &acc_buf, 0),
+            SbioEvent::AccessoryChange {
+                attached: true,
+                device_id: 0x029a,
+            }
+        );
+        acc_buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_sbio_event(SBIO_EVENT_ACCESSORY_CHANGE, &acc_buf, 0),
+            SbioEvent::AccessoryChange {
+                attached: false,
+                device_id: 0x029a,
+            }
+        );
+
+        // Unknown event code is preserved cleanly.
+        assert_eq!(
+            decode_sbio_event(0x80ff, &[], 0xbeef),
+            SbioEvent::Unknown {
+                code: 0x80ff,
+                detail: 0xbeef,
+            }
+        );
     }
 }
 
@@ -5211,6 +5381,11 @@ impl SepData {
         } else if marker == SBIO_NOTIFY_DEVICE_LIST {
             dev_dbg!(self.dev, "sbio: the enclave's biometric device list changed\n");
         } else if marker < transfer::MARKER_FIRST {
+            let inline_code = (msg.msg0 >> proto::MSG_TYPE_SHIFT) as u16;
+            if is_known_sbio_event(inline_code) && !self.sbio_ready.load(Relaxed) {
+                self.handle_sbio_event(decode_sbio_event(inline_code, &[], f.data_lo));
+                return;
+            }
             dev_info_ratelimited!(self.dev, "sbio: unhandled notification, tag {:#04x}\n", marker);
         }
 
@@ -5272,9 +5447,96 @@ impl SepData {
             transfer::Progress::Grant => {
                 self.sbio_wq.notify_all();
             }
-            transfer::Progress::Notification => {}
+            transfer::Progress::Notification => {
+                if let Ok(code) = u16::try_from(packet.opcode) {
+                    let ev = decode_sbio_event(code, &payload, f.data_lo);
+                    self.handle_sbio_event(ev);
+                } else {
+                    dev_dbg!(
+                        self.dev,
+                        "sbio: ignoring out-of-range unsolicited event opcode {:#x}\n",
+                        packet.opcode
+                    );
+                }
+            }
             transfer::Progress::Failed => {
                 self.sbio_wq.notify_all();
+            }
+        }
+    }
+
+    /// Processes a decoded unsolicited `sbio` notification event.
+    fn handle_sbio_event(&self, ev: SbioEvent) {
+        match ev {
+            SbioEvent::OpStatus { reason, cancelled } => {
+                dev_info_ratelimited!(
+                    self.dev,
+                    "sbio: event 0x8001 op status reason={:#x} (cancelled={})\n",
+                    reason,
+                    cancelled
+                );
+                self.sbio_wq.notify_all();
+            }
+            SbioEvent::LockoutChange { user, state } => {
+                let packed = (u64::from(state) << proto::MSG_TYPE_SHIFT)
+                    | (u64::from(user) << proto::MSG_DATA_SHIFT);
+                self.on_lock_state_notification(packed);
+            }
+            SbioEvent::MatchResult { user, has_identity } => {
+                dev_info_ratelimited!(
+                    self.dev,
+                    "sbio: event 0x800b match result user={} identity={}\n",
+                    user,
+                    has_identity
+                );
+                self.sbio_wq.notify_all();
+            }
+            SbioEvent::AccessoryChange {
+                attached,
+                device_id,
+            } => {
+                dev_info_ratelimited!(
+                    self.dev,
+                    "sbio: event 0x800c external Touch ID accessory {} (id={:#x})\n",
+                    if attached { "attached" } else { "detached" },
+                    device_id
+                );
+                self.stac_accessory_present.store(attached, Relaxed);
+                self.stac_bio_sync_pending.store(true, Relaxed);
+                self.sbio_wq.notify_all();
+            }
+            SbioEvent::Unknown { code, detail } => {
+                dev_dbg!(
+                    self.dev,
+                    "sbio: unknown unsolicited event {:#06x} (detail={:#x})\n",
+                    code,
+                    detail
+                );
+            }
+        }
+    }
+
+    /// Requests user-specific biometric lockout in the enclave.
+    #[allow(dead_code)]
+    pub(crate) fn lockout_user(&self, user_or_reason: u32) -> bool {
+        let op = sbio_lockout_user(user_or_reason);
+        match self.sbio_call(&op) {
+            SbioOutcome::Ok(_) => {
+                self.bio_lockout.store(true, Relaxed);
+                dev_info_ratelimited!(
+                    self.dev,
+                    "sbio: forced biometric lockout (param={:#x})\n",
+                    user_or_reason
+                );
+                true
+            }
+            _ => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sbio: user lockout request failed (param={:#x})\n",
+                    user_or_reason
+                );
+                false
             }
         }
     }
@@ -8151,6 +8413,17 @@ pub(crate) fn sbio_save_lockout() -> SbioOp {
         payload: pad_payload(&[]),
         payload_len: 0,
         name: c"SAVE_LOCKOUT",
+    }
+}
+
+/// User-specific biometric lockout command.
+pub(crate) const OP_SBIO_LOCKOUT_USER: u16 = 0x3d;
+pub(crate) fn sbio_lockout_user(user_or_reason: u32) -> SbioOp {
+    SbioOp {
+        opcode: OP_SBIO_LOCKOUT_USER,
+        payload: pad_payload(&user_or_reason.to_le_bytes()),
+        payload_len: 4,
+        name: c"LOCKOUT_USER",
     }
 }
 
