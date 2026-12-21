@@ -3181,8 +3181,159 @@ static void apple_dart_test_ave_text_prot(struct kunit *test)
 	iommu_put_resv_regions(dev, &regions);
 }
 
+static void apple_dart_test_link_rpm_active_policy(struct kunit *test)
+{
+	struct apple_dart *dart;
+	struct device *parent, *dev;
+	struct device_driver dummy_drv = { .name = "apple-dart-dummy" };
+	struct device_driver bus_drv = { .name = "simple-pm-bus" };
+
+	dart = apple_dart_test_t8110(test, "apple-dart-rpm-policy");
+	parent = kunit_device_register(test, "apple-dart-rpm-parent");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+	dev = kunit_device_register(test, "apple-dart-rpm-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	/* Unbound consumer with pm_runtime disabled (disable_depth > 0) must not pin. */
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_FALSE(test, apple_dart_link_needs_rpm_active(dev, dart));
+
+	/* Locked, retained, live, radio, and display handoff DARTs stay pinned. */
+	dart->locked = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->locked = false;
+
+	dart->retained_mtp = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->retained_mtp = false;
+
+	dart->live_mtp = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->live_mtp = false;
+
+	dart->managed_sids = BIT(1);
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->managed_sids = 0;
+
+	dart->preserve_display = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->preserve_display = false;
+
+	/* Already runtime-active consumer (e.g. PCI device) synchronizes link. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+
+	/* ISP host DARTs never take DL_FLAG_RPM_ACTIVE at IOMMU probe. */
+	dart->isp_host = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_link_needs_rpm_active(dev, dart));
+	dart->isp_host = false;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
+	KUNIT_EXPECT_FALSE(test, apple_dart_link_needs_rpm_active(dev, dart));
+
+	/* Driverless synthetic child of a bound parent (e.g. DCP piodma) stays pinned. */
+	{
+		struct device *orig_parent = dev->parent;
+
+		parent->driver = &dummy_drv;
+		dev->parent = parent;
+		KUNIT_EXPECT_TRUE(test, apple_dart_link_needs_rpm_active(dev, dart));
+
+		/* Unbound children of simple-pm-bus (e.g. /soc nodes) must NOT be pinned. */
+		parent->driver = &bus_drv;
+		KUNIT_EXPECT_FALSE(test, apple_dart_link_needs_rpm_active(dev, dart));
+
+		dev->parent = orig_parent;
+		parent->driver = NULL;
+	}
+
+	pm_runtime_disable(dart->dev);
+}
+
+static void apple_dart_test_unbound_link_idle_pm(struct kunit *test)
+{
+	struct apple_dart *dart;
+	struct device *dev;
+	struct iommu_fwspec fwspec = {};
+	struct apple_dart_master_cfg *cfg;
+	struct iommu_device *iommu_dev;
+
+	dart = apple_dart_test_t8110(test, "apple-dart-idle-pm");
+	dart->iommu.ops = &apple_dart_iommu_ops;
+	dev = kunit_device_register(test, "apple-dart-idle-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+	dev->iommu->fwspec = &fwspec;
+
+	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	cfg->stream_maps[0].dart = dart;
+	__set_bit(0, cfg->stream_maps[0].sidmap);
+	dev_iommu_priv_set(dev, cfg);
+
+	/* Mirror apple_dart_probe(): hold one active probe ref during registration. */
+	pm_runtime_get_noresume(dart->dev);
+	iommu_dev = apple_dart_probe_device(dev);
+	KUNIT_ASSERT_PTR_EQ(test, iommu_dev, &dart->iommu);
+	dev->iommu->iommu_dev = iommu_dev;
+
+	/* Unbound consumer must not add a DL_FLAG_RPM_ACTIVE refcount. */
+	KUNIT_EXPECT_EQ(test, cfg->rpm_linked_mask, (u8)0);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 1);
+
+	/* End of apple_dart_probe(): DART immediately suspends to idle. */
+	pm_runtime_put_sync(dart->dev);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dart->dev));
+
+	/* Failed consumer probe wakes DART during bind and drops it on failure. */
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_BIND_DRIVER, dev);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)BIT(0));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 1);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dart->dev));
+
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_DRIVER_NOT_BOUND, dev);
+	pm_runtime_barrier(dart->dev);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dart->dev));
+
+	/* Runtime-PM consumer releases the bus-notifier hold on BOUND_DRIVER. */
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_BIND_DRIVER, dev);
+	pm_runtime_enable(dev);
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_BOUND_DRIVER, dev);
+	pm_runtime_barrier(dart->dev);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+	pm_runtime_disable(dev);
+
+	/* Non-runtime-PM consumer keeps the DART active until UNBOUND_DRIVER. */
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_BIND_DRIVER, dev);
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_BOUND_DRIVER, dev);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)BIT(0));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 1);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dart->dev));
+
+	apple_dart_bus_notify(&apple_dart_bus_nb, BUS_NOTIFY_UNBOUND_DRIVER, dev);
+	pm_runtime_barrier(dart->dev);
+	KUNIT_EXPECT_EQ(test, cfg->rpm_held_mask, (u8)0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dart->dev));
+
+	apple_dart_release_device(dev);
+	dev_iommu_priv_set(dev, NULL);
+	dev->iommu = NULL;
+	pm_runtime_disable(dart->dev);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
+	KUNIT_CASE(apple_dart_test_link_rpm_active_policy),
+	KUNIT_CASE(apple_dart_test_unbound_link_idle_pm),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_same),
