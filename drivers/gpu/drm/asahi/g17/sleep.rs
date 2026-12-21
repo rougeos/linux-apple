@@ -485,8 +485,6 @@ impl Shared {
             dev_warn!(self.dev.as_ref(), "GPU sleep cancellation retains its session\n");
             return;
         }
-        self.sleeping.store(false, Ordering::Release);
-        self.sleep_gate.store(false, Ordering::Release);
         let drained = self
             .preparations
             .wait_drained_until(super::now_ns().saturating_add(DRAIN_NS));
@@ -495,6 +493,8 @@ impl Shared {
         {
             self.lose_device_quietly();
         }
+        self.sleep_gate.store(false, Ordering::Release);
+        self.sleeping.store(false, Ordering::Release);
         self.queue_events();
     }
 
@@ -651,8 +651,6 @@ impl Shared {
                     .inspect(|_| self.pmp_request(true)),
             }
         };
-        self.sleeping.store(false, Ordering::Release);
-        self.sleep_gate.store(false, Ordering::Release);
         match result {
             Ok(()) => {
                 if !self.crashed.load(Ordering::Acquire) {
@@ -663,12 +661,17 @@ impl Shared {
                     );
                 }
                 self.preparations.reopen();
+                self.sleep_gate.store(false, Ordering::Release);
+                self.sleeping.store(false, Ordering::Release);
                 self.queue_events();
                 Ok(())
             }
             Err(error) => {
                 dev_err!(self.dev.as_ref(), "GPU firmware did not come back: {:?}\n", error);
                 self.lose_device_quietly();
+                self.sleep_gate.store(false, Ordering::Release);
+                self.sleeping.store(false, Ordering::Release);
+                self.queue_events();
                 Err(error)
             }
         }

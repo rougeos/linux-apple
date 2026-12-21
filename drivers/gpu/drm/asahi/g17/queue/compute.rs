@@ -1623,9 +1623,6 @@ impl Queue {
                     record_aged && !self.graph.m5,
                 )?;
                 let stampless = !retirement::stamp_covers(stamp, ticket.kick);
-                if timestamps.is_some() && stampless {
-                    retirement::note_stampless(self.qid(), ticket.kick);
-                }
                 // After a rebind the first publication retires first, and stays the oldest
                 // command until its stamp covers it.
                 let first = self
@@ -1656,6 +1653,7 @@ impl Queue {
                 Ok(Some(_)) | Err(EAGAIN) if owed => at += 1,
                 Ok(Some((timestamps, stampless))) => {
                     let submitted = self.submitted.checked_sub(1).ok_or(EIO)?;
+                    self.retire_pending = true;
                     if front.qos_pending {
                         complete_qos(self.qos_owner())?;
                         self.active.get_mut(at).ok_or(EIO)?.qos_pending = false;
@@ -1664,17 +1662,8 @@ impl Queue {
                     // Only an exact execution record measures the kick: a recordless retirement
                     // carries a synthesized envelope.
                     let execution = front.observed.map(|record| record.timestamps);
-                    if let Some(ticket) = front.ticket {
-                        crate::g17::recovery::note_retired(front.published);
-                        crate::g17::trace::complete(
-                            crate::g17::trace::COMPUTE,
-                            ticket.qid,
-                            ticket.ordinal,
-                            &front.packet,
-                            [timestamps[0], timestamps[1]],
-                        );
-                    }
-                    self.retire_pending = true;
+                    let ticket = front.ticket;
+                    let published = front.published;
                     let packet = front.packet.clone();
                     let completion = packet.completion.clone();
                     let observed = front.observed.map(|record| record.timestamps);
@@ -1689,6 +1678,19 @@ impl Queue {
                         Ok(()) => Deferred::Retired(completion, Ok([timestamps[0], timestamps[1], 0, 0])),
                         Err(error) => Deferred::Retired(completion, Err(error)),
                     })?;
+                    if let Some(ticket) = ticket {
+                        if stampless {
+                            retirement::note_stampless(self.qid(), ticket.kick);
+                        }
+                        crate::g17::recovery::note_retired(published);
+                        crate::g17::trace::complete(
+                            crate::g17::trace::COMPUTE,
+                            ticket.qid,
+                            ticket.ordinal,
+                            &packet,
+                            [timestamps[0], timestamps[1]],
+                        );
+                    }
                     if failed {
                         self.note_pending_failed(&packet);
                     }

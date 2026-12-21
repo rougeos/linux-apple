@@ -4017,7 +4017,7 @@ impl Registry {
             };
             match queue.wake_configuration() {
                 Ok(None) => {}
-                Ok(Some(submission)) if regs.submit_m5_work(&submission).is_ok() => sent += 1,
+                Ok(Some(submission)) if regs.submit_m5_work_with_gating(&submission).is_ok() => sent += 1,
                 _ => failed += 1,
             }
         }
