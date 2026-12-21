@@ -163,6 +163,30 @@ struct apple_nvme_late_cqe_ops {
 };
 #endif
 
+struct apple_nvme;
+
+enum apple_nvme_pm_state {
+	APPLE_NVME_PM_ACTIVE = 0,
+	APPLE_NVME_PM_IDLE_LOW_POWER = 1,
+	APPLE_NVME_PM_SLEEP_PREPARED = 2,
+};
+
+struct apple_nvme_pm {
+	struct mutex lock;
+	enum apple_nvme_pm_state state;
+	u8 current_ps;
+	u32 current_budget;
+	bool budget_applied;
+	bool ps_unsupported;
+	bool budget_unsupported;
+	bool prepare_unsupported;
+	unsigned long last_io_jiffies;
+	struct delayed_work idle_dwork;
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	int (*submit_admin)(struct apple_nvme *anv, struct nvme_command *cmd);
+#endif
+};
+
 struct apple_nvme {
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
@@ -272,6 +296,7 @@ struct apple_nvme {
 	unsigned long last_flush;
 	struct delayed_work flush_dwork;
 	struct blk_crypto_profile crypto_profile;
+	struct apple_nvme_pm pm;
 };
 
 /* Bit in recovery_flags: recovery_work owns the next controller stop. */
