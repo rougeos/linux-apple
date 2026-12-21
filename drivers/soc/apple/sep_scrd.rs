@@ -254,6 +254,7 @@ impl SepData {
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
         let _exchange = self.scrd_exchange_lock.lock();
+        let _pm_txn = self.begin_pm_txn(proto::EP_SCRD);
         if !self.scrd_ensure_ready_locked() {
             return None;
         }
