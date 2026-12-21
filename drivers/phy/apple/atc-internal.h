@@ -209,6 +209,7 @@ struct atcphy_hw {
 	bool sleep_drops_common;
 	bool idle_power_off;
 	bool no_ss_device;
+	bool tunnel_t8132_sources;
 };
 
 enum atcphy_t8132_bank {
