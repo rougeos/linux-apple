@@ -1278,6 +1278,7 @@ impl SepData {
             }
 
             if rotate_keybag {
+                let _clear_window = crate::xart_guard::KeybagClearWindow::open(10_000);
                 let mut new_secret_bytes = KVec::new();
                 new_secret_bytes.resize(crate::SKS_SECRET_LEN, 0u8, GFP_KERNEL)?;
                 shim::random_bytes(&mut new_secret_bytes)?;
