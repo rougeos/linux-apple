@@ -21,6 +21,9 @@ extern "C" {
     fn sep_sensor_xfer(tx: *const c_void, rx: *mut c_void, len: usize) -> c_int;
     fn sep_sensor_xfer_tx(tx: *const c_void, len: usize) -> c_int;
     fn sep_sensor_xfer2(tx: *const c_void, tx_len: usize, rx: *mut c_void, rx_len: usize) -> c_int;
+    fn sep_sensor_set_wake_on_touch(enabled: c_int);
+    fn sep_sensor_wake_armed() -> c_int;
+    fn sep_sensor_consume_wake_capture(finger_present: c_int) -> c_int;
     fn sep_sensor_irq_setup() -> c_int;
     fn sep_sensor_irq_available() -> c_int;
     fn sep_sensor_irq_arm();
@@ -149,6 +152,35 @@ const CMD_GET_STATUS: [u8; CMD_LEN] = [0x80, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00]
 pub(crate) const CMD_SOFT_RESET: [u8; CMD_LEN] = [0x80, 0x14, 0x00, 0x07, 0x00, 0x00, 0x00];
 pub(crate) const SOFT_RESET_SETTLE_MS: u32 = 3;
 const CMD_IDLE: [u8; CMD_LEN] = [0x80, 0x30, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// Sensor low-power sleep command.
+pub(crate) const CMD_SLEEP: [u8; CMD_LEN] = [0x80, 0x31, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// SPI loopback self-check command.
+pub(crate) const OP_LOOPBACK: u8 = 0x34;
+pub(crate) const LOOPBACK_FRAME_LEN: usize = 20;
+pub(crate) const LOOPBACK_PAYLOAD_LEN: usize = LOOPBACK_FRAME_LEN - CMD_LEN;
+const LOOPBACK_HEADER: [u8; CMD_LEN] = [0x80, OP_LOOPBACK, 0x00, LOOPBACK_FRAME_LEN as u8, 0x00, 0x00, 0x00];
+/// Wake-button capture command.
+pub(crate) const OP_WAKE_CAPTURE: u8 = 0x43;
+pub(crate) const CMD_WAKE_CAPTURE: [u8; CMD_LEN] = [0x80, OP_WAKE_CAPTURE, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// Low-power finger-detect arming command.
+pub(crate) const OP_ARM_FINGER_DETECT: u8 = 0x48;
+pub(crate) const CMD_ARM_FINGER_DETECT: [u8; CMD_LEN] = [0x80, OP_ARM_FINGER_DETECT, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// Wake-on-touch configuration parameters.
+pub(crate) const WAKE_CONFIG_MAGIC: u32 = 0xE3FF_8001;
+pub(crate) const WAKE_CONFIG_PAYLOAD_LEN: usize = 54;
+pub(crate) const WAKE_CONFIG_FRAME_LEN: usize = CMD_LEN + WAKE_CONFIG_PAYLOAD_LEN;
+pub(crate) const WAKE_PIN_FLAG_ENABLE: u8 = 0x01;
+pub(crate) const WAKE_PIN_FLAG_CAPTURE: u8 = 0x02;
+pub(crate) const WAKE_PIN_FLAG_KEEP_FDET: u8 = 0x04;
+pub(crate) const WAKE_SCAN_INTERVAL_US: u32 = 0x20000;
+pub(crate) const WAKE_SCAN_MAX_US: u32 = 0x13333;
+pub(crate) const WAKE_SCAN_RESET_US: u32 = 0x9999;
+
+static_assert!(LOOPBACK_FRAME_LEN == 20);
+static_assert!(LOOPBACK_PAYLOAD_LEN == 13);
+static_assert!(WAKE_CONFIG_PAYLOAD_LEN == 54);
+static_assert!(WAKE_CONFIG_FRAME_LEN == 61);
+
 const CMD_START_CAPTURE: [u8; CMD_LEN] = [0x80, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00];
 // Stops imaging but keeps the finger detector running: the sensor falls to
 // idle (state 0) when the finger is lifted. macOS sends it after the frames of
@@ -390,6 +422,274 @@ pub(crate) fn pause_capture() -> Result<()> {
 
 pub(crate) fn setup_patch_enable() -> Result<()> {
     command(&CMD_SETUP_PATCH_ENABLE)
+}
+
+/// Configures the opt-in wake-on-touch policy in `sensor_shim.c` (`default = false`).
+pub(crate) fn set_wake_on_touch(enabled: bool) {
+    // SAFETY: writes one atomic flag in `sensor_shim.c`.
+    unsafe { sep_sensor_set_wake_on_touch(if enabled { 1 } else { 0 }) };
+}
+
+/// Returns whether the sensor shim currently has wake-on-touch armed or pending.
+#[allow(dead_code)]
+pub(crate) fn wake_armed() -> bool {
+    // SAFETY: acquires sensor mutex internally and returns an integer boolean.
+    unsafe { sep_sensor_wake_armed() != 0 }
+}
+
+/// Consumes any pending post-wake capture or idle disarm in `sensor_shim.c`.
+#[allow(dead_code)]
+pub(crate) fn consume_wake_capture(finger_present: bool) -> Result<bool> {
+    // SAFETY: acquires sensor mutex internally; returns 1 on capture, 0 on disarm, <0 on error.
+    let rc = unsafe { sep_sensor_consume_wake_capture(if finger_present { 1 } else { 0 }) };
+    check(rc)?;
+    Ok(rc > 0)
+}
+
+/// Encodes an SPI loopback frame.
+#[allow(dead_code)]
+pub(crate) fn encode_loopback_frame(payload: &[u8; LOOPBACK_PAYLOAD_LEN]) -> [u8; LOOPBACK_FRAME_LEN] {
+    let mut frame = [0u8; LOOPBACK_FRAME_LEN];
+    frame[..CMD_LEN].copy_from_slice(&LOOPBACK_HEADER);
+    frame[CMD_LEN..].copy_from_slice(payload);
+    frame
+}
+
+/// Validates and decodes an SPI loopback reply frame.
+#[allow(dead_code)]
+pub(crate) fn decode_loopback_frame(frame: &[u8; LOOPBACK_FRAME_LEN]) -> Result<[u8; LOOPBACK_PAYLOAD_LEN]> {
+    if frame[..CMD_LEN] != LOOPBACK_HEADER {
+        return Err(EIO);
+    }
+    let mut out = [0u8; LOOPBACK_PAYLOAD_LEN];
+    out.copy_from_slice(&frame[CMD_LEN..]);
+    Ok(out)
+}
+
+/// Runs an SPI link liveness self-check, rejecting all-zero or all-0xFF payloads.
+#[allow(dead_code)]
+pub(crate) fn loopback_check_with<FXfer>(
+    payload: &[u8; LOOPBACK_PAYLOAD_LEN],
+    mut xfer: FXfer,
+) -> Result<()>
+where
+    FXfer: FnMut(&[u8; LOOPBACK_FRAME_LEN], &mut [u8; LOOPBACK_FRAME_LEN]) -> Result<()>,
+{
+    if payload.iter().all(|&b| b == 0) || payload.iter().all(|&b| b == 0xff) {
+        return Err(EINVAL);
+    }
+    let tx = encode_loopback_frame(payload);
+    let mut rx = [0u8; LOOPBACK_FRAME_LEN];
+    xfer(&tx, &mut rx)?;
+    let reply = decode_loopback_frame(&rx)?;
+    if reply != *payload {
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// Hardware wrapper for the SPI link liveness self-check.
+#[allow(dead_code)]
+pub(crate) fn loopback_self_check(payload: &[u8; LOOPBACK_PAYLOAD_LEN]) -> Result<()> {
+    loopback_check_with(payload, |tx, rx| {
+        // SAFETY: both fixed-size arrays are `LOOPBACK_FRAME_LEN` bytes and live across the call.
+        check(unsafe { sep_sensor_xfer(tx.as_ptr().cast(), rx.as_mut_ptr().cast(), LOOPBACK_FRAME_LEN) })
+    })
+}
+
+/// Arms low-power capacitive finger detection.
+#[allow(dead_code)]
+pub(crate) fn arm_finger_detect() -> Result<()> {
+    command(&CMD_ARM_FINGER_DETECT)
+}
+
+/// Triggers wake-button fingerprint capture.
+#[allow(dead_code)]
+pub(crate) fn wake_capture() -> Result<()> {
+    command(&CMD_WAKE_CAPTURE)
+}
+
+/// Wake-on-touch configuration payload.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WakeOnPinConfig {
+    pub(crate) flags: u8,
+    pub(crate) pin_mode: u8,
+    pub(crate) scan_interval_us: u32,
+    pub(crate) max_scan_us: u32,
+    pub(crate) reset_time_us: u32,
+}
+
+#[allow(dead_code)]
+impl WakeOnPinConfig {
+    pub(crate) const fn default_armed() -> Self {
+        Self {
+            flags: WAKE_PIN_FLAG_ENABLE | WAKE_PIN_FLAG_CAPTURE | WAKE_PIN_FLAG_KEEP_FDET,
+            pin_mode: 1,
+            scan_interval_us: WAKE_SCAN_INTERVAL_US,
+            max_scan_us: WAKE_SCAN_MAX_US,
+            reset_time_us: WAKE_SCAN_RESET_US,
+        }
+    }
+}
+
+/// Encodes the wake-on-touch configuration payload with CRC-16-ANSI.
+#[allow(dead_code)]
+pub(crate) fn encode_wake_on_pin_payload(cfg: &WakeOnPinConfig) -> [u8; WAKE_CONFIG_PAYLOAD_LEN] {
+    let mut payload = [0u8; WAKE_CONFIG_PAYLOAD_LEN];
+    payload[0..4].copy_from_slice(&WAKE_CONFIG_MAGIC.to_le_bytes());
+    payload[4..6].copy_from_slice(&(WAKE_CONFIG_PAYLOAD_LEN as u16).to_le_bytes());
+    payload[6] = cfg.flags;
+    payload[7] = cfg.pin_mode;
+    payload[8..12].copy_from_slice(&cfg.scan_interval_us.to_le_bytes());
+    payload[12..16].copy_from_slice(&cfg.max_scan_us.to_le_bytes());
+    payload[16..20].copy_from_slice(&cfg.reset_time_us.to_le_bytes());
+    let crc = crc16_ansi(&payload[..WAKE_CONFIG_PAYLOAD_LEN - CRC_LEN]);
+    payload[WAKE_CONFIG_PAYLOAD_LEN - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
+    payload
+}
+
+/// Encodes the wake-on-touch configuration frame.
+#[allow(dead_code)]
+pub(crate) fn encode_wake_on_pin_frame(cfg: &WakeOnPinConfig) -> [u8; WAKE_CONFIG_FRAME_LEN] {
+    let mut frame = [0u8; WAKE_CONFIG_FRAME_LEN];
+    frame[0] = 0x80;
+    frame[1] = OP_WAKE_CAPTURE;
+    frame[2..4].copy_from_slice(&(WAKE_CONFIG_FRAME_LEN as u16).to_be_bytes());
+    let payload = encode_wake_on_pin_payload(cfg);
+    frame[CMD_LEN..].copy_from_slice(&payload);
+    frame
+}
+
+/// Validates and decodes a wake-on-touch configuration frame.
+#[allow(dead_code)]
+pub(crate) fn decode_wake_on_pin_frame(frame: &[u8; WAKE_CONFIG_FRAME_LEN]) -> Result<WakeOnPinConfig> {
+    if frame[0] != 0x80
+        || frame[1] != OP_WAKE_CAPTURE
+        || u16::from_be_bytes([frame[2], frame[3]]) as usize != WAKE_CONFIG_FRAME_LEN
+        || frame[4..7] != [0, 0, 0]
+    {
+        return Err(EINVAL);
+    }
+    let payload = &frame[CMD_LEN..];
+    let cmd_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let plen = u16::from_le_bytes([payload[4], payload[5]]) as usize;
+    if cmd_id != WAKE_CONFIG_MAGIC || plen != WAKE_CONFIG_PAYLOAD_LEN {
+        return Err(EINVAL);
+    }
+    if payload[20..WAKE_CONFIG_PAYLOAD_LEN - CRC_LEN]
+        .iter()
+        .any(|&b| b != 0)
+    {
+        return Err(EINVAL);
+    }
+    let expected_crc = crc16_ansi(&payload[..WAKE_CONFIG_PAYLOAD_LEN - CRC_LEN]);
+    let got_crc = u16::from_le_bytes([
+        payload[WAKE_CONFIG_PAYLOAD_LEN - 2],
+        payload[WAKE_CONFIG_PAYLOAD_LEN - 1],
+    ]);
+    if expected_crc != got_crc {
+        return Err(EIO);
+    }
+    Ok(WakeOnPinConfig {
+        flags: payload[6],
+        pin_mode: payload[7],
+        scan_interval_us: u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]),
+        max_scan_us: u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]),
+        reset_time_us: u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]),
+    })
+}
+
+/// Sleep/wake state for opt-in biometric `wake_on_touch`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeOnTouchState {
+    ActiveIdle,
+    SleepingPoweredOff,
+    SleepingFingerDetectArmed,
+}
+
+/// Outcome of waking from sleep in [`WakeOnTouchMachine`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeOutcome {
+    NoWakeArmed,
+    WakeCaptured,
+    DisarmedIdle,
+}
+
+/// Pure state machine driving Mesa sleep/wake with opt-in `wake_on_touch`.
+#[allow(dead_code)]
+pub(crate) struct WakeOnTouchMachine {
+    state: WakeOnTouchState,
+    cfg: WakeOnPinConfig,
+}
+
+#[allow(dead_code)]
+impl WakeOnTouchMachine {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: WakeOnTouchState::ActiveIdle,
+            cfg: WakeOnPinConfig::default_armed(),
+        }
+    }
+
+    pub(crate) fn state(&self) -> WakeOnTouchState {
+        self.state
+    }
+
+    pub(crate) fn enter_sleep<FSend, FPower>(
+        &mut self,
+        wake_on_touch: bool,
+        powered: bool,
+        mut send: FSend,
+        mut set_power: FPower,
+    ) -> Result<WakeOnTouchState>
+    where
+        FSend: FnMut(&[u8]) -> Result<()>,
+        FPower: FnMut(bool) -> Result<()>,
+    {
+        if !powered {
+            self.state = WakeOnTouchState::SleepingPoweredOff;
+            return Ok(self.state);
+        }
+        if wake_on_touch {
+            let frame = encode_wake_on_pin_frame(&self.cfg);
+            if send(&frame).is_ok() && send(&CMD_ARM_FINGER_DETECT).is_ok() {
+                self.state = WakeOnTouchState::SleepingFingerDetectArmed;
+                return Ok(self.state);
+            }
+            // Bus failure while arming falls back safely to standard sleep + power-off.
+        }
+        let _ = send(&CMD_SLEEP);
+        set_power(false)?;
+        self.state = WakeOnTouchState::SleepingPoweredOff;
+        Ok(self.state)
+    }
+
+    pub(crate) fn on_wake<FSend, FStatus>(
+        &mut self,
+        mut send: FSend,
+        mut read_status: FStatus,
+    ) -> Result<WakeOutcome>
+    where
+        FSend: FnMut(&[u8]) -> Result<()>,
+        FStatus: FnMut() -> Result<Status>,
+    {
+        let prev = self.state;
+        self.state = WakeOnTouchState::ActiveIdle;
+        if prev != WakeOnTouchState::SleepingFingerDetectArmed {
+            return Ok(WakeOutcome::NoWakeArmed);
+        }
+        let st = read_status()?;
+        if st.finger_present() {
+            send(&CMD_WAKE_CAPTURE)?;
+            Ok(WakeOutcome::WakeCaptured)
+        } else {
+            send(&CMD_IDLE)?;
+            Ok(WakeOutcome::DisarmedIdle)
+        }
+    }
 }
 
 fn send_framed(frame_type: u8, payload: &[u8]) -> Result<()> {
@@ -1127,5 +1427,156 @@ mod status_tests {
             || false,
         );
         assert_eq!(out, RecoveryOutcome::Failed);
+    }
+
+    #[test]
+    fn loopback_frame_round_trip_and_liveness_validation() {
+        let token: [u8; LOOPBACK_PAYLOAD_LEN] = *b"TEST-TOKEN-01";
+        let frame = encode_loopback_frame(&token);
+        assert_eq!(frame.len(), 20);
+        assert_eq!(&frame[0..7], &[0x80, 0x34, 0x00, 0x14, 0x00, 0x00, 0x00]);
+        assert_eq!(decode_loopback_frame(&frame).unwrap(), token);
+
+        // Healthy SPI loopback passes liveness check.
+        assert!(loopback_check_with(&token, |tx, rx| {
+            rx.copy_from_slice(tx);
+            Ok(())
+        })
+        .is_ok());
+
+        // Corrupted payload or bad header fails with EIO.
+        assert_eq!(
+            loopback_check_with(&token, |tx, rx| {
+                rx.copy_from_slice(tx);
+                rx[19] ^= 0x01;
+                Ok(())
+            }),
+            Err(EIO)
+        );
+        assert_eq!(
+            loopback_check_with(&token, |_, rx| {
+                rx.fill(0xff);
+                Ok(())
+            }),
+            Err(EIO)
+        );
+
+        // Degenerate all-zero or all-0xFF tokens are rejected up front.
+        assert_eq!(
+            loopback_check_with(&[0u8; LOOPBACK_PAYLOAD_LEN], |tx, rx| {
+                rx.copy_from_slice(tx);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            loopback_check_with(&[0xffu8; LOOPBACK_PAYLOAD_LEN], |tx, rx| {
+                rx.copy_from_slice(tx);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn wake_on_touch_state_machine() {
+        assert_eq!(CMD_WAKE_CAPTURE, [0x80, 0x43, 0x00, 0x07, 0x00, 0x00, 0x00]);
+        assert_eq!(CMD_ARM_FINGER_DETECT, [0x80, 0x48, 0x00, 0x07, 0x00, 0x00, 0x00]);
+
+        // Wake-on-touch config frame encodes and validates CRC-16-ANSI.
+        let cfg = WakeOnPinConfig::default_armed();
+        let mut frame = encode_wake_on_pin_frame(&cfg);
+        assert_eq!(frame.len(), WAKE_CONFIG_FRAME_LEN);
+        assert_eq!(&frame[0..7], &[0x80, 0x43, 0x00, 0x3d, 0x00, 0x00, 0x00]);
+        assert_eq!(&frame[7..11], &WAKE_CONFIG_MAGIC.to_le_bytes());
+        assert_eq!(&frame[11..13], &(WAKE_CONFIG_PAYLOAD_LEN as u16).to_le_bytes());
+        assert_eq!(decode_wake_on_pin_frame(&frame).unwrap(), cfg);
+
+        // Bit flip invalidates CRC-16-ANSI.
+        frame[15] ^= 0x80;
+        assert_eq!(decode_wake_on_pin_frame(&frame), Err(EIO));
+
+        // Default wake_on_touch=false powers off with CMD_SLEEP.
+        let mut sm = WakeOnTouchMachine::new();
+        let mut last_op = 0u8;
+        let mut power_off_calls = 0u32;
+        let st = sm
+            .enter_sleep(
+                false,
+                true,
+                |buf| {
+                    last_op = buf[1];
+                    Ok(())
+                },
+                |on| {
+                    if !on {
+                        power_off_calls += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(st, WakeOnTouchState::SleepingPoweredOff);
+        assert_eq!(last_op, 0x31);
+        assert_eq!(power_off_calls, 1);
+        assert_eq!(
+            sm.on_wake(|_| Ok(()), || Ok(Status::parse(&FINGER_ON))).unwrap(),
+            WakeOutcome::NoWakeArmed
+        );
+
+        // Opt-in wake_on_touch=true arms wake-on-touch and keeps rail on.
+        let mut ops = [0u8; 4];
+        let mut op_count = 0usize;
+        let mut wake_power_off = 0u32;
+        let st = sm
+            .enter_sleep(
+                true,
+                true,
+                |buf| {
+                    ops[op_count] = buf[1];
+                    op_count += 1;
+                    Ok(())
+                },
+                |_| {
+                    wake_power_off += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(st, WakeOnTouchState::SleepingFingerDetectArmed);
+        assert_eq!(op_count, 2);
+        assert_eq!(&ops[..2], &[OP_WAKE_CAPTURE, OP_ARM_FINGER_DETECT]);
+        assert_eq!(wake_power_off, 0);
+
+        let mut wake_op = 0u8;
+        let outcome = sm
+            .on_wake(
+                |buf| {
+                    wake_op = buf[1];
+                    Ok(())
+                },
+                || Ok(Status::parse(&FINGER_ON)),
+            )
+            .unwrap();
+        assert_eq!(outcome, WakeOutcome::WakeCaptured);
+        assert_eq!(wake_op, OP_WAKE_CAPTURE);
+        assert_eq!(sm.state(), WakeOnTouchState::ActiveIdle);
+
+        // Armed sleep -> wake without finger disarms via CMD_IDLE.
+        assert_eq!(
+            sm.enter_sleep(true, true, |_| Ok(()), |_| Ok(())).unwrap(),
+            WakeOnTouchState::SleepingFingerDetectArmed
+        );
+        let outcome = sm
+            .on_wake(
+                |buf| {
+                    wake_op = buf[1];
+                    Ok(())
+                },
+                || Ok(Status::parse(&IDLE_LIFTED)),
+            )
+            .unwrap();
+        assert_eq!(outcome, WakeOutcome::DisarmedIdle);
+        assert_eq!(wake_op, 0x30);
     }
 }
