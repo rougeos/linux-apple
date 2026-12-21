@@ -534,6 +534,105 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, saved->cl_ctl2, 0x29U);
 }
 
+struct apple_pcie_test_pme_ack {
+	struct work_struct work;
+	u32 *mmio;
+	u32 pme_reg;
+	bool saw_send;
+	bool saw_cgdis;
+};
+
+static void apple_pcie_test_pme_ack_work(struct work_struct *work)
+{
+	struct apple_pcie_test_pme_ack *ack =
+		container_of(work, struct apple_pcie_test_pme_ack, work);
+	int i;
+
+	for (i = 0; i < 200; i++) {
+		u32 val = READ_ONCE(ack->mmio[ack->pme_reg / 4]);
+
+		if (val & PORT_PME_TURN_OFF_SEND) {
+			ack->saw_send = true;
+			ack->saw_cgdis = !!(READ_ONCE(ack->mmio[PORT_APPCLK / 4]) &
+					    PORT_APPCLK_CGDIS);
+			/* Simulate PME_TO_Ack clearing SEND and link reaching L2. */
+			WRITE_ONCE(ack->mmio[ack->pme_reg / 4],
+				   val & ~PORT_PME_TURN_OFF_SEND);
+			WRITE_ONCE(ack->mmio[PORT_LINKSTS / 4], PORT_LINKSTS_L2);
+			return;
+		}
+		usleep_range(50, 100);
+	}
+}
+
+static void apple_pcie_t8142_s2idle_and_pme_hw_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, t8142_pciec_hw.s2idle_hold_domain);
+	KUNIT_EXPECT_EQ(test, t8142_pciec_hw.port_pme_turn_off,
+			(u32)PORT_T6050_PCIEC_PME_TURN_OFF);
+	KUNIT_EXPECT_EQ(test, t6050_pciec_hw.port_pme_turn_off,
+			(u32)PORT_T6050_PCIEC_PME_TURN_OFF);
+	KUNIT_EXPECT_EQ(test, t8152_pciec_hw.port_pme_turn_off,
+			(u32)PORT_T6050_PCIEC_PME_TURN_OFF);
+}
+
+static void apple_pcie_cio_pme_turn_off_and_drain_test(struct kunit *test)
+{
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct apple_pcie_test_pme_ack ack = {};
+	u32 *mmio;
+	u32 preqs_hdr_off;
+	int l2 = -1;
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	mmio = kunit_kzalloc(test, 0x2000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mmio);
+
+	pcie->hw = &t8142_pciec_hw;
+	port->pcie = pcie;
+	port->base = (void __iomem *)mmio;
+
+	/* PME_Turn_Off -> PME_TO_Ack -> L2 happy path on T8142 PCIe-C (+0x8c). */
+	ack.mmio = mmio;
+	ack.pme_reg = PORT_T6050_PCIEC_PME_TURN_OFF;
+	INIT_WORK(&ack.work, apple_pcie_test_pme_ack_work);
+	schedule_work(&ack.work);
+
+	KUNIT_EXPECT_EQ(test, apple_pcie_cio_pme_turn_off(port, 50000, &l2), 0);
+	flush_work(&ack.work);
+	KUNIT_EXPECT_TRUE(test, ack.saw_send);
+	KUNIT_EXPECT_TRUE(test, ack.saw_cgdis);
+	KUNIT_EXPECT_EQ(test, l2, 0);
+
+	/* Stuck PME_TURN_OFF_SEND without PME_TO_Ack must time out and fail sleep. */
+	WRITE_ONCE(mmio[PORT_LINKSTS / 4], 0);
+	l2 = 0;
+	KUNIT_EXPECT_EQ(test, apple_pcie_cio_pme_turn_off(port, 500, &l2), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, l2, -ENODATA);
+
+	/* Upstream/DART transaction idle checks must reject in-flight traffic. */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_tunnel_transactions_idle(port));
+
+	WRITE_ONCE(mmio[PORT_OUTS_NPREQS / 4], PORT_OUTS_NPREQS_REQ);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_tunnel_transactions_idle(port));
+	WRITE_ONCE(mmio[PORT_OUTS_NPREQS / 4], 0);
+
+	preqs_hdr_off = apple_pcie_port_tunctrl(port) - PORT_TUNCTRL + PORT_OUTS_PREQS_HDR;
+	WRITE_ONCE(mmio[preqs_hdr_off / 4], 1);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_tunnel_transactions_idle(port));
+	WRITE_ONCE(mmio[preqs_hdr_off / 4], 0);
+
+	WRITE_ONCE(mmio[PORT_OUTS_CPLS / 4], PORT_OUTS_CPLS_WAIT);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_tunnel_transactions_idle(port));
+	WRITE_ONCE(mmio[PORT_OUTS_CPLS / 4], 0);
+
+	KUNIT_EXPECT_TRUE(test, apple_pcie_tunnel_transactions_idle(port));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -547,6 +646,8 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
+	KUNIT_CASE(apple_pcie_t8142_s2idle_and_pme_hw_test),
+	KUNIT_CASE(apple_pcie_cio_pme_turn_off_and_drain_test),
 	{}
 };
 
