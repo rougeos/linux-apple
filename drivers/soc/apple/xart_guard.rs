@@ -100,6 +100,8 @@ pub(crate) enum Rewrite {
     BootPolicy = 3,
     /// First-time identity keybag setup (COPY_KEYBAG and initial activation).
     KeybagSetup = 4,
+    /// Rotating Linux's identity keybag secret (`SEP_KEY_CLEAR` / `OP_SKS_CHANGE_SECRET`).
+    KeybagClear = 5,
 }
 
 impl Rewrite {
@@ -109,6 +111,7 @@ impl Rewrite {
             2 => Some(Rewrite::KeybagCreate),
             3 => Some(Rewrite::BootPolicy),
             4 => Some(Rewrite::KeybagSetup),
+            5 => Some(Rewrite::KeybagClear),
             _ => None,
         }
     }
@@ -120,6 +123,7 @@ impl Rewrite {
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
             Rewrite::BootPolicy => "for a boot-policy request from root",
             Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
+            Rewrite::KeybagClear => "while rotating Linux's identity keybag secret",
         }
     }
 }
@@ -259,6 +263,41 @@ impl BootPolicyWindow {
 impl Drop for BootPolicyWindow {
     fn drop(&mut self) {
         BOOT_POLICY_UNTIL.store(0, Relaxed);
+    }
+}
+
+/// Until when (boot time, ns) a `SEP_KEY_CLEAR` (`OP_SKS_CHANGE_SECRET`)
+/// window is open; 0 when closed.
+static KEYBAG_CLEAR_UNTIL: Atomic<u64> = Atomic::new(0);
+
+/// Maximum pre-Linux kind-4 rewrites allowed across `SEP_KEY_CLEAR` calls in
+/// one boot: each must target a record the enclave already read this boot and
+/// saves its previous value in [`PREVIOUS_PATH`].
+pub(crate) const MAX_KEYBAG_CLEAR_REWRITES: u32 = 8;
+
+fn keybag_clear_open() -> bool {
+    crate::shim::boottime_ns() < KEYBAG_CLEAR_UNTIL.load(Relaxed)
+}
+
+/// Guarded window covering `OP_SKS_CHANGE_SECRET` and the subsequent
+/// `COPY_KEYBAG` during root-only `SEP_KEY_CLEAR` (`refkey_clear_machine()`).
+/// While open, only pre-Linux kind-4 records already read this boot may be
+/// rewritten (never deleted), up to [`MAX_KEYBAG_CLEAR_REWRITES`] per boot.
+/// Closes when dropped or at its deadline, whichever comes first.
+pub(crate) struct KeybagClearWindow(());
+
+impl KeybagClearWindow {
+    /// Opens the window for at most `ms`. The caller holds `key_bag_lock`.
+    pub(crate) fn open(ms: u32) -> KeybagClearWindow {
+        let until = crate::shim::boottime_ns().saturating_add(u64::from(ms) * 1_000_000);
+        KEYBAG_CLEAR_UNTIL.store(until, Relaxed);
+        KeybagClearWindow(())
+    }
+}
+
+impl Drop for KeybagClearWindow {
+    fn drop(&mut self) {
+        KEYBAG_CLEAR_UNTIL.store(0, Relaxed);
     }
 }
 
@@ -614,6 +653,12 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     allowance: Option<Allowance>,
     /// This boot's window rewrite is used.
     window_used: bool,
+    /// Pre-Linux kind-4 record already rewritten during `Rewrite::KeybagCreate`.
+    /// On M1 Sepos13, CREATE_KEYBAG updates the same locker record twice
+    /// (before and after creating Linux's new session record); allowing a
+    /// repeat rewrite of that exact key within `MAX_KEYBAG_SETUP_REWRITES`
+    /// keeps every other pre-Linux macOS record strictly refused.
+    create_rewritten: Option<Key>,
     /// Pre-Linux kind-4 rewrites used during this boot's window/setup.
     setup_rewrites: u32,
     /// Why the write just allowed rewrites an existing record; its previous
@@ -625,6 +670,10 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     boot_policy: fn() -> bool,
     /// Rewrites boot-policy windows let through so far.
     boot_policy_rewrites: u32,
+    /// Whether a `SEP_KEY_CLEAR` window is open now; tests set their own.
+    keybag_clear: fn() -> bool,
+    /// Rewrites `SEP_KEY_CLEAR` windows let through so far.
+    keybag_clear_rewrites: u32,
 }
 
 impl Guard {
@@ -659,11 +708,14 @@ impl<F: ListFile> Guard<F> {
             report: false,
             allowance: None,
             window_used: false,
+            create_rewritten: None,
             setup_rewrites: 0,
             save_previous: None,
             window: open_window,
             boot_policy: boot_policy_open,
             boot_policy_rewrites: 0,
+            keybag_clear: keybag_clear_open,
+            keybag_clear_rewrites: 0,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -865,15 +917,37 @@ impl<F: ListFile> Guard<F> {
             self.boot_policy_rewrites += 1;
             return Some(Rewrite::BootPolicy);
         }
+        if (self.keybag_clear)() {
+            if self.keybag_clear_rewrites >= MAX_KEYBAG_CLEAR_REWRITES || !self.was_read(key) {
+                return None;
+            }
+            self.keybag_clear_rewrites += 1;
+            return Some(Rewrite::KeybagClear);
+        }
         let why = (self.window)()?;
         match why {
-            Rewrite::PolicyChange | Rewrite::KeybagCreate => {
+            Rewrite::PolicyChange => {
                 if self.window_used || self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES {
                     return None;
                 }
                 self.window_used = true;
                 self.setup_rewrites += 1;
                 Some(why)
+            }
+            Rewrite::KeybagCreate => {
+                if !self.window_used && self.setup_rewrites < MAX_KEYBAG_SETUP_REWRITES {
+                    self.window_used = true;
+                    self.create_rewritten = Some(*key);
+                    self.setup_rewrites += 1;
+                    Some(why)
+                } else if self.create_rewritten == Some(*key)
+                    && self.setup_rewrites < MAX_KEYBAG_SETUP_REWRITES
+                {
+                    self.setup_rewrites += 1;
+                    Some(why)
+                } else {
+                    None
+                }
             }
             Rewrite::KeybagSetup => {
                 if self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES || !self.was_read(key) {
@@ -883,7 +957,7 @@ impl<F: ListFile> Guard<F> {
                 self.setup_rewrites += 1;
                 Some(Rewrite::KeybagSetup)
             }
-            Rewrite::BootPolicy => None,
+            Rewrite::BootPolicy | Rewrite::KeybagClear => None,
         }
     }
 
@@ -1451,14 +1525,46 @@ mod tests {
         assert_eq!(guard.take_save_previous(), None);
         assert_eq!(guard.check(&Key::root(2), true), Ok(()));
         assert_eq!(guard.take_save_previous(), None);
-        // The one rewrite, which saves the previous value first.
+        // M1 Sepos13 CREATE_KEYBAG rewrites the same pre-Linux kind-4 record
+        // twice (before and after creating Linux's session record); both are
+        // permitted within MAX_KEYBAG_SETUP_REWRITES, while any other pre-Linux
+        // record and deletes remain strictly refused.
         assert_eq!(guard.check(&attach, true), Ok(()));
         assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
-        // Only one: neither the same record again nor another one.
-        assert_eq!(guard.check(&attach, true), Err(EPERM));
         assert_eq!(guard.check(&other, true), Err(EPERM));
+        assert_eq!(guard.check(&attach, false), Err(EPERM));
+        assert_eq!(guard.check(&attach, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        assert_eq!(guard.check(&other, true), Err(EPERM));
+        // Still bounded by MAX_KEYBAG_SETUP_REWRITES (3 total).
+        assert_eq!(guard.check(&attach, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        assert_eq!(guard.check(&attach, true), Err(EPERM));
         // Only the new record is Linux's.
         assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
+        Ok(())
+    }
+
+    #[test]
+    fn m1_sepos13_create_keybag_same_record_twice_refuses_other_and_delete() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, macos_other, linux_new) = (session(10), session(11), session(12));
+        let mut guard = Guard::with_file(1, keys(&[locker, macos_other])?, Ok(mem(&bytes)));
+        guard.window = || Some(Rewrite::KeybagCreate);
+
+        // 1st write of pre-Linux kind-4 locker before creating Linux session record.
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        // Linux new session record is adopted without consuming setup_rewrites.
+        assert_eq!(guard.check(&linux_new, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+        // 2nd write of the exact same pre-Linux locker succeeds.
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        // Any other pre-Linux macOS record or any delete is strictly refused.
+        assert_eq!(guard.check(&macos_other, true), Err(EPERM));
+        assert_eq!(guard.check(&locker, false), Err(EPERM));
+        assert_eq!(listed(&bytes).as_slice(), &[Some(linux_new)]);
         Ok(())
     }
 
@@ -1753,6 +1859,37 @@ mod tests {
             assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
         }
         assert_eq!(guard.check(&d, true), Err(EPERM));
+        assert!(listed(&bytes).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn keybag_clear_window_rewrites_read_kind_4_only_and_enforces_cap() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (read_locker, unread_locker) = (session(20), session(21));
+        let kind3 = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(
+            1,
+            keys(&[read_locker, unread_locker, kind3])?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_read(&read_locker);
+
+        // Closed: refused.
+        assert_eq!(guard.check(&read_locker, true), Err(EPERM));
+
+        // Open: read kind-4 record passes up to MAX_KEYBAG_CLEAR_REWRITES;
+        // unread records, non-kind-4 records, and deletes are strictly refused.
+        guard.keybag_clear = || true;
+        assert_eq!(guard.check(&unread_locker, true), Err(EPERM));
+        assert_eq!(guard.check(&kind3, true), Err(EPERM));
+        assert_eq!(guard.check(&read_locker, false), Err(EPERM));
+        for _ in 0..MAX_KEYBAG_CLEAR_REWRITES {
+            assert_eq!(guard.check(&read_locker, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagClear));
+        }
+        assert_eq!(guard.check(&read_locker, true), Err(EPERM));
+        // Nothing adopted as Linux-owned.
         assert!(listed(&bytes).is_empty());
         Ok(())
     }
