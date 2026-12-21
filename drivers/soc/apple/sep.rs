@@ -181,7 +181,7 @@ const OOL_SIZE_SBIO: usize = 0x4000;
 const OOL_SIZE_SCRD: usize = 0x4000;
 
 const SKS_ALLOC: usize = 0x8000;
-const SKS_SECRET_LEN: usize = 32;
+pub(crate) const SKS_SECRET_LEN: usize = 32;
 const SKS_MAX_CAPTURE: usize = 8;
 const SKS_TIMEOUT_MS: time::Msecs = 2000;
 /// The per-try wait for the 13.5 key store.
@@ -513,6 +513,11 @@ struct SepData {
     // `xart_guard=1` or `keystore_only=1`.
     #[pin]
     pub(crate) persistent_attempts: Mutex<userbag::PersistentAttempts>,
+
+    // Monotonic SEP_KEY_CLEAR generation & pinned active machine ref-key digest
+    // persisted in host_store to prevent replay of pre-clear ref-key blobs.
+    #[pin]
+    pub(crate) machine_secret_epoch: Mutex<refkey::MachineSecretEpoch>,
 
     // The biometric user a match addresses while a touch-gated call on a
     // user-bag key waits (see `BioSubject`); none means the configured user.
@@ -1015,6 +1020,7 @@ impl SepData {
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 account_gates <- new_mutex!(userbag::AccountGates::new()),
                 persistent_attempts <- new_mutex!(userbag::PersistentAttempts::new()),
+                machine_secret_epoch <- new_mutex!(refkey::MachineSecretEpoch::new()),
                 bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
@@ -1352,9 +1358,14 @@ impl SepData {
             Some(hs) => userbag::PersistentAttempts::load_from_store(hs),
             None => userbag::PersistentAttempts::new(),
         };
+        let machine_secret_epoch = match host_store.as_mut() {
+            Some(hs) => refkey::MachineSecretEpoch::load_from_store(hs),
+            None => refkey::MachineSecretEpoch::new(),
+        };
         *data.host_store.lock() = host_store;
         *data.bio_index.lock() = bio_index;
         *data.persistent_attempts.lock() = persistent_attempts;
+        *data.machine_secret_epoch.lock() = machine_secret_epoch;
 
         Ok(())
     }
@@ -2297,10 +2308,20 @@ impl platform::Driver for SepDriver {
             return Err(e);
         }
 
+        if let Err(e) = shim::init_state_dir() {
+            dev_err_ratelimited!(
+                dev,
+                "invalid state_dir module parameter ({:?}); refusing to fall back to ephemeral /var/lib\n",
+                e
+            );
+            return Err(e);
+        }
+
         let data = SepData::new(pdev)?;
 
         // As soon as the fixed facts are known, so a tool can watch the attach
         // from "pending" on. Diagnostics are not worth failing the probe for.
+        diag::state_dir(shim::state_dir());
         let guard = data.with_store(|store| store.guard_state()).flatten();
         let policy = diag::Policy {
             trusted_keys: module_parameters::trusted_keys.value() != 0,
