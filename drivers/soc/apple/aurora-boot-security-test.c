@@ -45,9 +45,12 @@ struct bs_meas_spec {
 static void bs_reset_globals(void)
 {
 	*aurora_bs_test.rec = NULL;
+	*aurora_bs_test.chosen_np = NULL;
+	*aurora_bs_test.manifest_np = NULL;
 	*aurora_bs_test.chain_state = "none";
 	*aurora_bs_test.stage1_enforced = false;
 	*aurora_bs_test.lockdown_reason = "no";
+	aurora_bs_test.clear_pnon_digest();
 }
 
 /* A property with exactly @len bytes of @val, no terminator added. */
@@ -224,6 +227,9 @@ static void bs_exit(struct kunit *test)
 		return;
 	test->priv = NULL;
 	*aurora_bs_test.rec = NULL;
+	*aurora_bs_test.chosen_np = NULL;
+	*aurora_bs_test.manifest_np = NULL;
+	aurora_bs_test.clear_pnon_digest();
 	*aurora_bs_test.chain_state = ctx->old_chain_state;
 	*aurora_bs_test.lockdown_reason = ctx->old_lockdown_reason;
 	*aurora_bs_test.stage1_enforced = ctx->old_stage1_enforced;
@@ -870,6 +876,202 @@ static void bs_measure_record_full_page(struct kunit *test)
 	aurora_bs_test.measure_record();
 }
 
+/* --- iBoot /chosen & /chosen/manifest-properties & pnon cross-check ----- */
+
+static void bs_u32(struct kunit *test, struct device_node *np,
+		   const char *name, u32 val)
+{
+	__be32 be = cpu_to_be32(val);
+
+	bs_raw(test, np, name, &be, sizeof(be));
+}
+
+static void bs_u64(struct kunit *test, struct device_node *np,
+		   const char *name, u64 val)
+{
+	__be64 be = cpu_to_be64(val);
+
+	bs_raw(test, np, name, &be, sizeof(be));
+}
+
+static void bs_iboot_chosen_props_show(struct kunit *test)
+{
+	struct device_node *chosen;
+	char *buf = bs_page(test);
+	u8 bmhash[48], tbpm[48];
+	int i;
+
+	if (!of_chosen)
+		kunit_skip(test, "no /chosen");
+
+	for (i = 0; i < 48; i++) {
+		bmhash[i] = 0x10 + i;
+		tbpm[i] = 0x80 + i;
+	}
+	chosen = bs_create_node(test, of_chosen, "kunit-iboot-chosen");
+	bs_u32(test, chosen, "effective-security-mode-ap", 1);
+	bs_u32(test, chosen, "effective-security-mode-sep", 1);
+	bs_u32(test, chosen, "effective-production-status-ap", 1);
+	bs_u32(test, chosen, "chip-epoch", 2);
+	bs_u32(test, chosen, "mix-n-match-prevention-status", 1);
+	bs_u32(test, chosen, "system-trusted", 1);
+	bs_raw(test, chosen, "boot-manifest-hash", bmhash, sizeof(bmhash));
+	bs_raw(test, chosen, "trusted-boot-policy-measurement", tbpm, sizeof(tbpm));
+	bs_apply(test);
+	*aurora_bs_test.chosen_np = chosen;
+
+	bs_show(aurora_bs_test.iboot_esec_ap, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.iboot_esec_sep, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.iboot_epro_ap, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.iboot_chip_epoch, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "2\n");
+	bs_show(aurora_bs_test.iboot_mix_n_match, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.iboot_system_trusted, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+
+	KUNIT_EXPECT_EQ(test, bs_show(aurora_bs_test.iboot_boot_manifest_hash, buf), 97);
+	KUNIT_EXPECT_EQ(test, strncmp(buf, "10111213", 8), 0);
+	KUNIT_EXPECT_EQ(test, bs_show(aurora_bs_test.iboot_tbpm, buf), 97);
+	KUNIT_EXPECT_EQ(test, strncmp(buf, "80818283", 8), 0);
+}
+
+static void bs_manifest_properties_show(struct kunit *test)
+{
+	struct device_node *chosen, *manifest;
+	char *buf = bs_page(test);
+	u8 bnch[48], snon[20], eply[5] = { 0x01, 0x02, 0x03, 0x04, 0x05 };
+	int i;
+
+	if (!of_chosen)
+		kunit_skip(test, "no /chosen");
+
+	for (i = 0; i < 48; i++)
+		bnch[i] = 0x20 + i;
+	for (i = 0; i < 20; i++)
+		snon[i] = 0xa0 + i;
+
+	chosen = bs_create_node(test, of_chosen, "kunit-iboot-chosen-m");
+	manifest = bs_create_node(test, chosen, "manifest-properties");
+	bs_raw(test, chosen, "boot-manifest-hash", bnch, sizeof(bnch));
+	bs_u64(test, manifest, "CHIP", 0x8103ULL);
+	bs_u32(test, manifest, "BORD", 0x22U); /* 32-bit cell fallback */
+	bs_u64(test, manifest, "ECID", 0x0123456789abcdefULL);
+	bs_u64(test, manifest, "CEPO", 1ULL);
+	bs_u64(test, manifest, "SDOM", 1ULL);
+	bs_u32(test, manifest, "CPRO", 1);
+	bs_u32(test, manifest, "CSEC", 1);
+	bs_raw(test, manifest, "BNCH", bnch, sizeof(bnch));
+	bs_raw(test, manifest, "snon", snon, sizeof(snon));
+	bs_raw(test, manifest, "eply", eply, sizeof(eply));
+	bs_apply(test);
+	*aurora_bs_test.chosen_np = chosen;
+	*aurora_bs_test.manifest_np = manifest;
+
+	bs_show(aurora_bs_test.manifest_chip, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "0x8103\n");
+	bs_show(aurora_bs_test.manifest_bord, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "0x22\n");
+	bs_show(aurora_bs_test.manifest_ecid, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "0x0123456789abcdef\n");
+	bs_show(aurora_bs_test.manifest_cepo, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.manifest_sdom, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "0x1\n");
+	bs_show(aurora_bs_test.manifest_cpro, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	bs_show(aurora_bs_test.manifest_csec, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "1\n");
+	KUNIT_EXPECT_EQ(test, bs_show(aurora_bs_test.manifest_bnch, buf), 97);
+	KUNIT_EXPECT_EQ(test, strncmp(buf, "20212223", 8), 0);
+	KUNIT_EXPECT_EQ(test, bs_show(aurora_bs_test.manifest_snon, buf), 41);
+	KUNIT_EXPECT_EQ(test, strncmp(buf, "a0a1a2a3", 8), 0);
+	bs_show(aurora_bs_test.manifest_eply, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "0102030405\n");
+	bs_show(aurora_bs_test.iboot_bnch_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "match\n");
+}
+
+static void bs_pnon_crosscheck_matrix(struct kunit *test)
+{
+	struct device_node *np, *chosen;
+	char *buf = bs_page(test);
+	u8 good[48], bad[48];
+	int i;
+
+	for (i = 0; i < 48; i++) {
+		good[i] = 0x30 + i;
+		bad[i] = 0x30 + i;
+	}
+	bad[47] ^= 0xff;
+
+	np = bs_test_record(test);
+	chosen = bs_create_node(test, of_chosen, "kunit-chosen-pnon");
+	bs_raw(test, np, "apple,lp-coih", good, sizeof(good));
+	bs_raw(test, chosen, "trusted-boot-policy-measurement", good, sizeof(good));
+	bs_apply(test);
+	*aurora_bs_test.chosen_np = chosen;
+
+	/* No pnon digest published yet (and invalid lengths ignored). */
+	aurora_bs_test.set_pnon_digest(good, 32);
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "unavailable (no pnon digest)\n");
+
+	/* Both iBoot measurement and apple,lp-coih match SEP pnon. */
+	aurora_bs_test.set_pnon_digest(good, sizeof(good));
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "match (iboot+aurora)\n");
+
+	/* Only apple,lp-coih present -> matches. */
+	*aurora_bs_test.chosen_np = NULL;
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "match (apple,lp-coih)\n");
+
+	/* Only iBoot trusted-boot-policy-measurement present -> matches. */
+	*aurora_bs_test.chosen_np = chosen;
+	*aurora_bs_test.rec = NULL;
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "match (trusted-boot-policy-measurement)\n");
+
+	/* SEP pnon disagrees -> mismatch detected. */
+	aurora_bs_test.set_pnon_digest(bad, sizeof(bad));
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "mismatch (trusted-boot-policy-measurement)\n");
+
+	/* Neither DT digest present -> unavailable (no dt digest). */
+	*aurora_bs_test.chosen_np = NULL;
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "unavailable (no dt digest)\n");
+}
+
+static void bs_pnon_crosscheck_detects_tampered_lp_coih(struct kunit *test)
+{
+	struct device_node *np, *chosen;
+	char *buf = bs_page(test);
+	u8 good[48], tampered[48];
+	int i;
+
+	for (i = 0; i < 48; i++) {
+		good[i] = 0x50 + i;
+		tampered[i] = 0x50 + i;
+	}
+	tampered[0] ^= 0x01;
+
+	np = bs_test_record(test);
+	chosen = bs_create_node(test, of_chosen, "kunit-chosen-tamper");
+	bs_raw(test, np, "apple,lp-coih", tampered, sizeof(tampered));
+	bs_raw(test, chosen, "trusted-boot-policy-measurement", good, sizeof(good));
+	bs_apply(test);
+	*aurora_bs_test.chosen_np = chosen;
+
+	aurora_bs_test.set_pnon_digest(good, sizeof(good));
+	bs_show(aurora_bs_test.pnon_crosscheck, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "mismatch (apple,lp-coih)\n");
+}
+
 static struct kunit_case bs_cases[] = {
 	KUNIT_CASE(bs_stage1_no_measurements),
 	KUNIT_CASE_PARAM(bs_stage1_one_measurement, bs_one_gen_params),
@@ -899,6 +1101,10 @@ static struct kunit_case bs_cases[] = {
 	KUNIT_CASE(bs_format_measurements_bounded),
 	KUNIT_CASE(bs_measurements_show_bounded),
 	KUNIT_CASE(bs_measure_record_full_page),
+	KUNIT_CASE(bs_iboot_chosen_props_show),
+	KUNIT_CASE(bs_manifest_properties_show),
+	KUNIT_CASE(bs_pnon_crosscheck_matrix),
+	KUNIT_CASE(bs_pnon_crosscheck_detects_tampered_lp_coih),
 	{}
 };
 
@@ -941,6 +1147,10 @@ static void bs_init_exit(struct kunit *test)
 	}
 	kobject_put(aurora_kobj);
 	aurora_kobj = NULL;
+	of_node_put(manifest_np);
+	manifest_np = NULL;
+	of_node_put(chosen_np);
+	chosen_np = NULL;
 	of_node_put(rec);
 	bs_exit(test);
 }
@@ -1113,12 +1323,72 @@ static void __init bs_init_compatible_list(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "unknown\n");
 }
 
+/* iBoot /chosen + /chosen/manifest-properties expose iboot/ and manifest/ groups. */
+static void __init bs_init_iboot_and_manifest_groups(struct kunit *test)
+{
+	struct device_node *manifest;
+	struct kernfs_node *iboot_kn, *manifest_kn, *kn;
+	u8 bnch[48];
+	int i;
+
+	for (i = 0; i < 48; i++)
+		bnch[i] = 0x40 + i;
+
+	bs_u32(test, of_chosen, "effective-security-mode-ap", 1);
+	bs_u32(test, of_chosen, "system-trusted", 1);
+	bs_raw(test, of_chosen, "boot-manifest-hash", bnch, sizeof(bnch));
+	manifest = bs_create_node(test, of_chosen, "manifest-properties");
+	bs_u64(test, manifest, "CHIP", 0x8103ULL);
+	bs_u64(test, manifest, "ECID", 0x0123456789abcdefULL);
+	bs_u32(test, manifest, "CPRO", 1);
+	bs_raw(test, manifest, "BNCH", bnch, sizeof(bnch));
+	bs_raw(test, manifest, "snon", bnch, 20);
+	bs_init_apply(test);
+
+	/* Even without /chosen/aurora,boot-security, iBoot attestation exposes sysfs. */
+	KUNIT_ASSERT_EQ(test, bs_run_driver_init(), 0);
+	KUNIT_EXPECT_NULL(test, rec);
+	KUNIT_ASSERT_NOT_NULL(test, bs_kobj);
+
+	iboot_kn = kernfs_find_and_get(bs_kobj->sd, "iboot");
+	KUNIT_ASSERT_NOT_NULL(test, iboot_kn);
+	kn = kernfs_find_and_get(iboot_kn, "effective_security_mode_ap");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	kernfs_put(kn);
+	kn = kernfs_find_and_get(iboot_kn, "boot_manifest_hash");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	KUNIT_EXPECT_EQ(test, kn->mode & 0777, 0400);
+	kernfs_put(kn);
+	kernfs_put(iboot_kn);
+
+	manifest_kn = kernfs_find_and_get(bs_kobj->sd, "manifest");
+	KUNIT_ASSERT_NOT_NULL(test, manifest_kn);
+	kn = kernfs_find_and_get(manifest_kn, "CHIP");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	KUNIT_EXPECT_EQ(test, kn->mode & 0777, 0400);
+	kernfs_put(kn);
+	kn = kernfs_find_and_get(manifest_kn, "ECID");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	KUNIT_EXPECT_EQ(test, kn->mode & 0777, 0400);
+	kernfs_put(kn);
+	kn = kernfs_find_and_get(manifest_kn, "snon");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	KUNIT_EXPECT_EQ(test, kn->mode & 0777, 0400);
+	kernfs_put(kn);
+	kn = kernfs_find_and_get(manifest_kn, "BNCH");
+	KUNIT_EXPECT_NOT_NULL(test, kn);
+	KUNIT_EXPECT_EQ(test, kn->mode & 0777, 0400);
+	kernfs_put(kn);
+	kernfs_put(manifest_kn);
+}
+
 static struct kunit_case __refdata bs_init_cases[] = {
 	KUNIT_CASE(bs_init_no_record),
 	KUNIT_CASE(bs_init_wrong_compatible),
 	KUNIT_CASE(bs_init_verified),
 	KUNIT_CASE(bs_init_claims_verified),
 	KUNIT_CASE(bs_init_compatible_list),
+	KUNIT_CASE(bs_init_iboot_and_manifest_groups),
 	{}
 };
 
