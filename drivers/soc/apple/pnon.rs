@@ -67,11 +67,21 @@ impl Layout {
     }
 }
 
-/// The layout the endpoint advertises on M4 Pro: five to seven pages each
-/// way. The driver talks to the endpoint only when it advertises this one.
-/// M1 Pro, M2 and A18 Pro advertise two to four pages; the A18 Pro answers
-/// the recorded request there with a one-byte reply and writes nothing, so
-/// those SEPs speak another version of the service and are left alone.
+/// Minimum and maximum enclave page counts accepted for any `pnon` layout.
+pub(crate) const MIN_PNON_PAGES: u8 = 2;
+pub(crate) const MAX_PNON_PAGES: u8 = 7;
+
+/// The layout the endpoint advertises on M1 (`t8103`/`t6000`/`t6001`/`t6002`),
+/// M2, and A18 Pro: two to four pages each way (`0x0202_0404`).
+pub(crate) const LAYOUT_4: Layout = Layout {
+    send_min: 2,
+    receive_min: 2,
+    send_max: 4,
+    receive_max: 4,
+};
+
+/// The layout the endpoint advertises on M4 Pro and M5: five to seven pages
+/// each way (`0x0505_0707`).
 pub(crate) const LAYOUT_7: Layout = Layout {
     send_min: 5,
     receive_min: 5,
@@ -79,18 +89,50 @@ pub(crate) const LAYOUT_7: Layout = Layout {
     receive_max: 7,
 };
 
-/// The buffer sizes registered for the known layout: the largest send
-/// buffer and the smallest receive buffer it allows, which is what macOS
-/// registers on the M4 Pro (seven pages out, five back).
-pub(crate) fn ool_sizes(word: u32) -> Option<(usize, usize)> {
+/// Validates a `pnon` discovery layout word for `key_store` and returns the
+/// `(send_bytes, receive_bytes)` OOL buffer sizes to register.
+///
+/// Fails closed (`None`) on any malformed or unexpected page geometry:
+/// - page counts below `MIN_PNON_PAGES` (2) or above `MAX_PNON_PAGES` (7),
+/// - inverted ranges (`min > max`) or asymmetric send/receive page bounds,
+/// - degenerate fixed 2-page layouts (`0x0202_0202`),
+/// - cross-tier ranges mixing M1 (2..=4) and M4/M5 (5..=7) bounds, or
+/// - 2..=4 page layouts on `KeyStore::Variant5` (e.g. A18 Pro / J700, whose
+///   `pnon` endpoint returns a 1-byte empty reply to `"hcPB"`).
+pub(crate) fn ool_sizes_for(key_store: crate::profile::KeyStore, word: u32) -> Option<(usize, usize)> {
     let layout = Layout::from_word(word);
-    if layout != LAYOUT_7 {
+    if layout.send_min < MIN_PNON_PAGES
+        || layout.receive_min < MIN_PNON_PAGES
+        || layout.send_min > layout.send_max
+        || layout.receive_min > layout.receive_max
+        || layout.send_max > MAX_PNON_PAGES
+        || layout.receive_max > MAX_PNON_PAGES
+        || layout.send_min != layout.receive_min
+        || layout.send_max != layout.receive_max
+    {
         return None;
     }
+
+    let is_layout_7_tier = layout.send_min >= LAYOUT_7.send_min && layout.send_max <= LAYOUT_7.send_max;
+    let is_m1_layout_4_tier = matches!(key_store, crate::profile::KeyStore::Sepos13 { .. })
+        && layout.send_min >= LAYOUT_4.send_min
+        && layout.send_max <= LAYOUT_4.send_max
+        && layout.send_max >= 3;
+
+    if !is_layout_7_tier && !is_m1_layout_4_tier {
+        return None;
+    }
+
     Some((
         usize::from(layout.send_max) * SEP_PAGE,
         usize::from(layout.receive_min) * SEP_PAGE,
     ))
+}
+
+/// The buffer sizes registered for a Variant-5 enclave's known layout (`LAYOUT_7`
+/// tier: 5..=7 pages each way).
+pub(crate) fn ool_sizes(word: u32) -> Option<(usize, usize)> {
+    ool_sizes_for(crate::profile::KeyStore::Variant5, word)
 }
 
 /// What the driver allocates each way: the largest size [`ool_sizes`]
@@ -230,9 +272,10 @@ pub(crate) const fn rewrites_policy_record(op: u32) -> bool {
     )
 }
 
-/// The operation of a request from userspace, if it is one root may send.
-pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
-    if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
+/// The operation of a request from userspace bounded to `max_send` bytes, if
+/// it is one root may send.
+pub(crate) fn user_op_for(req: &[u8], max_send: usize) -> Option<u32> {
+    if max_send > OOL_SIZE_PNON || req.len() < HEADER_LEN || req.len() > max_send {
         return None;
     }
     let word = |at: usize| u32::from_le_bytes([req[at], req[at + 1], req[at + 2], req[at + 3]]);
@@ -241,6 +284,11 @@ pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
     }
     let op = word(4);
     USER_OPS.contains(&op).then_some(op)
+}
+
+/// The operation of a request from userspace, if it is one root may send.
+pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
+    user_op_for(req, OOL_SIZE_PNON)
 }
 
 /// A commit is the exact transaction frame with no owner context: it carries
@@ -254,14 +302,25 @@ pub(crate) fn header_only_ok(req: &[u8]) -> bool {
     req.len() == HEADER_LEN && req[8..].iter().all(|&b| b == 0)
 }
 
-/// Checks a reply kept whole: `status` and `len` from the mailbox word,
-/// `bytes` the `len` bytes the enclave wrote.
-pub(crate) fn check_full(status: u8, len: u32, bytes: &[u8]) -> Outcome {
+/// Checks a reply kept whole against the registered receive buffer limit
+/// `max_receive`: `status` and `len` from the mailbox word, `bytes` the `len`
+/// bytes the enclave wrote. Fails closed (`Outcome::Malformed`) on truncated,
+/// over-length, or wrongly signed replies.
+pub(crate) fn check_full_bounded(
+    status: u8,
+    len: u32,
+    max_receive: usize,
+    bytes: &[u8],
+) -> Outcome {
     if status != 0 {
         return Outcome::Refused(u32::from(status));
     }
     let len = len as usize;
-    if len < HEADER_LEN || bytes.len() != len {
+    if max_receive > OOL_SIZE_PNON
+        || len < HEADER_LEN
+        || len > max_receive
+        || bytes.len() != len
+    {
         return Outcome::Malformed;
     }
     let word =
@@ -270,6 +329,12 @@ pub(crate) fn check_full(status: u8, len: u32, bytes: &[u8]) -> Outcome {
         return Outcome::Malformed;
     }
     Outcome::Reply { result: word(4) }
+}
+
+/// Checks a reply kept whole: `status` and `len` from the mailbox word,
+/// `bytes` the `len` bytes the enclave wrote.
+pub(crate) fn check_full(status: u8, len: u32, bytes: &[u8]) -> Outcome {
+    check_full_bounded(status, len, OOL_SIZE_PNON, bytes)
 }
 
 /// Checks a digest reply: `status` and `len` from the mailbox word, `bytes`
@@ -421,7 +486,7 @@ impl SepData {
         if !self.endpoint_present(EP_PNON) || !self.pnon_named.load(Relaxed) {
             return None;
         }
-        ool_sizes(self.pnon_layout.load(Relaxed))
+        ool_sizes_for(self.profile.key_store, self.pnon_layout.load(Relaxed))
     }
 
     /// Records the discovery messages of the endpoint.
@@ -519,7 +584,8 @@ impl SepData {
     /// boot-policy window, so a slow request finishes inside its own window
     /// and no keystore request runs in it.
     pub(crate) fn pnon_call(&self, req: &[u8], full: bool) -> Result<(Outcome, KVec<u8>)> {
-        if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
+        let (send_max, _) = self.pnon_offered().ok_or(ENODEV)?;
+        if req.len() < HEADER_LEN || req.len() > send_max {
             return Err(EINVAL);
         }
         let op = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
@@ -626,6 +692,12 @@ impl SepData {
         }
     }
 
+    /// The size of the send buffer registered for the endpoint: the longest
+    /// request it can accept.
+    pub(crate) fn pnon_send_len(&self) -> usize {
+        self.pnon_offered().map_or(0, |(send, _)| send)
+    }
+
     /// The size of the receive buffer registered for the endpoint: the
     /// longest reply it can deliver.
     pub(crate) fn pnon_receive_len(&self) -> usize {
@@ -635,9 +707,10 @@ impl SepData {
     /// Keeps the whole reply of a request from `/dev/sep-pnon`.
     fn on_pnon_full(&self, generation: u64, status: u8, len: u32) {
         let mut bytes = KVec::new();
+        let max_receive = self.pnon_receive_len();
         let outcome = if status != 0 {
-            check_full(status, len, &[])
-        } else if !(HEADER_LEN..=self.pnon_receive_len()).contains(&(len as usize))
+            check_full_bounded(status, len, max_receive, &[])
+        } else if !(HEADER_LEN..=max_receive).contains(&(len as usize))
             || !self.ool_await_written(&self.ool_pnon, 0, len as usize)
         {
             Outcome::Malformed
@@ -645,7 +718,7 @@ impl SepData {
             match self.ool_read(&self.ool_pnon, 0, len as usize) {
                 Ok(b) => {
                     bytes = b;
-                    check_full(status, len, &bytes)
+                    check_full_bounded(status, len, max_receive, &bytes)
                 }
                 Err(_) => Outcome::Malformed,
             }
@@ -829,13 +902,114 @@ mod tests {
         assert_eq!(f.ty, DISCOVER_TYPE_CONFIG);
         assert_eq!(ool_sizes(f.data_lo), Some((0x1c000, 0x14000)));
         assert_eq!(OOL_SIZE_PNON, 0x1c000);
-        // The two-to-four-page layout of M1 Pro, M2 and A18 Pro is left alone.
+        // M1/M2 (Sepos13) accepts the 2..=4 page layout; Variant 5 (A18 Pro)
+        // leaves it alone.
         let f = decode(&Message {
             msg0: DISCOVER_LAYOUT_4,
             msg1: 0,
         });
         assert_eq!(f.param, EP_PNON);
         assert_eq!(ool_sizes(f.data_lo), None);
+        assert_eq!(
+            ool_sizes_for(
+                crate::profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 },
+                f.data_lo
+            ),
+            Some((0x10000, 0x8000))
+        );
+    }
+
+    #[test]
+    fn m1_layout_4_and_m4_layout_7_bounds_and_malformed_layouts() {
+        let sepos13 = crate::profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        let v5 = crate::profile::KeyStore::Variant5;
+
+        // Valid M1 2..=4 page layouts on Sepos13.
+        assert_eq!(ool_sizes_for(sepos13, 0x0202_0404), Some((4 * SEP_PAGE, 2 * SEP_PAGE)));
+        assert_eq!(ool_sizes_for(sepos13, 0x0202_0303), Some((3 * SEP_PAGE, 2 * SEP_PAGE)));
+        assert_eq!(ool_sizes_for(sepos13, 0x0303_0404), Some((4 * SEP_PAGE, 3 * SEP_PAGE)));
+        // Variant 5 (A18 Pro) refuses 2..=4 page layouts.
+        assert_eq!(ool_sizes_for(v5, 0x0202_0404), None);
+        assert_eq!(ool_sizes_for(v5, 0x0202_0303), None);
+
+        // Valid M4/M5 5..=7 page layouts on both key stores.
+        for ks in [sepos13, v5] {
+            assert_eq!(ool_sizes_for(ks, 0x0505_0707), Some((7 * SEP_PAGE, 5 * SEP_PAGE)));
+            assert_eq!(ool_sizes_for(ks, 0x0505_0606), Some((6 * SEP_PAGE, 5 * SEP_PAGE)));
+            assert_eq!(ool_sizes_for(ks, 0x0606_0707), Some((7 * SEP_PAGE, 6 * SEP_PAGE)));
+        }
+
+        // Malformed, inverted, asymmetric, degenerate, cross-tier, and
+        // over-sized layouts fail closed on both key stores.
+        for bad in [
+            0x0000_0000u32, // zero pages
+            0x0101_0404,    // below MIN_PNON_PAGES
+            SKS_LAYOUT,     // 0x0201_0201 asymmetric / receive_min < 2
+            0x0202_0202,    // degenerate fixed 2-page layout
+            0x0404_0202,    // inverted min > max (M1 range)
+            0x0707_0505,    // inverted min > max (M4/M5 range)
+            0x0202_0403,    // asymmetric send_max vs receive_max
+            0x0203_0404,    // asymmetric send_min vs receive_min
+            0x0202_0707,    // cross-tier span
+            0x0505_0808,    // exceeds MAX_PNON_PAGES (7)
+            0x0808_0808,    // above allocated OOL_SIZE_PNON
+            0xffff_ffff,    // bogus all-ones
+        ] {
+            assert_eq!(ool_sizes_for(sepos13, bad), None);
+            assert_eq!(ool_sizes_for(v5, bad), None);
+        }
+    }
+
+    #[test]
+    fn m1_pnon_reply_bounds_reject_truncated_one_byte_and_overlong_replies() {
+        let m1_send = 4 * SEP_PAGE;
+        let m1_recv = 2 * SEP_PAGE;
+        let m4_recv = 5 * SEP_PAGE;
+
+        // Valid digest reply and bounded full replies fit M1 (2 pages) and M4/M5 (5 pages).
+        assert_eq!(
+            check_reply(0, DIGEST_REPLY_LEN as u32, &reply(0x55)),
+            Outcome::Digest([0x55; DIGEST_LEN])
+        );
+        let mut hdr = [0u8; HEADER_LEN + 8];
+        hdr[0..4].copy_from_slice(&REPLY_SIGNATURE.to_le_bytes());
+        hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            check_full_bounded(0, hdr.len() as u32, m1_recv, &hdr),
+            Outcome::Reply { result: 0 }
+        );
+        assert_eq!(
+            check_full_bounded(0, hdr.len() as u32, m4_recv, &hdr),
+            Outcome::Reply { result: 0 }
+        );
+
+        // One-byte reply (A18 Pro style) and truncated headers fail closed.
+        assert_eq!(check_reply(0, 1, &[0u8]), Outcome::Malformed);
+        assert_eq!(check_full_bounded(0, 1, m1_recv, &[0u8]), Outcome::Malformed);
+        assert_eq!(
+            check_full_bounded(0, (HEADER_LEN - 1) as u32, m1_recv, &hdr[..HEADER_LEN - 1]),
+            Outcome::Malformed
+        );
+        // Reply exceeding registered M1 receive window fails closed even if
+        // within OOL_SIZE_PNON.
+        assert_eq!(
+            check_full_bounded(0, (m1_recv + 4) as u32, m1_recv, &hdr),
+            Outcome::Malformed
+        );
+        assert_eq!(
+            check_full_bounded(0, (m4_recv + 4) as u32, m4_recv, &hdr),
+            Outcome::Malformed
+        );
+        // Oversized receive limit (> OOL_SIZE_PNON) is rejected.
+        assert_eq!(
+            check_full_bounded(0, hdr.len() as u32, OOL_SIZE_PNON + SEP_PAGE, &hdr),
+            Outcome::Malformed
+        );
+
+        // Request framing respects M1's 4-page send bound.
+        assert_eq!(user_op_for(&TRACE_REQUEST, m1_send), Some(OP_READ_BLESSED_DIGEST));
+        assert_eq!(user_op_for(&TRACE_REQUEST, HEADER_LEN - 1), None);
+        assert_eq!(user_op_for(&TRACE_REQUEST, OOL_SIZE_PNON + 1), None);
     }
 
     #[test]
