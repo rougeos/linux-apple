@@ -12588,6 +12588,39 @@ static const struct apple_sleep_soc t6001_sleep_soc = {
 };
 
 /*
+ * T6002 (M1 Ultra) is a dual-die T6001 with 20 CPUs and 16 AMCCs across
+ * die 0 and die 1. Single-die T6000/T6001 sleep sequences must never bind
+ * on T6002; deep sleep awaits dual-die UltraFusion support (stay on s2idle).
+ */
+static const struct apple_sleep_soc t6002_sleep_soc = {
+	.unavailable_reason = "T6002 dual-die UltraFusion deep sleep is not implemented; staying on s2idle",
+	.untested = true,
+};
+
+/*
+ * Reject mismatched single-die T6000/T6001 sleep controllers on T6001/T6002
+ * before any hardware access. Returns:
+ *   0           for non-T6001/T6002 machines/profiles (proceed normally)
+ *   1           for T6001 J314c (proceed to full J314c DT inventory check)
+ *   -EOPNOTSUPP for inventory-only T6002 refusal (caller logs unavailable_reason)
+ *   -ENODEV     for any mismatched controller/machine combination
+ */
+static int apple_sleep_t600x_machine_check(const struct apple_sleep_soc *soc,
+					   bool is_t6001, bool is_t6002,
+					   bool is_j314c)
+{
+	if (soc == &t6002_sleep_soc)
+		return is_t6002 ? -EOPNOTSUPP : -ENODEV;
+	if (is_t6002)
+		return -ENODEV;
+	if (soc != &t6001_sleep_soc && !is_t6001 && !is_j314c)
+		return 0;
+	if (!is_t6001 || !is_j314c || soc != &t6001_sleep_soc)
+		return -ENODEV;
+	return 1;
+}
+
+/*
  * J314c's two E and eight P cores. Aff2 distinguishes E from P, so
  * selecting it as the cluster would alias P1 to P0. Check both the DT
  * inventory and Linux's possible targets without assuming logical order.
@@ -12766,18 +12799,22 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	struct device *dev = s->dev;
 	struct device_node *np = dev->of_node;
 	bool t6001 = of_machine_is_compatible("apple,t6001");
+	bool t6002 = of_machine_is_compatible("apple,t6002");
 	bool j314c = of_machine_is_compatible("apple,j314c");
 	const int windows = 27;
 	struct resource res;
 	const char *name;
 	int i, ret;
 
-	if (s->soc != &t6001_sleep_soc && !t6001 && !j314c)
+	ret = apple_sleep_t600x_machine_check(s->soc, t6001, t6002, j314c);
+	if (ret == 0)
 		return 0;
-	if (!t6001 || !j314c || s->soc != &t6001_sleep_soc ||
+	if (ret == -EOPNOTSUPP)
+		return apple_sleep_profile_check(s);
+	if (ret < 0 ||
 	    of_property_count_strings(np, "compatible") != 1 ||
 	    !of_device_is_compatible(np, "apple,t6001-sleep"))
-		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller or board mismatch\n");
+		return dev_err_probe(dev, -ENODEV, "T600x sleep controller or board mismatch\n");
 	/* The binding forbids it: no T6001 has been through its full sleeps and wakes yet. */
 	if (of_property_read_bool(np, "apple,sleep-tested"))
 		return dev_err_probe(dev, -EINVAL, "apple,sleep-tested is not allowed on T6001\n");
@@ -12829,6 +12866,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },
+	{ .compatible = "apple,t6002-sleep", .data = &t6002_sleep_soc },
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },

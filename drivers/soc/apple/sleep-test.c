@@ -16,6 +16,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
 	"apple,t6001-sleep",
+	"apple,t6002-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
@@ -358,6 +359,56 @@ static void apple_sleep_test_t6001_inventory(struct kunit *test)
 	copy->cpu_count = t6000_sleep_soc.cpu_count;
 	copy->require_enclave = t6000_sleep_soc.require_enclave;
 	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
+}
+
+/* Dual-die M1 Ultra (T6002) must refuse single-die T6000/T6001 sleep and stay on s2idle. */
+static void apple_sleep_test_t6002_dual_die_guard(struct kunit *test)
+{
+	const struct apple_sleep_soc *ultra = &t6002_sleep_soc;
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(ultra), -EOPNOTSUPP);
+	KUNIT_EXPECT_NOT_NULL(test, ultra->unavailable_reason);
+	KUNIT_EXPECT_PTR_EQ(test, ultra->ops, NULL);
+	KUNIT_EXPECT_TRUE(test, ultra->untested);
+
+	/* T6002 must reject inherited single-die T6000 and T6001 sleep controllers. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6000_sleep_soc,
+							      false, true, false),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6001_sleep_soc,
+							      false, true, false),
+			-ENODEV);
+	/* T6002 with its own inventory-only compatible returns -EOPNOTSUPP cleanly. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6002_sleep_soc,
+							      false, true, false),
+			-EOPNOTSUPP);
+	/* Non-T6002 machines reject apple,t6002-sleep. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6002_sleep_soc,
+							      true, false, false),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6002_sleep_soc,
+							      false, false, false),
+			-ENODEV);
+}
+
+/* Mac Studio M1 Max (J375c: T6001, !J314c) refuses T6000/T6001 deep sleep; J314c & T6000 keep working. */
+static void apple_sleep_test_j375c_machine_guard(struct kunit *test)
+{
+	/* J375c (t6001, !j314c) rejects both T6000 and J314c-only T6001 deep sleep. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6000_sleep_soc,
+							      true, false, false),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6001_sleep_soc,
+							      true, false, false),
+			-ENODEV);
+	/* J314c (t6001 + j314c) is admitted to the full J314c DT inventory check. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6001_sleep_soc,
+							      true, false, true),
+			1);
+	/* T6000 on T6000 (J314s/J316s) remains unaffected. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_t600x_machine_check(&t6000_sleep_soc,
+							      false, false, false),
+			0);
 }
 
 /* An inventory must never authorize unqualified hardware entry callbacks. */
@@ -1910,6 +1961,8 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_j714s_unchanged),
 	KUNIT_CASE(apple_sleep_test_region_rejects_bad_inventory),
 	KUNIT_CASE(apple_sleep_test_t6001_inventory),
+	KUNIT_CASE(apple_sleep_test_t6002_dual_die_guard),
+	KUNIT_CASE(apple_sleep_test_j375c_machine_guard),
 	KUNIT_CASE(apple_sleep_test_known_profiles),
 	KUNIT_CASE(apple_sleep_test_ops),
 	KUNIT_CASE(apple_sleep_test_words),
