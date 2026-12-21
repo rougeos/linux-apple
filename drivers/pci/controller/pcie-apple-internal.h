@@ -672,6 +672,8 @@ int apple_pcie_radio_resume_noirq(struct apple_pcie *pcie);
 void apple_pcie_radio_complete(struct device *dev);
 
 /* pcie-apple-cio.c */
+int apple_pcie_cio_pme_turn_off(struct apple_pcie_port *port,
+				unsigned long timeout_us, int *l2_out);
 int apple_pcie_cio_suspend(struct apple_pcie *pcie);
 int apple_pcie_cio_resume(struct apple_pcie *pcie);
 
