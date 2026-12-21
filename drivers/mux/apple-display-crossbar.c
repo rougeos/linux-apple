@@ -2153,12 +2153,16 @@ static int apple_dpxbar_t8142_check_routes(struct apple_dpxbar *xbar)
 		bool route_lost, link_lost = false;
 
 		/*
-		 * Without the reference the domain may be off: nothing to read.
-		 * An output the suspend released its reference for is restored
-		 * in full by apple_dpxbar_resume().
+		 * On dual-domain crossbars (common_pd != NULL), without the
+		 * reference the domain may be off: nothing to read, and an
+		 * output the suspend released its reference for is restored in
+		 * full by apple_dpxbar_resume(). On single-domain T8142
+		 * crossbars (common_pd == NULL), genpd already powered the
+		 * device's own domain back on in resume_noirq.
 		 */
-		if (xbar->faulted || state < 0 || !test_bit(i, &xbar->rpm_held) ||
-		    test_bit(i, &xbar->sleep_rpm_released))
+		if (xbar->faulted || state < 0 ||
+		    (xbar->common_pd && (!test_bit(i, &xbar->rpm_held) ||
+					 test_bit(i, &xbar->sleep_rpm_released))))
 			continue;
 		mask = (0xfU << t8142_select_shift[i]) |
 		       (0xfU << t8142_select_shift2[i]);
@@ -2201,7 +2205,7 @@ static int apple_dpxbar_resume_early(struct device *dev)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
 
-	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops || !xbar->common_pd)
+	if (!xbar || xbar->hw->ops != &apple_dpxbar_t8142_ops)
 		return 0;
 	return apple_dpxbar_t8142_check_routes(xbar);
 }
@@ -2969,6 +2973,88 @@ static void apple_dpxbar_t8142_sleep_rpm_underflow_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
 }
 
+static void apple_dpxbar_t8142_wire_register_map_test(struct kunit *test)
+{
+	struct apple_dpxbar *xbar;
+	void *regs;
+	u32 expected_44, expected_40;
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8142-wire",
+				       &apple_dpxbar_hw_t8142, &regs);
+
+	/*
+	 * Verify split mux select: output 1 (DPIN0) -> UFP 2 writes +0x44
+	 * at shifts 0 and 12; output 4 -> UFP 5 writes +0x40 at shifts 0 and 4.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[MUX_DPIN0], 2), 0);
+	expected_44 = (2U << 0) | (2U << 12);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), expected_44);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x40), 0U);
+
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[4], 5), 0);
+	expected_40 = (5U << 0) | (5U << 4);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x40), expected_40);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), expected_44);
+
+	/*
+	 * Configure DPIN0 on PCLK2 (clock=1, select=3) with UHBR=true and
+	 * verify 3-bit UFP_PCLK (+0x20), 3-bit DFP_PCLK (+0x38), Link Rate
+	 * (+0x48), indexed UFP/DFP enables (+0x10/+0x28), DFP_OUT (+0x4c),
+	 * and Commit (+0x3c).
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[MUX_DPIN0], 2, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_up(&xbar->chip->mux[MUX_DPIN0]), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(2), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x08) & BIT(2), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, (readl(xbar->regs + 0x20) >> (3 * 2)) & 0x7U, 3U);
+	KUNIT_EXPECT_EQ(test, (readl(xbar->regs + 0x38) >> 0) & 0x7U, 3U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x48) & BIT(1), (u32)BIT(1));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x10) & BIT(2), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x28) & BIT(0), (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x4c) & BIT(0), (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(2), (u32)BIT(2));
+
+	/* Teardown clears enables/PCLKs and reasserts PD0 (+0x04), UFP_PD (+0x1c), DFP_PD (+0x34). */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_down(&xbar->chip->mux[MUX_DPIN0]), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(2), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x00) & BIT(2), 0U);
+	KUNIT_EXPECT_EQ(test, (readl(xbar->regs + 0x20) >> (3 * 2)) & 0x7U, 0U);
+	KUNIT_EXPECT_EQ(test, (readl(xbar->regs + 0x38) >> 0) & 0x7U, 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x04) & BIT(2), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x1c) & BIT(2), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x34) & BIT(0), (u32)BIT(0));
+}
+
+static void apple_dpxbar_t8142_single_pd_s2idle_restore_test(struct kunit *test)
+{
+	struct apple_dpxbar *xbar;
+	void *regs;
+	const u32 expected_44 = (2U << 0) | (2U << 12);
+
+	/* Single-PD T8142 DT configuration (J813/J704): common_pd == NULL. */
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8142-s2idle",
+				       &apple_dpxbar_hw_t8142, &regs);
+	KUNIT_ASSERT_NULL(test, xbar->common_pd);
+
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[MUX_DPIN0], 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[MUX_DPIN0], 1, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_up(&xbar->chip->mux[MUX_DPIN0]), 0);
+	KUNIT_ASSERT_TRUE(test, xbar->enabled[MUX_DPIN0]);
+
+	/* Simulate ps_atcN_usb power-cycling across s2idle: all MMIO state resets to 0. */
+	memset(regs, 0, 0x1000);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_pm_ops.resume_early(xbar->dev), 0);
+
+	/* Route select (+0x44) must be restored and stale enabled flag cleared. */
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), expected_44);
+	KUNIT_EXPECT_FALSE(test, xbar->enabled[MUX_DPIN0]);
+
+	/* DCP can now reconfigure and bring the link back up cleanly. */
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[MUX_DPIN0], 1, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_link_up(&xbar->chip->mux[MUX_DPIN0]), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x3c) & BIT(2), (u32)BIT(2));
+}
+
 static struct kunit_case apple_dpxbar_test_cases[] = {
 	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
 	KUNIT_CASE(apple_dpxbar_t8142_aux_acquire_test),
@@ -2976,6 +3062,8 @@ static struct kunit_case apple_dpxbar_test_cases[] = {
 	KUNIT_CASE(apple_dpxbar_tunnel_select_removed_test),
 	KUNIT_CASE(apple_dpxbar_t8142_suspend_fail_rollback_test),
 	KUNIT_CASE(apple_dpxbar_t8142_sleep_rpm_underflow_test),
+	KUNIT_CASE(apple_dpxbar_t8142_wire_register_map_test),
+	KUNIT_CASE(apple_dpxbar_t8142_single_pd_s2idle_restore_test),
 	{}
 };
 
