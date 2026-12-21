@@ -231,6 +231,10 @@ enum dcpep_method {
 	 */
 	dcpep_v27_set_block_a119,
 	dcpep_v27_get_block_a120,
+	/* Firmware-27 clamshell commit and runtime property methods. */
+	dcpep_v27_clamshell_commit,
+	dcpep_v27_export_runtime_prop,
+	dcpep_v27_apply_runtime_prop,
 	dcpep_num_methods
 };
 
