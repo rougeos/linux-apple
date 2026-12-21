@@ -71,6 +71,12 @@ impl SepData {
             return Err(EBUSY);
         }
 
+        self.nap.lock().endpoints_mut().hold_for_sleep();
+        if let Err(e) = self.wake_from_nap() {
+            self.nap.lock().on_s2r_resume();
+            return Err(e);
+        }
+
         self.set_sleep_gate(pm::SleepGate::Draining);
         let idle = control::wait_idle(
             proto::CONTROL_TIMEOUT_MS,
@@ -84,6 +90,7 @@ impl SepData {
                 "sleep refused: a request is still waiting for its reply\n"
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(EBUSY);
         }
 
@@ -94,6 +101,7 @@ impl SepData {
                 e
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(e);
         }
 
@@ -146,7 +154,14 @@ impl SepData {
             return Err(e);
         }
         match self.control_wait(&op, idx, tag)? {
-            Some(_) => Ok(()),
+            Some(_) => {
+                if crate::module_parameters::ap_sleep_ready.value() != 0 {
+                    if let Some(mbox) = self.mbox.lock().as_ref() {
+                        let _ = Self::ring(mbox, proto::encode_ap_sleep_ready());
+                    }
+                }
+                Ok(())
+            }
             None => Err(ETIMEDOUT),
         }
     }
@@ -157,6 +172,7 @@ impl SepData {
         let gate = self.sleep_gate();
         if gate == pm::SleepGate::Draining {
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return false;
         }
         if !gate.needs_wake() {
@@ -185,6 +201,7 @@ impl SepData {
             Ok(()) => {
                 self.sleep_at_suspend.store(false, Relaxed);
                 self.set_sleep_gate(pm::SleepGate::Open);
+                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
@@ -222,7 +239,14 @@ impl SepData {
             return Err(e);
         }
         match self.control_wait(&op, idx, tag)? {
-            Some(_) => Ok(()),
+            Some(_) => {
+                if crate::module_parameters::ap_sleep_ready.value() != 0 {
+                    if let Some(mbox) = self.mbox.lock().as_ref() {
+                        let _ = Self::ring(mbox, proto::encode_ap_sleep_ready());
+                    }
+                }
+                Ok(())
+            }
             None => Err(ETIMEDOUT),
         }
     }
