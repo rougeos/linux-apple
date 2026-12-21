@@ -1586,6 +1586,13 @@ static void kbd_keycode(unsigned int keycode, int down, bool hw_raw)
 		kbd->slockstate = 0;
 }
 
+#ifdef CONFIG_RUST
+#include <linux/suspend.h>
+extern bool apple_mtp_vt_defer(struct work_struct *, unsigned int, u16, u16, const char *);
+extern void apple_mtp_vt_poke(struct work_struct *);
+static DECLARE_WORK(apple_mtp_vt_work, apple_mtp_vt_poke);
+#endif
+
 static void kbd_event(struct input_handle *handle, unsigned int event_type,
 		      unsigned int event_code, int value)
 {
@@ -1599,6 +1606,11 @@ static void kbd_event(struct input_handle *handle, unsigned int event_type,
 	}
 
 	tasklet_schedule(&keyboard_tasklet);
+#ifdef CONFIG_RUST
+	if (apple_mtp_vt_defer(&apple_mtp_vt_work, READ_ONCE(pm_suspend_target_state),
+			       handle->dev->id.bustype, handle->dev->id.vendor, handle->dev->name))
+		return;
+#endif
 	do_poke_blanked_console = 1;
 	schedule_console_callback();
 }
