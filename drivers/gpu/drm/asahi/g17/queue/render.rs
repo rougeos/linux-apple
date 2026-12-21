@@ -643,10 +643,7 @@ impl Pair {
     }
     /// The queue record the firmware runs physical queue `qid` of this pair from.
     pub(crate) fn queue_record_va(&self, qid: u8) -> Option<u64> {
-        self.qids().contains(&qid).then(|| {
-            self.memory.graph.queues.gpu_va()
-                + u64::from(qid) * size_of::<crate::g17::fw::queue::QueueRecord>() as u64
-        })
+        self.qids().contains(&qid).then(|| self.memory.graph.queue_va(qid))
     }
     pub(crate) fn set_channel_error(&mut self, pending: bool) {
         self.channel_error = pending;
@@ -2980,9 +2977,6 @@ impl Pair {
         let front = self.active.get_mut(at).ok_or(EIO)?;
         let ordinal = front.ticket.ordinal;
         let context_update = front.context_update;
-        if stampless {
-            retirement::note_stampless(u16::from(self.slot), ordinal);
-        }
         if !front.flist_completed {
             host.complete_render(
                 (!front.qos_completed).then_some(qos),
@@ -2992,6 +2986,14 @@ impl Pair {
             )?;
             front.qos_completed = true;
             front.flist_completed = true;
+        }
+        host.with_render_lock(|| front.packet.completion.note_render_executed());
+        defer(Deferred::Retired(
+            front.packet.completion.clone(),
+            front.packet.check_firmware_producers().map(|()| timestamps),
+        ))?;
+        if stampless {
+            retirement::note_stampless(u16::from(self.slot), ordinal);
         }
         crate::g17::recovery::note_retired(front.published);
         let was_sustained = crate::g17::pairs::sustained(self.heavy_run);
@@ -3011,11 +3013,6 @@ impl Pair {
             &front.packet,
             [timestamps[0], timestamps[3]],
         );
-        host.with_render_lock(|| front.packet.completion.note_render_executed());
-        defer(Deferred::Retired(
-            front.packet.completion.clone(),
-            front.packet.check_firmware_producers().map(|()| timestamps),
-        ))?;
         if stampless || at != 0 {
             // The pass record is no witness that the firmware is done with the descriptor: it
             // can still store the completion stamps through it, and a reused slot names no

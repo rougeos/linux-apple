@@ -213,7 +213,8 @@ static struct device_node *asahi_g17_ps_node(struct device *dev)
 	struct device_node *np, *next;
 
 	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (np && of_device_is_compatible(np, "apple,t6000-pmp-v2-report-entry")) {
+	if (np && (of_device_is_compatible(np, "apple,t6000-pmp-v2-report-entry") ||
+		   of_device_is_compatible(np, "apple,t6050-pmp-v2-report-entry"))) {
 		next = of_parse_phandle(np, "power-domains", 0);
 		of_node_put(np);
 		np = next;
@@ -628,9 +629,12 @@ static int asahi_g17_commit_stop(void *data)
 	}
 	apple_sleep_note_sub(2);
 	if (c->raise_ret) {
-		/* Its registers can't be trusted to answer: lower the domain only. */
+		/*
+		 * Its registers can't be trusted to answer: skip coprocessor and bridge
+		 * accesses, but still withdraw the PMP request before lowering the domain.
+		 */
 		c->idle[0] = c->raise_ret;
-		goto lower;
+		goto withdraw;
 	}
 	for (i = 0; i < c->count; i++)
 		c->idle[i] = apple_rtkit_sleep_idle_polled(c->rtk[i], c->cpu[i], &c->idle_us[i]);
@@ -645,9 +649,12 @@ static int asahi_g17_commit_stop(void *data)
 		if (!i && c->bridge)
 			writel(readl(c->gating) | SGX_GATING_HOLD, c->gating);
 	}
+withdraw:
 	apple_sleep_note_sub(4);
 	c->request_ret = c->request ? apple_pmp_report_entry_withdraw_polled(c->request) : 0;
 	apple_sleep_note_sub(5);
+	if (c->raise_ret)
+		goto lower;
 
 	/*
 	 * Off automatic management, for the bridge (still at full power after a raise). Without
@@ -1024,8 +1031,8 @@ struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,
 		ret = apple_pmp_report_entry_commit_owned(c->request, true);
 		if (ret && asahi_g17_m5_provider(dev))
 			goto err;
-		/* Legacy release semantics are retained, even for its ignored error. */
-		c->request_owned = true;
+		if (!ret)
+			c->request_owned = true;
 	}
 
 	ret = apple_sleep_coproc_register_first(dev, asahi_g17_m5_provider(dev) ?
