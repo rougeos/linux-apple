@@ -13,15 +13,166 @@
 
 #include <linux/cred.h>
 #include <linux/blkdev.h>
+#include <linux/ctype.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include "shim.h"
+
+#define SEP_STATE_DIR_MAX	256
+#define SEP_STATE_PATH_MAX	384
+#define SEP_DEFAULT_STATE_DIR	"/var/lib"
+#define SEP_LEGACY_STATE_PREFIX	"/var/lib/"
+
+/*
+ * Persistent host-state directory parameter. Defaults to "/var/lib" when
+ * omitted or empty. Userspace can pass a custom persistent directory via
+ * `apple-sep.state_dir=<path>` on systems with an ephemeral /var so the
+ * identity keybag, machine ref-key, host-state store, xART guard records, and
+ * catacombs persist durably across reboots.
+ */
+static char sep_state_dir_param[SEP_STATE_DIR_MAX] = SEP_DEFAULT_STATE_DIR;
+module_param_string(state_dir, sep_state_dir_param,
+		    sizeof(sep_state_dir_param), 0444);
+MODULE_PARM_DESC(state_dir,
+	"Directory for persistent SEP host-state files (keybag, refkey, host-state, xart guard, catacombs); default /var/lib");
+
+static char sep_state_dir_active[SEP_STATE_DIR_MAX] = SEP_DEFAULT_STATE_DIR;
+
+/*
+ * Validates and normalizes @raw into @out (stripping trailing slashes).
+ * Empty or NULL selects SEP_DEFAULT_STATE_DIR ("/var/lib").
+ * Rejects relative paths, root "/", ".." path traversal components, control
+ * characters, and whitespace so malformed module parameters fail closed and
+ * cannot corrupt single-line sysfs diag output or escape the intended tree.
+ */
+int sep_store_validate_state_dir(const char *raw, char *out, size_t out_size)
+{
+	size_t len, i;
+
+	if (!out || out_size < sizeof(SEP_DEFAULT_STATE_DIR))
+		return -EINVAL;
+
+	if (!raw || raw[0] == '\0') {
+		strscpy(out, SEP_DEFAULT_STATE_DIR, out_size);
+		return 0;
+	}
+
+	if (raw[0] != '/')
+		return -EINVAL;
+
+	len = strnlen(raw, out_size);
+	if (len >= out_size)
+		return -ENAMETOOLONG;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)raw[i];
+
+		if (c < 0x21 || c == 0x7f)
+			return -EINVAL;
+	}
+
+	/* Strip trailing slashes; refuse bare "/". */
+	while (len > 1 && raw[len - 1] == '/')
+		len--;
+	if (len <= 1)
+		return -EINVAL;
+
+	/* Reject any ".." path component. */
+	i = 0;
+	while (i < len) {
+		size_t start, comp_len;
+
+		while (i < len && raw[i] == '/')
+			i++;
+		start = i;
+		while (i < len && raw[i] != '/')
+			i++;
+		comp_len = i - start;
+		if (comp_len == 2 && raw[start] == '.' && raw[start + 1] == '.')
+			return -EINVAL;
+	}
+
+	memcpy(out, raw, len);
+	out[len] = '\0';
+	return 0;
+}
+
+/*
+ * Rewrites legacy "/var/lib/<basename>" host-state paths to
+ * "<state_dir>/<basename>". Device paths ("/dev/...") are left untouched.
+ */
+int sep_store_resolve_path(const char *state_dir, const char *path,
+			   char *out, size_t out_size)
+{
+	char norm_dir[SEP_STATE_DIR_MAX];
+	const size_t prefix_len = sizeof(SEP_LEGACY_STATE_PREFIX) - 1;
+	int ret;
+
+	if (!path || path[0] == '\0' || !out || out_size == 0)
+		return -EINVAL;
+
+	if (!strncmp(path, "/dev/", 5)) {
+		if (strnlen(path, out_size) >= out_size)
+			return -ENAMETOOLONG;
+		strscpy(out, path, out_size);
+		return 0;
+	}
+
+	ret = sep_store_validate_state_dir(state_dir, norm_dir, sizeof(norm_dir));
+	if (ret)
+		return ret;
+
+	if (!strncmp(path, SEP_LEGACY_STATE_PREFIX, prefix_len)) {
+		const char *base = path + prefix_len;
+
+		if (base[0] == '\0' || strchr(base, '/') || !strcmp(base, ".") ||
+		    !strcmp(base, ".."))
+			return -EINVAL;
+		ret = snprintf(out, out_size, "%s/%s", norm_dir, base);
+		if (ret < 0 || (size_t)ret >= out_size)
+			return -ENAMETOOLONG;
+		return 0;
+	}
+
+	if (path[0] == '/') {
+		if (strnlen(path, out_size) >= out_size)
+			return -ENAMETOOLONG;
+		strscpy(out, path, out_size);
+		return 0;
+	}
+
+	if (strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, ".."))
+		return -EINVAL;
+	ret = snprintf(out, out_size, "%s/%s", norm_dir, path);
+	if (ret < 0 || (size_t)ret >= out_size)
+		return -ENAMETOOLONG;
+	return 0;
+}
+
+int sep_store_init_state_dir(void)
+{
+	char norm[SEP_STATE_DIR_MAX];
+	int ret;
+
+	ret = sep_store_validate_state_dir(sep_state_dir_param, norm, sizeof(norm));
+	if (ret)
+		return ret;
+	strscpy(sep_state_dir_active, norm, sizeof(sep_state_dir_active));
+	return 0;
+}
+
+const char *sep_store_state_dir(void)
+{
+	return sep_state_dir_active;
+}
 
 static struct file *open_as_kernel(const char *path, int flags, umode_t mode)
 {
@@ -48,10 +199,22 @@ static struct file *open_as_kernel(const char *path, int flags, umode_t mode)
 	return f;
 }
 
+static struct file *open_state_file(const char *path, int flags, umode_t mode)
+{
+	char resolved[SEP_STATE_PATH_MAX];
+	int ret;
+
+	ret = sep_store_resolve_path(sep_state_dir_active, path,
+				     resolved, sizeof(resolved));
+	if (ret)
+		return ERR_PTR(ret);
+	return open_as_kernel(resolved, flags, mode);
+}
+
 /* Opens the store, creating if absent. Mode 0600: the file is the driver's own. */
 void *sep_store_open(const char *path)
 {
-	return open_as_kernel(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
+	return open_state_file(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
 }
 
 /*
@@ -63,9 +226,9 @@ void *sep_store_open_host(const char *path, bool *created)
 	struct file *f;
 
 	*created = false;
-	f = open_as_kernel(path, O_RDWR | O_CREAT | O_EXCL | O_LARGEFILE, 0600);
+	f = open_state_file(path, O_RDWR | O_CREAT | O_EXCL | O_LARGEFILE, 0600);
 	if (PTR_ERR_OR_ZERO(f) == -EEXIST)
-		return open_as_kernel(path, O_RDWR | O_LARGEFILE, 0);
+		return open_state_file(path, O_RDWR | O_LARGEFILE, 0);
 	if (!IS_ERR(f))
 		*created = true;
 	return f;
@@ -77,13 +240,13 @@ void *sep_store_open_host(const char *path, bool *created)
  */
 void *sep_store_open_trunc(const char *path)
 {
-	return open_as_kernel(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
+	return open_state_file(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
 }
 
 /* Admission check only: never create or truncate an existing record. */
 void *sep_store_open_writable_existing(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
+	struct file *f = open_state_file(path, O_WRONLY | O_LARGEFILE, 0);
 
 	return IS_ERR(f) ? NULL : f;
 }
@@ -94,7 +257,7 @@ void *sep_store_open_writable_existing(const char *path)
  */
 void *sep_store_open_ro(const char *path)
 {
-	return open_as_kernel(path, O_RDONLY | O_LARGEFILE, 0);
+	return open_state_file(path, O_RDONLY | O_LARGEFILE, 0);
 }
 
 void *sep_store_open_block(const char *path, int writable)

@@ -37,6 +37,7 @@ extern "C" {
         refkey_v2: bool,
         identity_override: bool,
     );
+    fn sep_diag_set_state_dir(dir: *const c_char, len: usize);
     fn sep_diag_set_identity_source(source: c_uint);
     fn sep_diag_set_attach(attached: bool);
     fn sep_diag_set_endpoints(count: c_uint);
@@ -131,6 +132,13 @@ pub(crate) enum IdentitySource {
     DeviceTree = 1,
     Override = 2,
     Missing = 3,
+}
+
+pub(crate) fn state_dir(dir: &CStr) {
+    let bytes = dir.to_bytes();
+    // SAFETY: `bytes` is readable for `bytes.len()` bytes; the shim copies it
+    // before returning and retains no pointer.
+    unsafe { sep_diag_set_state_dir(bytes.as_ptr().cast::<c_char>(), bytes.len()) };
 }
 
 pub(crate) fn identity_source(source: IdentitySource) {

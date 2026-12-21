@@ -110,6 +110,164 @@ pub(crate) fn build_refkey_attest_der(
     crate::der::encode_refkey_set(&items)
 }
 
+/// Host-state store key for the monotonic `SEP_KEY_CLEAR` epoch and pinned
+/// active machine ref-key digest. Uses `kind = 0xf5` with a dedicated UUID so
+/// it never collides with SBIO lockout or `PersistentAttempts` records.
+pub(crate) const MACHINE_SECRET_EPOCH_KEY: crate::store::Key = crate::store::Key {
+    kind: 0xf5,
+    uuid: *b"AURORA-SEP-MSE01",
+};
+
+const EPOCH_MAGIC: [u8; 8] = *b"AURMSE01";
+const EPOCH_VERSION: u32 = 1;
+const EPOCH_RECORD_LEN: usize = 52; // magic(8) + ver(4) + gen(4) + pinned(1) + pad(1) + crc(2) + sha256(32)
+
+/// Monotonic clear generation and pinned active machine ref-key SHA-256 digest.
+///
+/// Once `SEP_KEY_CLEAR` rotates the identity keybag secret and mints a fresh
+/// machine ref-key, this epoch record pins the post-clear ref-key digest in
+/// `host_store` so replaying a backed-up pre-clear `aurora-sep-refkey.bin`
+/// file onto disk fails closed with `EKEYREJECTED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MachineSecretEpoch {
+    generation: u32,
+    pinned_refkey_hash: Option<[u8; crate::image::SHA256_LEN]>,
+    corrupt: bool,
+}
+
+impl MachineSecretEpoch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            generation: 0,
+            pinned_refkey_hash: None,
+            corrupt: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub(crate) const fn is_corrupt(&self) -> bool {
+        self.corrupt
+    }
+
+    /// Checks whether a candidate machine ref-key blob is permitted under this
+    /// epoch. Fails closed with `EKEYREJECTED` if the epoch record is corrupt
+    /// or if a pinned post-clear digest does not match `blob_sha256`.
+    pub(crate) fn admit_refkey_hash(&self, blob_sha256: &[u8; crate::image::SHA256_LEN]) -> Result<()> {
+        if self.corrupt {
+            return Err(EKEYREJECTED);
+        }
+        if let Some(expected) = &self.pinned_refkey_hash {
+            let mut diff = 0u8;
+            for (&a, &b) in expected.iter().zip(blob_sha256.iter()) {
+                diff |= a ^ b;
+            }
+            if diff != 0 {
+                return Err(EKEYREJECTED);
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances the clear generation monotonically and optionally pins the
+    /// SHA-256 digest of the newly minted machine ref-key.
+    pub(crate) fn advance(&mut self, new_refkey_hash: Option<[u8; crate::image::SHA256_LEN]>) -> u32 {
+        self.generation = self.generation.saturating_add(1);
+        if let Some(hash) = new_refkey_hash {
+            self.pinned_refkey_hash = Some(hash);
+        }
+        self.corrupt = false;
+        self.generation
+    }
+
+    pub(crate) fn encode(&self) -> [u8; EPOCH_RECORD_LEN] {
+        let mut out = [0u8; EPOCH_RECORD_LEN];
+        out[0..8].copy_from_slice(&EPOCH_MAGIC);
+        out[8..12].copy_from_slice(&EPOCH_VERSION.to_le_bytes());
+        out[12..16].copy_from_slice(&self.generation.to_le_bytes());
+        if let Some(hash) = &self.pinned_refkey_hash {
+            out[16] = 1;
+            out[20..52].copy_from_slice(hash);
+        }
+        // CRC-16-CCITT-FALSE over [0..18] || [20..52].
+        let mut crc_in = [0u8; EPOCH_RECORD_LEN - 2];
+        crc_in[0..18].copy_from_slice(&out[0..18]);
+        crc_in[18..50].copy_from_slice(&out[20..52]);
+        let crc = crate::store::crc16_ccitt_false(&crc_in);
+        out[18..20].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != EPOCH_RECORD_LEN || bytes[0..8] != EPOCH_MAGIC {
+            return Err(EIO);
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != EPOCH_VERSION {
+            return Err(EIO);
+        }
+        let generation = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let pinned_flag = bytes[16];
+        if (pinned_flag != 0 && pinned_flag != 1) || bytes[17] != 0 {
+            return Err(EIO);
+        }
+        let stored_crc = u16::from_le_bytes([bytes[18], bytes[19]]);
+        let mut crc_in = [0u8; EPOCH_RECORD_LEN - 2];
+        crc_in[0..18].copy_from_slice(&bytes[0..18]);
+        crc_in[18..50].copy_from_slice(&bytes[20..52]);
+        if crate::store::crc16_ccitt_false(&crc_in) != stored_crc {
+            return Err(EIO);
+        }
+        let mut hash = [0u8; crate::image::SHA256_LEN];
+        hash.copy_from_slice(&bytes[20..52]);
+        let pinned_refkey_hash = if pinned_flag == 1 {
+            Some(hash)
+        } else {
+            if hash.iter().any(|&b| b != 0) {
+                return Err(EIO);
+            }
+            None
+        };
+        Ok(Self {
+            generation,
+            pinned_refkey_hash,
+            corrupt: false,
+        })
+    }
+
+    pub(crate) fn load_from_store<S: crate::store::StoreSource>(
+        store: &mut crate::store::Store<S>,
+    ) -> Self {
+        match store.read(&MACHINE_SECRET_EPOCH_KEY) {
+            Ok(Some(bytes)) => match Self::decode(&bytes) {
+                Ok(epoch) => epoch,
+                Err(_) => Self {
+                    generation: 0,
+                    pinned_refkey_hash: None,
+                    corrupt: true,
+                },
+            },
+            Ok(None) => Self::new(),
+            Err(_) => Self {
+                generation: 0,
+                pinned_refkey_hash: None,
+                corrupt: true,
+            },
+        }
+    }
+
+    pub(crate) fn save_to_store<S: crate::store::StoreSource>(
+        &self,
+        store: &mut crate::store::Store<S>,
+    ) -> Result<()> {
+        let encoded = self.encode();
+        store.write(&MACHINE_SECRET_EPOCH_KEY, &encoded)
+    }
+}
+
 /// The EC ref-key type the enclave accepts under `key_store`: type 4 on the
 /// 13.5 store (`KeyStore::Sepos13`, M1/M2), type 5 on Variant 5.
 pub(crate) const fn refkey_key_type(key_store: profile::KeyStore) -> u32 {
@@ -357,7 +515,8 @@ impl SepData {
 
     /// Loads an existing persisted machine ref-key read-only without ever
     /// provisioning new material. Returns `Err(ENOENT)` only when no file
-    /// exists at the active path.
+    /// exists at the active path, and `Err(EKEYREJECTED)` if the on-disk blob
+    /// fails the post-clear epoch pin check.
     pub(crate) fn load_cached_machine_refkey(&self) -> Result<()> {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
@@ -368,9 +527,19 @@ impl SepData {
             let mut blob: KVec<u8> = KVec::new();
             if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
                 && f.read_exact(0, &mut blob).is_ok()
-                && self.cache_machine_refkey(blob)
             {
-                return Ok(());
+                let admitted = image::sha256(&blob)
+                    .and_then(|hash| self.machine_secret_epoch.lock().admit_refkey_hash(&hash));
+                if admitted.is_err() {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sks: machine ref-key rejected by post-clear epoch pin; refusing replayed blob\n"
+                    );
+                    return Err(EKEYREJECTED);
+                }
+                if self.cache_machine_refkey(blob) {
+                    return Ok(());
+                }
             }
         }
         Err(EIO)
@@ -381,6 +550,7 @@ impl SepData {
         match self.load_cached_machine_refkey() {
             Ok(()) => return,
             Err(ENOENT) => {}
+            Err(EKEYREJECTED) => return,
             Err(error) => {
                 dev_err_ratelimited!(
                     self.dev,
@@ -986,6 +1156,227 @@ impl SepData {
         Ok(out)
     }
 
+    /// Hardware-bound P-256 ECDH (`op 0x22 "ock"`) using the kernel-managed
+    /// machine ref-key (`aurora-sep-refkey.bin`). Returns the 32-byte shared X
+    /// coordinate without exposing the private scalar to the AP.
+    pub(crate) fn refkey_derive_machine(
+        &self,
+        peer_point: &[u8; refkey_seal::POINT_LEN],
+    ) -> Result<[u8; 32]> {
+        refkey_seal::validate_p256_point(peer_point)?;
+        self.wait_for_trusted_ready()?;
+        if self.machine_secret_epoch.lock().is_corrupt() {
+            return Err(EKEYREJECTED);
+        }
+        self.ensure_machine_refkey()?;
+        let blob = {
+            let guard = self.machine_refkey.lock();
+            let mk = guard.as_ref().ok_or(ENODEV)?;
+            let mut b: KVec<u8> = KVec::new();
+            b.extend_from_slice(&mk.blob, GFP_KERNEL)?;
+            b
+        };
+        let blob_hash = image::sha256(&blob)?;
+        self.machine_secret_epoch.lock().admit_refkey_hash(&blob_hash)?;
+        let shared = crate::Secret(self.with_identity_bag(|handle, _secret| {
+            self.sks_refkey_key_exchange(handle, &blob, peer_point, None)
+        })?);
+        if shared.len() != 32 || shared.iter().all(|&b| b == 0) {
+            return Err(EIO);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&shared);
+        Ok(out)
+    }
+
+    /// Hardware-bound P-256 ECDH (`op 0x22 "ock"`) using an explicit plain
+    /// (`Policy::None`) identity-bag ref-key record. Foreign or tampered blobs
+    /// are rejected by the enclave with `EKEYREJECTED`.
+    pub(crate) fn refkey_derive_handle(
+        &self,
+        blob: &[u8],
+        peer_point: &[u8; refkey_seal::POINT_LEN],
+    ) -> Result<[u8; 32]> {
+        refkey_seal::validate_p256_point(peer_point)?;
+        Self::refkey_pub(blob).ok_or(EINVAL)?;
+        let shared = crate::Secret(self.with_identity_bag(|handle, _secret| {
+            self.sks_refkey_key_exchange(handle, blob, peer_point, None)
+        })?);
+        if shared.len() != 32 || shared.iter().all(|&b| b == 0) {
+            return Err(EIO);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&shared);
+        Ok(out)
+    }
+
+    fn sks_req_identity_change_secret(
+        &self,
+        special: crate::sks::SpecialHandle,
+        old_secret: &[u8],
+        new_secret: &[u8],
+    ) -> Result<SksRequest> {
+        let body = crate::userbag::encode_change_secret_for(
+            self.profile.key_store,
+            special.value(),
+            old_secret,
+            new_secret,
+        )?;
+        let img = image::build_request(self.sks_ipc_version(), self.sks_timestamp_us(), &body)?;
+        let len = self.sks_image_len(&img)?;
+        let msg = crate::sks::encode_sks_change_secret(self.sks_next_seq(), len);
+        Ok(SksRequest {
+            name: crate::sks::SKS_CHANGE_SECRET_NAME,
+            msg,
+            img,
+        })
+    }
+
+    /// Rotates Linux's identity keybag secret (`OP_SKS_CHANGE_SECRET`, `0x07`)
+    /// and/or mints a fresh machine ref-key (`aurora-sep-refkey.bin`), then
+    /// bumps and persists [`MachineSecretEpoch`] so pre-clear blobs cannot be
+    /// replayed. Never wipes the shared `xART` gigalocker or orphans keybags.
+    pub(crate) fn refkey_clear_machine(
+        &self,
+        rotate_keybag: bool,
+        rotate_refkey: bool,
+    ) -> Result<u32> {
+        if !rotate_keybag && !rotate_refkey {
+            return Err(EINVAL);
+        }
+        if self.keystore_only.load(Relaxed) || !self.xart_writable() {
+            return Err(EROFS);
+        }
+        self.wait_for_trusted_ready()?;
+
+        let _bag = self.key_bag_lock.lock();
+        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
+            return Err(ENODEV);
+        };
+        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+
+        let result: Result<Option<[u8; image::SHA256_LEN]>> = (|| {
+            let user = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
+            let special = user.special_handle();
+
+            // Designate and unlock the identity bag so OP_SKS_CHANGE_SECRET
+            // and sks_create_refkey_at run against an authenticated session.
+            if self.profile.key_store == profile::KeyStore::Variant5 {
+                if !self.keybag_designated.load(Relaxed) {
+                    self.sks_designate_user_keybag(handle, stored.secret());
+                }
+                if let Some(healthy) = self.sks_health_check(c"sep-key clear") {
+                    let _ = self.sks_send(self.sks_req_change_lock_state(
+                        handle,
+                        LockState::Unlocked,
+                        stored.secret(),
+                        healthy,
+                    ));
+                }
+            } else if !self.sks_prepare_identity_refkey(handle, stored.secret()) {
+                return Err(EIO);
+            }
+
+            if rotate_keybag {
+                let mut new_secret_bytes = KVec::new();
+                new_secret_bytes.resize(crate::SKS_SECRET_LEN, 0u8, GFP_KERNEL)?;
+                shim::random_bytes(&mut new_secret_bytes)?;
+                let new_secret = crate::Secret(new_secret_bytes);
+
+                let out = self
+                    .sks_send(self.sks_req_identity_change_secret(
+                        special,
+                        stored.secret(),
+                        &new_secret,
+                    ))
+                    .ok_or(EIO)?;
+                if out.reply.status != 0 {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: identity keybag CHANGE_SECRET refused (status {})\n",
+                        out.reply.status
+                    );
+                    return Err(EACCES);
+                }
+                let body = self
+                    .sks_report_response(crate::sks::SKS_CHANGE_SECRET_NAME, &out)
+                    .ok_or(EIO)?;
+                if !crate::userbag::decode_change_secret_reply_for(self.profile.key_store, body) {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: identity keybag CHANGE_SECRET reply invalid\n"
+                    );
+                    return Err(EACCES);
+                }
+
+                // Export the rotated identity keybag from `special` (matching
+                // `userbag_export`), preserving UUID and xART slot in place.
+                let copy_out = self
+                    .sks_send(self.sks_req_copy_keybag_special(special))
+                    .or_else(|| self.sks_send(self.sks_req_copy_keybag(handle)))
+                    .ok_or(EIO)?;
+                let wrapped = self
+                    .wrapped_from_copy_reply(&copy_out, c"rotated identity keybag")
+                    .ok_or(EIO)?;
+                keybag::replace_secret_and_wrapped(
+                    keybag::Slot::Identity,
+                    &wrapped,
+                    stored.uuid(),
+                    stored.uuid_provenance(),
+                    &new_secret,
+                )?;
+                self.sks_remember_enrolment_material(special, &new_secret);
+                *self.identity_keybag.lock() = None;
+            }
+
+            let mut new_refkey_hash = None;
+            if rotate_refkey {
+                let key_type = refkey_key_type(self.profile.key_store);
+                crate::xart_guard::close_policy_window();
+                let new_blob = self
+                    .sks_create_refkey_at(handle.value(), 9, key_type, None)
+                    .ok_or(EIO)?;
+                Self::refkey_pub(&new_blob).ok_or(EIO)?;
+                let hash = image::sha256(&new_blob)?;
+                let path = Self::machine_refkey_path();
+                let f = shim::StoreFile::open_trunc(path)?;
+                f.write_all(0, &new_blob)?;
+                f.sync()?;
+                let _ = f.sync_parent();
+                if !self.cache_machine_refkey(new_blob) {
+                    return Err(EIO);
+                }
+                new_refkey_hash = Some(hash);
+            }
+
+            Ok(new_refkey_hash)
+        })();
+
+        let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+        let new_hash = result?;
+
+        let mut epoch = self.machine_secret_epoch.lock();
+        let gen = epoch.advance(new_hash);
+        if let Some(hs) = (*self.host_store.lock()).as_mut() {
+            if let Err(e) = epoch.save_to_store(hs) {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: could not persist machine-secret clear epoch {}: {:?}\n",
+                    gen,
+                    e
+                );
+            }
+        }
+        dev_info_ratelimited!(
+            self.dev,
+            "sks: machine-secret cleared (generation={}, rotate_keybag={}, rotate_refkey={})\n",
+            gen,
+            u8::from(rotate_keybag),
+            u8::from(rotate_refkey)
+        );
+        Ok(gen)
+    }
+
     /// `/dev/sep-key` unseal of `sealed` (from `refkey_seal::ecies_seal` to
     /// this key's public point), checked against the credential context `acm`
     /// when one is given, as `user_key_sign` is. The enclave refuses its own
@@ -1332,5 +1723,47 @@ mod tests {
             .err(),
             Some(EINVAL)
         );
+    }
+
+    #[test]
+    fn machine_secret_epoch_pins_post_clear_refkey_and_rejects_replayed_or_corrupt_blobs() {
+        let mut epoch = MachineSecretEpoch::new();
+        let old_hash = [0x11u8; crate::image::SHA256_LEN];
+        let new_hash = [0x22u8; crate::image::SHA256_LEN];
+
+        // Fresh unpinned epoch admits any valid ref-key hash.
+        assert_eq!(epoch.generation(), 0);
+        assert_eq!(epoch.admit_refkey_hash(&old_hash), Ok(()));
+
+        // After clear, generation advances and only the newly minted hash is admitted.
+        assert_eq!(epoch.advance(Some(new_hash)), 1);
+        assert_eq!(epoch.admit_refkey_hash(&new_hash), Ok(()));
+        assert_eq!(epoch.admit_refkey_hash(&old_hash), Err(EKEYREJECTED));
+
+        // Round-trip encode/decode preserves generation and pinned hash.
+        let encoded = epoch.encode();
+        let decoded = MachineSecretEpoch::decode(&encoded).expect("valid epoch record");
+        assert_eq!(decoded, epoch);
+        assert_eq!(decoded.admit_refkey_hash(&new_hash), Ok(()));
+        assert_eq!(decoded.admit_refkey_hash(&old_hash), Err(EKEYREJECTED));
+
+        // Tampered CRC, magic, version, or truncated bytes fail closed.
+        let mut tampered = encoded;
+        tampered[25] ^= 0x01;
+        assert_eq!(MachineSecretEpoch::decode(&tampered), Err(EIO));
+
+        let mut bad_magic = encoded;
+        bad_magic[0] ^= 0xff;
+        assert_eq!(MachineSecretEpoch::decode(&bad_magic), Err(EIO));
+
+        assert_eq!(MachineSecretEpoch::decode(&encoded[..20]), Err(EIO));
+
+        // Corrupt state fails closed on every ref-key check.
+        let corrupt = MachineSecretEpoch {
+            generation: 1,
+            pinned_refkey_hash: Some(new_hash),
+            corrupt: true,
+        };
+        assert_eq!(corrupt.admit_refkey_hash(&new_hash), Err(EKEYREJECTED));
     }
 }

@@ -46,6 +46,157 @@ pub(crate) const POINT_LEN: usize = 65;
 /// Raw `X ‖ Y` (no prefix), as the ECDH shim exchanges.
 const COORDS_LEN: usize = 64;
 
+/// 256-bit unsigned integer (4 little-endian limbs) for pure-Rust P-256 curve
+/// point validation without FFI or heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct P256U256([u64; 4]);
+
+// NIST P-256 prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+const P256_P: P256U256 = P256U256([
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0000,
+    0xffff_ffff_0000_0001,
+]);
+
+// NIST P-256 curve parameter b
+const P256_B: P256U256 = P256U256([
+    0x3bce_3c3e_27d2_604b,
+    0x651d_06b0_cc53_b0f6,
+    0xb3eb_bd55_7698_86bc,
+    0x5ac6_35d8_aa3a_93e7,
+]);
+
+impl P256U256 {
+    const ZERO: Self = Self([0, 0, 0, 0]);
+
+    fn from_be_slice(b: &[u8]) -> Option<Self> {
+        if b.len() != 32 {
+            return None;
+        }
+        Some(Self([
+            u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        ]))
+    }
+
+    fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    fn bit(self, i: usize) -> bool {
+        ((self.0[i / 64] >> (i % 64)) & 1) != 0
+    }
+
+    fn lt(self, other: Self) -> bool {
+        let mut i = 4;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != other.0[i] {
+                return self.0[i] < other.0[i];
+            }
+        }
+        false
+    }
+
+    fn add_with_carry(self, other: Self) -> (Self, bool) {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let sum = u128::from(self.0[i]) + u128::from(other.0[i]) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+            i += 1;
+        }
+        (Self(out), carry != 0)
+    }
+
+    fn sub_with_borrow(self, other: Self) -> (Self, bool) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let lhs = u128::from(self.0[i]);
+            let rhs = u128::from(other.0[i]) + borrow;
+            if lhs >= rhs {
+                out[i] = (lhs - rhs) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + lhs - rhs) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+        (Self(out), borrow != 0)
+    }
+
+    fn add_mod(self, other: Self, m: Self) -> Self {
+        let (sum, carry) = self.add_with_carry(other);
+        if carry || !sum.lt(m) {
+            sum.sub_with_borrow(m).0
+        } else {
+            sum
+        }
+    }
+
+    fn sub_mod(self, other: Self, m: Self) -> Self {
+        let (diff, borrow) = self.sub_with_borrow(other);
+        if borrow {
+            diff.add_with_carry(m).0
+        } else {
+            diff
+        }
+    }
+
+    fn mul_mod(self, other: Self, m: Self) -> Self {
+        let mut res = Self::ZERO;
+        let mut a = if !self.lt(m) {
+            self.sub_with_borrow(m).0
+        } else {
+            self
+        };
+        let mut i = 0;
+        while i < 256 {
+            if other.bit(i) {
+                res = res.add_mod(a, m);
+            }
+            a = a.add_mod(a, m);
+            i += 1;
+        }
+        res
+    }
+}
+
+/// Validates that `point` is a well-formed uncompressed NIST P-256 curve point
+/// (`0x04 || X || Y`) satisfying `0 <= X, Y < p`, `(X, Y) != (0, 0)`, and
+/// `Y^2 == X^3 - 3*X + b (mod p)`. Rejects off-curve, compressed, infinity,
+/// and out-of-field inputs before any ECDH request reaches the enclave.
+pub(crate) fn validate_p256_point(point: &[u8]) -> Result<()> {
+    if point.len() != POINT_LEN || point[0] != 0x04 {
+        return Err(EINVAL);
+    }
+    let x = P256U256::from_be_slice(&point[1..33]).ok_or(EINVAL)?;
+    let y = P256U256::from_be_slice(&point[33..65]).ok_or(EINVAL)?;
+    if !x.lt(P256_P) || !y.lt(P256_P) {
+        return Err(EINVAL);
+    }
+    if x.is_zero() && y.is_zero() {
+        return Err(EINVAL);
+    }
+    let lhs = y.mul_mod(y, P256_P);
+    let x2 = x.mul_mod(x, P256_P);
+    let x3 = x2.mul_mod(x, P256_P);
+    let three_x = x.add_mod(x, P256_P).add_mod(x, P256_P);
+    let rhs = x3.sub_mod(three_x, P256_P).add_mod(P256_B, P256_P);
+    if lhs != rhs {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 fn wipe(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, uniquely borrowed byte for this write.
@@ -393,5 +544,41 @@ mod tests {
         sealed[last] ^= 0x80;
         assert!(ecies_open_with_shared(&shared, &sealed).is_err());
         assert!(ecies_open_with_shared(&shared, &sealed[..POINT_LEN]).is_err());
+    }
+
+    #[test]
+    fn validates_p256_points_and_rejects_off_curve_or_malformed() {
+        let g = generator();
+        assert_eq!(validate_p256_point(&g), Ok(()));
+
+        // Wrong prefix (compressed / zero / garbage).
+        let mut bad_prefix = g;
+        bad_prefix[0] = 0x02;
+        assert_eq!(validate_p256_point(&bad_prefix), Err(EINVAL));
+        bad_prefix[0] = 0x00;
+        assert_eq!(validate_p256_point(&bad_prefix), Err(EINVAL));
+
+        // Off-curve bit flip.
+        let mut off_curve = g;
+        off_curve[64] ^= 0x01;
+        assert_eq!(validate_p256_point(&off_curve), Err(EINVAL));
+
+        // Point at infinity (0, 0).
+        let mut zero = [0u8; POINT_LEN];
+        zero[0] = 0x04;
+        assert_eq!(validate_p256_point(&zero), Err(EINVAL));
+
+        // Out-of-field coordinate (X == p).
+        let mut x_eq_p = g;
+        x_eq_p[1..33].copy_from_slice(&[
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        assert_eq!(validate_p256_point(&x_eq_p), Err(EINVAL));
+
+        // Wrong length.
+        assert_eq!(validate_p256_point(&g[..64]), Err(EINVAL));
     }
 }
