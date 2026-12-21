@@ -73,6 +73,29 @@
 };
 
 /*
+ * CLKREQ# lines for port00 (BCM4387 Wi-Fi/BT) and port01 (GL9755 SDXC) are
+ * wired through pcie_pins (AP GPIOs 0-3), matching t6000.dtsi and J575c.
+ * Enables PCIe L1 PM Substates (L1.1/L1.2) and Clock PM.
+ */
+&port00 {
+	supports-clkreq;
+};
+
+&port01 {
+	supports-clkreq;
+};
+
+/*
+ * dcpext0 is disabled on Mac Studio (HDMI-A is driven by dcp); drop
+ * apple,always-on from its PMP report entry so ps_dispext0_{cpu0,fe} stay
+ * off at idle while keeping s2idle wakeup-path safety if ever enabled.
+ */
+&pmp_report_dispext0 {
+	/delete-property/ apple,always-on;
+	apple,sleep-wakeup-path;
+};
+
+/*
  * The sep alias lets m1n1/aura reserve the sepfw region and cold-boot
  * manifests. Mac Studio has no built-in SPI Mesa sensor (spi2 CS 0 is wired
  * to the USB3 hub SPI NOR flash); external Magic Keyboard Touch ID uses

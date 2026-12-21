@@ -409,6 +409,24 @@
 	compatible = "apple,agx-t6002", "apple,agx-g13d", "apple,agx-g13s";
 };
 
+/*
+ * Do not inherit the single-die four-AMCC T6000 sleep controller on dual-die
+ * M1 Ultra. Deep sleep requires UltraFusion dual-die support; keep s2idle.
+ */
+&sleep {
+	compatible = "apple,t6002-sleep";
+	status = "disabled";
+};
+
+/*
+ * External DCP1 firmware runs through s2idle and puts itself on the wakeup
+ * path. Keep its PMP report entry (and dispext1 domains under it) powered
+ * across s2idle noirq, matching t6000.dtsi and t6001.dtsi.
+ */
+&pmp_report_dispext1 {
+	apple,sleep-wakeup-path;
+};
+
 #include "hwmon-common.dtsi"
 
 #include "t6002-peripherals.dtsi"
