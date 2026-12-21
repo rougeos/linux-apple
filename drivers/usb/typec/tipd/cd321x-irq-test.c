@@ -52,6 +52,7 @@ struct cd321x_test_ctrl {
 	/* DATA1 as read */
 	u8 task;
 	unsigned int resets;
+	unsigned int ssps_cmds;
 };
 
 struct cd321x_test {
@@ -128,6 +129,7 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 static void cd321x_test_command(struct cd321x_test_ctrl *ctrl, const char *cmd)
 {
 	if (!memcmp(cmd, "SSPS", 4)) {
+		ctrl->ssps_cmds++;
 		ctrl->power_state = ctrl->data1;
 	} else if (!memcmp(cmd, "Gaid", 4)) {
 		if (ctrl->no_reset_command) {
@@ -824,6 +826,43 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
 }
 
+static void cd321x_ssps_reg20_and_blockers_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct tps6598x *tps = &t->cd.tps;
+
+	/* Reg 0x20 already matches S3: must skip writing SSPS. */
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	KUNIT_EXPECT_EQ(test, tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.ssps_cmds, 0U);
+
+	/* UFPf forced device role blocks sleep SSPS (S3) while allowing active S0. */
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S0;
+	tps->ufp_forced = true;
+	KUNIT_EXPECT_EQ(test, tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, t->ctrl.ssps_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_EQ(test, tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0), 0);
+
+	/* 10 s tUSBTimeout enumeration window skips sleep SSPS (-EAGAIN) until expiry. */
+	tps->ufp_forced = false;
+	tps->usb_bringup_active = true;
+	tps->usb_bringup_until = jiffies + msecs_to_jiffies(CD321X_USB_BRINGUP_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3),
+			-EAGAIN);
+	KUNIT_EXPECT_EQ(test, t->ctrl.ssps_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_EQ(test, cd321x_ssps_sleep_blocker(tps, TPS_SYSTEM_POWER_STATE_S3,
+							tps->usb_bringup_until), 0);
+
+	/* Once the 10 s window expires, SSPS S3 executes and updates reg 0x20. */
+	tps->usb_bringup_until = jiffies - 1;
+	KUNIT_EXPECT_EQ(test, tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.ssps_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S3);
+}
+
 static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
 	KUNIT_CASE(cd321x_failed_event_read_recovers_test),
@@ -847,6 +886,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_poll_plug_without_partner_test),
 	KUNIT_CASE(cd321x_poll_revalidates_once_test),
 	KUNIT_CASE(cd321x_poll_status_read_fails_test),
+	KUNIT_CASE(cd321x_ssps_reg20_and_blockers_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_after_setup_gave_up_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_late_test),

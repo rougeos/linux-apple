@@ -168,6 +168,13 @@ static int tps6598x_set_data_role(struct tps6598x *tps,
 	if (ret && (connected || ret != -EOPNOTSUPP ||
 		    usb_role_switch_get_role(tps->role_sw) != USB_ROLE_NONE))
 		return ret;
+	if (!connected || role_val == USB_ROLE_NONE) {
+		tps->ufp_forced = false;
+		tps->usb_bringup_active = false;
+	} else {
+		tps->usb_bringup_active = true;
+		tps->usb_bringup_until = jiffies + msecs_to_jiffies(CD321X_USB_BRINGUP_TIMEOUT_MS);
+	}
 	typec_set_data_role(tps->port, role);
 	return 0;
 }
@@ -497,6 +504,8 @@ VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_ro
 	}
 
 	ret = tps6598x_set_data_role(tps, role, true);
+	if (!ret)
+		tps->ufp_forced = (role == TYPEC_DEVICE);
 
 out_unlock:
 	mutex_unlock(&tps->lock);
