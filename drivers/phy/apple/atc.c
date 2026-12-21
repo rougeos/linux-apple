@@ -63,6 +63,11 @@
 /* Runtime-suspend delay, which covers the mux, orientation and reset calls of a plug */
 #define ATCPHY_AUTOSUSPEND_MS 2000
 
+static bool s2r_hw_fsm;
+module_param(s2r_hw_fsm, bool, 0644);
+MODULE_PARM_DESC(s2r_hw_fsm,
+		 "Enable M4/M5 (t8132/t8142) ATC PHY and eUSB2 PHY hardware S2R save/restore FSM");
+
 #define AUSPLL_FSM_CTRL 0x1014
 
 #define AUSPLL_APB_CMD_OVERRIDE 0x2000
@@ -314,7 +319,91 @@ enum atcphy_lane_mode {
 
 #define ATCPHY_MISC 0x20008
 #define ATCPHY_MISC_RESET_N BIT(0)
+#define ATCPHY_MISC_S2R_FSM_EN BIT(1)
 #define ATCPHY_MISC_LANE_SWAP BIT(2)
+
+#define ATCPHY_SPARE_REG1 0x2000c
+#define ATCPHY_SPARE_REG1_S2R_FSM_BUSY BIT(0)
+
+/* M4/M5 (t8132/t8142) Hardware S2R Save/Restore FSM register offsets & bitfields */
+#define ATCPHY_S2R_USB3_LANE_REGS 20
+#define ATCPHY_S2R_RX_TOP(lane) (0x09000 + 0x7000 * (lane))
+#define ATCPHY_S2R_RX_SHM(lane) (0x0b000 + 0x7000 * (lane))
+#define ATCPHY_S2R_TOP_LATCH(lane, idx) (0x00204 + 0x10 * (lane) + 4 * (idx))
+
+#define ATCPHY_S2R_RX_TOP_PMAFSM_REG2 0x008
+#define ATCPHY_S2R_RX_TOP_PCTRL_CFG1 0x034
+#define ATCPHY_S2R_RX_TOP_PCTRL_CFG5 0x044
+#define ATCPHY_S2R_RX_TOP_CAL_CFG_REG1 0x08c
+#define ATCPHY_S2R_RX_TOP_CAL_CFG_REG11 0x0e0
+#define ATCPHY_S2R_RX_TOP_CAL_CFG_REG12 0x0e4
+#define ATCPHY_S2R_RX_TOP_SOFFSET_REG2 0x190
+#define ATCPHY_S2R_RX_TOP_AEQ_CTRL_CFG0 0x274
+#define ATCPHY_S2R_AEQ_EQ_RESTORE BIT(3)
+
+#define ATCPHY_S2R_RX_TOP_AEQ_CTLE_CFG1 0x284
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG3 0x2b0
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG4 0x2b4
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG5 0x2b8
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG4 0x2f8
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG5 0x2fc
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG6 0x300
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG7 0x304
+
+#define ATCPHY_S2R_RX_TOP_AEQ_CTLE_STAT 0x294
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT0 0x2cc
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT1 0x2d0
+#define ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT2 0x2d4
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT0 0x314
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT1 0x318
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT2 0x31c
+#define ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT3 0x320
+#define ATCPHY_S2R_RX_TOP_SAVOS_STAT1 0x098
+#define ATCPHY_S2R_RX_TOP_SAVOS_STAT0 0x094
+#define ATCPHY_S2R_RX_TOP_CTLEVOS_STAT 0x0ac
+#define ATCPHY_S2R_RX_TOP_EIDAC_STAT 0x0a4
+#define ATCPHY_S2R_RX_TOP_VREG_STAT0 0x0c8
+#define ATCPHY_S2R_RX_TOP_VREG_STAT1 0x0cc
+#define ATCPHY_S2R_RX_TOP_EDSKCAL_STAT 0x0fc
+#define ATCPHY_S2R_RX_TOP_VREF_STAT 0x0b8
+
+#define ATCPHY_S2R_RX_SHM_ACCAP_CTRL1 0x020
+#define ATCPHY_S2R_RX_SHM_ACCAP_CTRL241 0x024
+#define ATCPHY_S2R_RX_SHM_AFE_CTRL11 0x028
+#define ATCPHY_S2R_RX_SHM_CTLE_CTRL2 0x030
+#define ATCPHY_S2R_RX_SHM_DFE_CTRL121 0x06c
+#define ATCPHY_S2R_RX_SHM_EI_CTRL121 0x078
+#define ATCPHY_S2R_RX_SHM_EI_CTRL122 0x07c
+#define ATCPHY_S2R_RX_SHM_FREQCNT_CTRL131 0x088
+#define ATCPHY_S2R_RX_SHM_SAVOS_CTRL141 0x098
+#define ATCPHY_S2R_RX_SHM_SAVOS_CTRL142 0x09c
+#define ATCPHY_S2R_RX_SHM_SAVOS_CTRL151 0x0a0
+#define ATCPHY_S2R_RX_SHM_SAVOS_CTRL161 0x0a4
+#define ATCPHY_S2R_RX_SHM_TERM_CTRL191 0x0a8
+#define ATCPHY_S2R_RX_SHM_TX_CTRL2 0x0b4
+#define ATCPHY_S2R_RX_SHM_TX_CTRL3 0x0b8
+#define ATCPHY_S2R_RX_SHM_VREF_CTRL221 0x0d4
+
+#define ATCPHY_S2R_OV_ACCAP_CTRL1 0x00000080
+#define ATCPHY_S2R_OV_ACCAP_CTRL241 0x00008204
+#define ATCPHY_S2R_OV_AFE_CTRL11 0x00154000
+#define ATCPHY_S2R_OV_CTLE_CTRL2 0x00080000
+#define ATCPHY_S2R_OV_DFE_CTRL121 0x00010000
+#define ATCPHY_S2R_OV_EI_CTRL121 0x22000020
+#define ATCPHY_S2R_OV_EI_CTRL122 0x00000004
+#define ATCPHY_S2R_OV_FREQCNT_CTRL131 0x00020000
+#define ATCPHY_S2R_OV_SAVOS_CTRL141 0x000000aa
+#define ATCPHY_S2R_OV_TERM_CTRL191 0x00050000
+#define ATCPHY_S2R_OV_TX_CTRL2 0x20908800
+#define ATCPHY_S2R_OV_TX_CTRL3_SET 0x00054288
+#define ATCPHY_S2R_OV_TX_CTRL3_CLR 0x00055288
+
+#define ATCPHY_S2R_CIO_POLL_INTERVAL_US 1000
+#define ATCPHY_S2R_CIO_POLL_TIMEOUT_US 500000
+#define ATCPHY_S2R_USB3_PWR_POLL_INTERVAL_US 1
+#define ATCPHY_S2R_USB3_PWR_POLL_TIMEOUT_US 1000
+#define ATCPHY_S2R_FSM_BUSY_POLL_INTERVAL_US 1000
+#define ATCPHY_S2R_FSM_BUSY_POLL_TIMEOUT_US 100000
 
 /*
  * T8152 has the USB controller's DARTs at 0x20000 and 0x40000 of its ATC
@@ -787,6 +876,7 @@ struct apple_atcphy;
  *                on the USB3 PHY, so that the controller sets itself up as a
  *                high-speed device, and a device role keeps the lanes off USB3
  *                (usb2_device in struct apple_atcphy)
+ * @has_s2r_hw_fsm: M4/M5 (t8132/t8142) hardware S2R save/restore FSM support
  */
 struct atcphy_hw {
 	void (*configure_post_tunable)(struct apple_atcphy *, enum atcphy_mode);
@@ -817,6 +907,7 @@ struct atcphy_hw {
 	bool idle_power_off;
 	bool no_ss_device;
 	bool tunnel_t8132_sources;
+	bool has_s2r_hw_fsm;
 };
 
 enum atcphy_t8132_bank {
@@ -852,6 +943,24 @@ struct atcphy_cio_sleep {
 	u32 misc, lane_mode, crossbar;
 	u8 clock_users, clock_rate[2];
 	unsigned int clock_source[2];
+};
+
+struct atcphy_s2r_state {
+	bool cio_valid;
+	enum atcphy_mode cio_mode;
+	bool cio_swap;
+	u32 cio_spare0;
+	u32 cio_xbar;
+	u32 cio_mode_reg;
+
+	bool usb3_valid;
+	u8 usb3_lane_mask;
+	enum atcphy_mode usb3_mode;
+	bool usb3_swap;
+	u32 usb3_spare0;
+	u32 usb3_lanes[2][ATCPHY_S2R_USB3_LANE_REGS];
+
+	bool usb2_in_s2r;
 };
 
 /**
@@ -984,6 +1093,7 @@ struct atcphy_cio_sleep {
  * @sw: Type-C switch instance
  * @mux: Type-C mux instance
  * @lock: Mutex for synchronizing register access across PHY, Type-C switch/mux and reset controller
+ * @s2r: M4/M5 (t8132/t8142) hardware S2R save/restore state
  */
 struct apple_atcphy {
 	struct device_node *np;
@@ -1022,6 +1132,7 @@ struct apple_atcphy {
 	/* T8132: the board wires this port for DisplayPort alt mode */
 	bool t8132_dp_alt;
 	struct atcphy_cio_sleep cio_sleep;
+	struct atcphy_s2r_state s2r;
 	/*
 	 * Its router's owner takes the CIO sleep for the suspend-to-idle being entered, as for
 	 * a deep sleep: see apple_atcphy_cio_sleep_plan().
@@ -3320,8 +3431,127 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	return 0;
 }
 
+static bool atcphy_s2r_hw_fsm_enabled(const struct apple_atcphy *atcphy)
+{
+	return READ_ONCE(s2r_hw_fsm) && atcphy && atcphy->hw &&
+	       atcphy->hw->has_s2r_hw_fsm;
+}
+
+static u32 atcphy_s2r_core_read32(struct apple_atcphy *atcphy, u32 reg)
+{
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_s2r_core_read32, atcphy, reg);
+	return readl(atcphy->regs.core + reg);
+}
+
+static void atcphy_s2r_core_write32(struct apple_atcphy *atcphy, u32 reg, u32 val)
+{
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_s2r_core_write32, atcphy, reg, val);
+	writel(val, atcphy->regs.core + reg);
+}
+
+static void atcphy_s2r_core_mask32(struct apple_atcphy *atcphy, u32 reg, u32 mask, u32 set)
+{
+	u32 val = atcphy_s2r_core_read32(atcphy, reg);
+
+	val = (val & ~mask) | set;
+	atcphy_s2r_core_write32(atcphy, reg, val);
+}
+
+static void atcphy_s2r_core_set32(struct apple_atcphy *atcphy, u32 reg, u32 set)
+{
+	atcphy_s2r_core_mask32(atcphy, reg, 0, set);
+}
+
+static void atcphy_s2r_core_clear32(struct apple_atcphy *atcphy, u32 reg, u32 clear)
+{
+	atcphy_s2r_core_mask32(atcphy, reg, clear, 0);
+}
+
+static u32 atcphy_s2r_usb2_read32(struct apple_atcphy *atcphy, u32 reg)
+{
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_s2r_usb2_read32, atcphy, reg);
+	return readl(atcphy->regs.usb2phy + reg);
+}
+
+static void atcphy_s2r_usb2_write32(struct apple_atcphy *atcphy, u32 reg, u32 val)
+{
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_s2r_usb2_write32, atcphy, reg, val);
+	writel(val, atcphy->regs.usb2phy + reg);
+}
+
+static void atcphy_s2r_usb2_mask32(struct apple_atcphy *atcphy, u32 reg, u32 mask, u32 set)
+{
+	u32 val = atcphy_s2r_usb2_read32(atcphy, reg);
+
+	val = (val & ~mask) | set;
+	atcphy_s2r_usb2_write32(atcphy, reg, val);
+}
+
+static void atcphy_s2r_usb2_set32(struct apple_atcphy *atcphy, u32 reg, u32 set)
+{
+	atcphy_s2r_usb2_mask32(atcphy, reg, 0, set);
+}
+
+static void atcphy_s2r_usb2_clear32(struct apple_atcphy *atcphy, u32 reg, u32 clear)
+{
+	atcphy_s2r_usb2_mask32(atcphy, reg, clear, 0);
+}
+
+/*
+ * M4/M5 (t8132/t8142) eUSB2 PHY S2R enter/exit and full shutdown sequences.
+ * Critical ordering invariant (S2R -> OFF): tearing down an eUSB2 PHY that is
+ * currently in S2R must first run eUSB2 S2R exit (APB_RESET_N=1 then
+ * REFCLK_GATE_OFF=0) before executing full shutdown.
+ */
+static void atcphy_eusb2_s2r_enter(struct apple_atcphy *atcphy)
+{
+	if (!atcphy->regs.usb2phy)
+		return;
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	atcphy_s2r_usb2_clear32(atcphy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	atcphy->s2r.usb2_in_s2r = true;
+}
+
+static void atcphy_eusb2_s2r_exit(struct apple_atcphy *atcphy)
+{
+	if (!atcphy->regs.usb2phy)
+		return;
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	atcphy_s2r_usb2_clear32(atcphy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	atcphy->s2r.usb2_in_s2r = false;
+}
+
+static void atcphy_eusb2_power_off(struct apple_atcphy *atcphy)
+{
+	if (!atcphy->regs.usb2phy)
+		return;
+	if (atcphy->s2r.usb2_in_s2r)
+		atcphy_eusb2_s2r_exit(atcphy);
+
+	if (!(atcphy_s2r_usb2_read32(atcphy, USB2PHY_CTL) & USB2PHY_CTL_PORT_RESET)) {
+		atcphy_s2r_usb2_set32(atcphy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+		fsleep(5000);
+	}
+	atcphy_s2r_usb2_mask32(atcphy, USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+			       USB2PHY_USBCTL_ISOLATION);
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_CTL, USB2PHY_CTL_RESET);
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	atcphy_s2r_usb2_set32(atcphy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	ndelay(500);
+}
+
 static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
 {
+	if (atcphy_s2r_hw_fsm_enabled(atcphy)) {
+		atcphy_eusb2_power_off(atcphy);
+		return;
+	}
+
 	/* Disable the PHY, this clears USB2PHY_USBCTL_RUN */
 	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_ISOLATION);
 	udelay(10);
@@ -3444,6 +3674,7 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 
 static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 {
+	atcphy->s2r.usb2_in_s2r = false;
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
@@ -5068,6 +5299,606 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	atcphy->mode_dirty = false;
 	atcphy->pipe_dirty = false;
 
+	return 0;
+}
+
+/*
+ * M4/M5 (t8132/t8142) ATC PHY hardware S2R save/restore state machine for
+ * CIO (USB4) and USB3 transports.
+ */
+static u32 atcphy_s2r_gray32(u32 v)
+{
+	u32 arith_shr1 = (v >> 1) | (v & BIT(31));
+
+	return v ^ arith_shr1;
+}
+
+static void atcphy_s2r_auscmn_down(struct apple_atcphy *atcphy)
+{
+	atcphy_s2r_core_clear32(atcphy, AUS_COMMON_SHIM_BLK_BIAS_REG,
+				AUS_COMMON_SHIM_BLK_BIAS_REG_BGBIAS_OV);
+	udelay(1);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP);
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG);
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
+	udelay(1);
+}
+
+static int atcphy_s2r_auscmn_up(struct apple_atcphy *atcphy)
+{
+	u32 reg;
+
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL_OV);
+	udelay(1);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG_OV);
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP_OV);
+	udelay(1);
+	atcphy_s2r_core_set32(atcphy, AUS_COMMON_SHIM_BLK_BIAS_REG,
+			      AUS_COMMON_SHIM_BLK_BIAS_REG_BGBIAS_OV);
+	udelay(15);
+	return read_poll_timeout_atomic(atcphy_s2r_core_read32, reg,
+					reg & AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE,
+					1, 100, false, atcphy, AUS_COMMON_DIG_RCAL1);
+}
+
+static void atcphy_s2r_apply_mode_tunables(struct apple_atcphy *atcphy,
+					     enum atcphy_mode mode, bool cio)
+{
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
+		if (cio) {
+			if (atcphy->cio_tunables)
+				atcphy_t8132_cio_config(atcphy, true);
+		} else {
+			for (unsigned int i = T8132_AXI2AF; i <= T8132_COMMON; i++)
+				if (atcphy->t8132_banks[i].regs &&
+				    atcphy->t8132_banks[i].tunable)
+					apple_tunable_apply(atcphy->t8132_banks[i].regs,
+							    atcphy->t8132_banks[i].tunable);
+			if (atcphy->regs.core)
+				apple_tunable_apply(atcphy->regs.core,
+						    atcphy->tunables.lane_usb3[atcphy->swap_lanes ? 1 : 0]);
+			if (mode == APPLE_ATCPHY_MODE_USB3_DP && atcphy->regs.core)
+				apple_tunable_apply(atcphy->regs.core, atcphy->tunables.usb3_dp);
+			atcphy_s2r_core_mask32(atcphy, ACIOPHY_LANE_MODE_T8122, GENMASK(11, 0),
+					       atcphy->swap_lanes ? 0x252 : 0x489);
+			atcphy_s2r_core_mask32(atcphy, ACIOPHY_CROSSBAR_T8122, GENMASK(16, 0),
+					       atcphy->swap_lanes ? 0x111 : 0x110);
+		}
+		if (atcphy->regs.core && atcphy->t8132_banks[T8132_EFUSE].tunable)
+			apple_tunable_apply(atcphy->regs.core,
+					    atcphy->t8132_banks[T8132_EFUSE].tunable);
+		return;
+	}
+
+	/* T8142: apply available mode tunables and lane/crossbar defaults without clobbering MISC. */
+	if (atcphy->regs.core)
+		atcphy_apply_tunables(atcphy, mode);
+	if (!cio) {
+		const struct atcphy_mode_configuration *cfg = atcphy_get_mode_config(atcphy, mode);
+
+		atcphy_s2r_core_mask32(atcphy, ACIOPHY_LANE_MODE_T8122, GENMASK(11, 0),
+				       FIELD_PREP(ACIOPHY_LANE_MODE_RX0, cfg->lane_mode[0]) |
+				       FIELD_PREP(ACIOPHY_LANE_MODE_TX0, cfg->lane_mode[0]) |
+				       FIELD_PREP(ACIOPHY_LANE_MODE_RX1, cfg->lane_mode[1]) |
+				       FIELD_PREP(ACIOPHY_LANE_MODE_TX1, cfg->lane_mode[1]));
+		atcphy_s2r_core_mask32(atcphy, ACIOPHY_CROSSBAR_T8122,
+				       ACIOPHY_CROSSBAR_PROTOCOL |
+				       ACIOPHY_CROSSBAR_DP_SINGLE_PMA |
+				       ACIOPHY_CROSSBAR_DP_BOTH_PMA,
+				       FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL, cfg->crossbar) |
+				       FIELD_PREP(ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
+						  cfg->crossbar_dp_single_pma) |
+				       (cfg->crossbar_dp_both_pma ?
+					ACIOPHY_CROSSBAR_DP_BOTH_PMA : 0));
+	}
+}
+
+static int atcphy_s2r_cio_entry(struct apple_atcphy *atcphy)
+{
+	struct atcphy_s2r_state *s2r = &atcphy->s2r;
+	u32 val;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy))
+		return -EOPNOTSUPP;
+
+	s2r->cio_valid = false;
+	s2r->cio_spare0 = atcphy_s2r_core_read32(atcphy, ATCPHY_MISC);
+	s2r->cio_xbar = atcphy_s2r_core_read32(atcphy, ACIOPHY_CROSSBAR_T8122);
+	s2r->cio_mode_reg = atcphy_s2r_core_read32(atcphy, ACIOPHY_LANE_MODE_T8122);
+	s2r->cio_mode = atcphy->mode;
+	s2r->cio_swap = atcphy->swap_lanes;
+
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+	udelay(2);
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				!(val & ATCPHY_POWER_SLEEP_BIG),
+				ATCPHY_S2R_CIO_POLL_INTERVAL_US,
+				ATCPHY_S2R_CIO_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "CIO S2R entry: SLEEP_B_BIG_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(2);
+
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				!(val & ATCPHY_POWER_SLEEP_SMALL),
+				ATCPHY_S2R_CIO_POLL_INTERVAL_US,
+				ATCPHY_S2R_CIO_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "CIO S2R entry: SLEEP_B_SML_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(2);
+
+	s2r->cio_valid = true;
+	return 0;
+}
+
+static int atcphy_s2r_cio_exit(struct apple_atcphy *atcphy,
+			       enum atcphy_mode fallback_mode)
+{
+	struct atcphy_s2r_state *s2r = &atcphy->s2r;
+	u32 val;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy))
+		return -EOPNOTSUPP;
+
+	/* Missing saved S2R state: abort S2R exit and perform full cold init. */
+	if (!s2r->cio_valid)
+		return atcphy_configure(atcphy, fallback_mode);
+
+	atcphy_s2r_core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
+
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				val & ATCPHY_POWER_SLEEP_SMALL,
+				ATCPHY_S2R_CIO_POLL_INTERVAL_US,
+				ATCPHY_S2R_CIO_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "CIO S2R exit: SLEEP_B_SML_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(2);
+
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				val & ATCPHY_POWER_SLEEP_BIG,
+				ATCPHY_S2R_CIO_POLL_INTERVAL_US,
+				ATCPHY_S2R_CIO_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "CIO S2R exit: SLEEP_B_BIG_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(2);
+
+	/* CIO S2R exit order: unclamp BEFORE releasing APB reset. */
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+	udelay(2);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+
+	atcphy_s2r_core_mask32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP,
+			       s2r->cio_spare0 & ATCPHY_MISC_LANE_SWAP);
+
+	atcphy_s2r_apply_mode_tunables(atcphy, s2r->cio_mode, true);
+
+	atcphy_s2r_core_write32(atcphy, ACIOPHY_LANE_MODE_T8122, s2r->cio_mode_reg);
+	atcphy_s2r_core_write32(atcphy, ACIOPHY_CROSSBAR_T8122, s2r->cio_xbar);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+
+	s2r->cio_valid = false;
+	return 0;
+}
+
+static const u32 atcphy_s2r_usb3_rx_top_save_offs[16] = {
+	ATCPHY_S2R_RX_TOP_AEQ_CTLE_STAT,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT0,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT1,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_STAT2,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT0,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT1,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT2,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_STAT3,
+	ATCPHY_S2R_RX_TOP_SAVOS_STAT1,
+	ATCPHY_S2R_RX_TOP_SAVOS_STAT0,
+	ATCPHY_S2R_RX_TOP_CTLEVOS_STAT,
+	ATCPHY_S2R_RX_TOP_EIDAC_STAT,
+	ATCPHY_S2R_RX_TOP_VREG_STAT0,
+	ATCPHY_S2R_RX_TOP_VREG_STAT1,
+	ATCPHY_S2R_RX_TOP_EDSKCAL_STAT,
+	ATCPHY_S2R_RX_TOP_VREF_STAT,
+};
+
+static const u32 atcphy_s2r_usb3_aeq_restore_offs[8] = {
+	ATCPHY_S2R_RX_TOP_AEQ_CTLE_CFG1,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG3,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG4,
+	ATCPHY_S2R_RX_TOP_AEQ_DFE_CFG5,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG4,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG5,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG6,
+	ATCPHY_S2R_RX_TOP_AEQ_IQA_CFG7,
+};
+
+static const struct {
+	u32 offset;
+	u32 mask;
+} atcphy_s2r_usb3_override_clears[12] = {
+	{ ATCPHY_S2R_RX_SHM_ACCAP_CTRL1, ATCPHY_S2R_OV_ACCAP_CTRL1 },
+	{ ATCPHY_S2R_RX_SHM_ACCAP_CTRL241, ATCPHY_S2R_OV_ACCAP_CTRL241 },
+	{ ATCPHY_S2R_RX_SHM_AFE_CTRL11, ATCPHY_S2R_OV_AFE_CTRL11 },
+	{ ATCPHY_S2R_RX_SHM_CTLE_CTRL2, ATCPHY_S2R_OV_CTLE_CTRL2 },
+	{ ATCPHY_S2R_RX_SHM_DFE_CTRL121, ATCPHY_S2R_OV_DFE_CTRL121 },
+	{ ATCPHY_S2R_RX_SHM_EI_CTRL121, ATCPHY_S2R_OV_EI_CTRL121 },
+	{ ATCPHY_S2R_RX_SHM_EI_CTRL122, ATCPHY_S2R_OV_EI_CTRL122 },
+	{ ATCPHY_S2R_RX_SHM_FREQCNT_CTRL131, ATCPHY_S2R_OV_FREQCNT_CTRL131 },
+	{ ATCPHY_S2R_RX_SHM_SAVOS_CTRL141, ATCPHY_S2R_OV_SAVOS_CTRL141 },
+	{ ATCPHY_S2R_RX_SHM_TERM_CTRL191, ATCPHY_S2R_OV_TERM_CTRL191 },
+	{ ATCPHY_S2R_RX_SHM_TX_CTRL2, ATCPHY_S2R_OV_TX_CTRL2 },
+	{ ATCPHY_S2R_RX_SHM_TX_CTRL3, ATCPHY_S2R_OV_TX_CTRL3_CLR },
+};
+
+static void atcphy_s2r_usb3_save_lane(struct apple_atcphy *atcphy, unsigned int lane)
+{
+	u32 rx_top = ATCPHY_S2R_RX_TOP(lane);
+	u32 *s = atcphy->s2r.usb3_lanes[lane];
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(atcphy_s2r_usb3_rx_top_save_offs); i++)
+		s[i] = atcphy_s2r_core_read32(atcphy, rx_top + atcphy_s2r_usb3_rx_top_save_offs[i]);
+	for (unsigned int i = 0; i < 4; i++)
+		s[16 + i] = atcphy_s2r_core_read32(atcphy, ATCPHY_S2R_TOP_LATCH(lane, i));
+}
+
+static void atcphy_s2r_usb3_restore_lane_pre_reset(struct apple_atcphy *atcphy, unsigned int lane)
+{
+	u32 rx_top = ATCPHY_S2R_RX_TOP(lane);
+	u32 rx_shm = ATCPHY_S2R_RX_SHM(lane);
+	const u32 *s = atcphy->s2r.usb3_lanes[lane];
+
+	/* Restore trained AEQ coefficients in Gray code. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(atcphy_s2r_usb3_aeq_restore_offs); i++)
+		atcphy_s2r_core_write32(atcphy, rx_top + atcphy_s2r_usb3_aeq_restore_offs[i],
+					atcphy_s2r_gray32(s[i]));
+
+	/* Mask calibration and select APB overrides. */
+	atcphy_s2r_core_set32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_CAL_CFG_REG1, 0x000f03ff);
+	atcphy_s2r_core_clear32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_PMAFSM_REG2, 0x0000000f);
+	atcphy_s2r_core_mask32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_SOFFSET_REG2,
+			       0x007f4000 | 0x01801000, 0x01801000);
+
+	/* Restore saved analog and calibration fields and enable overrides. */
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_SAVOS_CTRL161,
+			       GENMASK(11, 10) | GENMASK(7, 2) | BIT(12),
+			       FIELD_PREP(GENMASK(11, 10), FIELD_GET(GENMASK(13, 12), s[8])) |
+			       FIELD_PREP(GENMASK(7, 2), FIELD_GET(GENMASK(23, 18), s[9])) |
+			       BIT(12));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_SAVOS_CTRL151,
+			       GENMASK(26, 21) | GENMASK(19, 14) | GENMASK(12, 7) | GENMASK(5, 0),
+			       FIELD_PREP(GENMASK(12, 7), FIELD_GET(GENMASK(17, 12), s[9])) |
+			       FIELD_PREP(GENMASK(19, 14), FIELD_GET(GENMASK(11, 6), s[9])) |
+			       FIELD_PREP(GENMASK(26, 21), FIELD_GET(GENMASK(11, 6), s[8])) |
+			       FIELD_PREP(GENMASK(5, 0), FIELD_GET(GENMASK(5, 0), s[8])));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_SAVOS_CTRL142,
+			       GENMASK(5, 0),
+			       FIELD_PREP(GENMASK(5, 0), FIELD_GET(GENMASK(5, 0), s[9])));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_CTLE_CTRL2,
+			       GENMASK(18, 14) | BIT(19),
+			       FIELD_PREP(GENMASK(18, 14), FIELD_GET(GENMASK(7, 3), s[10])) |
+			       BIT(19));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_EI_CTRL121,
+			       GENMASK(20, 14) | GENMASK(12, 6) | BIT(21) | BIT(13),
+			       FIELD_PREP(GENMASK(20, 14), FIELD_GET(GENMASK(13, 7), s[11])) |
+			       FIELD_PREP(GENMASK(12, 6), FIELD_GET(GENMASK(6, 0), s[11])) |
+			       BIT(21) | BIT(13));
+
+	atcphy_s2r_core_mask32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_PCTRL_CFG1,
+			       GENMASK(9, 5) | GENMASK(4, 0),
+			       FIELD_PREP(GENMASK(4, 0), FIELD_GET(GENMASK(24, 20), s[12])) |
+			       FIELD_PREP(GENMASK(9, 5), FIELD_GET(GENMASK(29, 25), s[12])));
+
+	atcphy_s2r_core_mask32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_PCTRL_CFG5,
+			       GENMASK(4, 0),
+			       FIELD_PREP(GENMASK(4, 0), FIELD_GET(GENMASK(14, 10), s[13])));
+
+	atcphy_s2r_core_mask32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_CAL_CFG_REG11,
+			       GENMASK(15, 8) | GENMASK(7, 0),
+			       FIELD_PREP(GENMASK(7, 0), FIELD_GET(GENMASK(7, 0), s[14])) |
+			       FIELD_PREP(GENMASK(15, 8), FIELD_GET(GENMASK(15, 8), s[14])));
+
+	atcphy_s2r_core_mask32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_CAL_CFG_REG12,
+			       GENMASK(3, 0), 0x3);
+
+	atcphy_s2r_core_set32(atcphy, rx_top + ATCPHY_S2R_RX_TOP_AEQ_CTRL_CFG0,
+			      ATCPHY_S2R_AEQ_EQ_RESTORE);
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_VREF_CTRL221,
+			       GENMASK(11, 7) | BIT(12),
+			       FIELD_PREP(GENMASK(11, 7), FIELD_GET(GENMASK(6, 2), s[15])) |
+			       BIT(12));
+
+	/* Apply latched EIDAC low/high values. */
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_EI_CTRL121,
+			       GENMASK(20, 14) | GENMASK(12, 6) | BIT(21) | BIT(13),
+			       FIELD_PREP(GENMASK(20, 14), FIELD_GET(GENMASK(6, 0), s[16])) |
+			       FIELD_PREP(GENMASK(12, 6), FIELD_GET(GENMASK(13, 7), s[16])) |
+			       BIT(21) | BIT(13));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_ACCAP_CTRL1,
+			       BIT(6) | BIT(7),
+			       FIELD_PREP(BIT(6), FIELD_GET(BIT(17), s[16])) | BIT(7));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_ACCAP_CTRL241,
+			       GENMASK(8, 3) | BIT(1) | BIT(9) | BIT(2),
+			       FIELD_PREP(GENMASK(8, 3), FIELD_GET(GENMASK(25, 20), s[16])) |
+			       FIELD_PREP(BIT(1), FIELD_GET(BIT(26), s[16])) |
+			       BIT(9) | BIT(2));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_TX_CTRL3,
+			       BIT(17) | BIT(15) | BIT(13) | BIT(8) | GENMASK(6, 4) |
+			       GENMASK(2, 0) | ATCPHY_S2R_OV_TX_CTRL3_SET,
+			       FIELD_PREP(BIT(17), FIELD_GET(BIT(0), s[17])) |
+			       FIELD_PREP(BIT(15), FIELD_GET(BIT(1), s[17])) |
+			       FIELD_PREP(BIT(13), FIELD_GET(BIT(2), s[17])) |
+			       FIELD_PREP(BIT(8), FIELD_GET(BIT(5), s[17])) |
+			       FIELD_PREP(GENMASK(6, 4), FIELD_GET(GENMASK(8, 6), s[17])) |
+			       FIELD_PREP(GENMASK(2, 0), FIELD_GET(GENMASK(11, 9), s[17])) |
+			       ATCPHY_S2R_OV_TX_CTRL3_SET);
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_TX_CTRL2,
+			       GENMASK(28, 24) | GENMASK(22, 21) | GENMASK(19, 16) |
+			       GENMASK(14, 12) | GENMASK(10, 6) | ATCPHY_S2R_OV_TX_CTRL2,
+			       FIELD_PREP(GENMASK(28, 24), FIELD_GET(GENMASK(16, 12), s[17])) |
+			       FIELD_PREP(GENMASK(22, 21), FIELD_GET(GENMASK(18, 17), s[17])) |
+			       FIELD_PREP(GENMASK(19, 16), FIELD_GET(GENMASK(22, 19), s[17])) |
+			       FIELD_PREP(GENMASK(14, 12), FIELD_GET(GENMASK(25, 23), s[17])) |
+			       FIELD_PREP(GENMASK(10, 6), FIELD_GET(GENMASK(30, 26), s[17])) |
+			       ATCPHY_S2R_OV_TX_CTRL2);
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_EI_CTRL121,
+			       GENMASK(28, 26) | GENMASK(24, 22) | GENMASK(4, 3) | ATCPHY_S2R_OV_EI_CTRL121,
+			       FIELD_PREP(GENMASK(24, 22), FIELD_GET(GENMASK(5, 3), s[18])) |
+			       FIELD_PREP(GENMASK(4, 3), FIELD_GET(GENMASK(23, 22), s[18])) |
+			       FIELD_PREP(GENMASK(28, 26), FIELD_GET(GENMASK(26, 24), s[18])) |
+			       ATCPHY_S2R_OV_EI_CTRL121);
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_EI_CTRL122,
+			       GENMASK(1, 0) | BIT(2),
+			       FIELD_PREP(GENMASK(1, 0), FIELD_GET(GENMASK(7, 6), s[18])) |
+			       BIT(2));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_FREQCNT_CTRL131,
+			       GENMASK(16, 14) | BIT(17),
+			       FIELD_PREP(GENMASK(16, 14), FIELD_GET(GENMASK(10, 8), s[18])) |
+			       BIT(17));
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_AFE_CTRL11,
+			       BIT(13) | BIT(15) | BIT(17) | BIT(19) | ATCPHY_S2R_OV_AFE_CTRL11,
+			       FIELD_PREP(BIT(13), FIELD_GET(BIT(27), s[18])) |
+			       FIELD_PREP(BIT(15), FIELD_GET(BIT(28), s[18])) |
+			       FIELD_PREP(BIT(17), FIELD_GET(BIT(29), s[18])) |
+			       FIELD_PREP(BIT(19), FIELD_GET(BIT(30), s[18])) |
+			       ATCPHY_S2R_OV_AFE_CTRL11);
+
+	atcphy_s2r_core_mask32(atcphy, rx_shm + ATCPHY_S2R_RX_SHM_SAVOS_CTRL141,
+			       BIT(0) | BIT(2) | BIT(4) | BIT(6) | ATCPHY_S2R_OV_SAVOS_CTRL141,
+			       FIELD_PREP(BIT(0), FIELD_GET(BIT(31), s[18])) |
+			       FIELD_PREP(BIT(2), FIELD_GET(BIT(0), s[19])) |
+			       FIELD_PREP(BIT(4), FIELD_GET(BIT(1), s[19])) |
+			       FIELD_PREP(BIT(6), FIELD_GET(BIT(2), s[19])) |
+			       ATCPHY_S2R_OV_SAVOS_CTRL141);
+}
+
+/* Clear temporary analog override-enable bits on both lanes after reset release. */
+static void atcphy_s2r_usb3_clear_lane_overrides(struct apple_atcphy *atcphy)
+{
+	for (unsigned int lane = 0; lane < 2; lane++) {
+		u32 rx_shm = ATCPHY_S2R_RX_SHM(lane);
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(atcphy_s2r_usb3_override_clears); i++)
+			atcphy_s2r_core_clear32(atcphy,
+						rx_shm + atcphy_s2r_usb3_override_clears[i].offset,
+						atcphy_s2r_usb3_override_clears[i].mask);
+	}
+}
+
+static int atcphy_s2r_usb3_entry(struct apple_atcphy *atcphy, u8 lane_mask)
+{
+	struct atcphy_s2r_state *s2r = &atcphy->s2r;
+	u32 val;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy))
+		return -EOPNOTSUPP;
+	if (!lane_mask || (lane_mask & ~GENMASK(1, 0)))
+		return -EINVAL;
+
+	s2r->usb3_valid = false;
+	for (unsigned int lane = 0; lane < 2; lane++)
+		if (lane_mask & BIT(lane))
+			atcphy_s2r_usb3_save_lane(atcphy, lane);
+
+	s2r->usb3_spare0 = atcphy_s2r_core_read32(atcphy, ATCPHY_MISC);
+	s2r->usb3_lane_mask = lane_mask;
+	s2r->usb3_mode = atcphy->mode;
+	s2r->usb3_swap = atcphy->swap_lanes;
+
+	udelay(5);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_S2R_FSM_EN);
+
+	atcphy_s2r_auscmn_down(atcphy);
+
+	/* Sequence ACIOPHY_TOP_BLK_CFG_SLP_CTRL TXA manual overrides. */
+	atcphy_s2r_core_mask32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x0333, 0x0300);
+	ndelay(200);
+	atcphy_s2r_core_mask32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x0c00, 0x0400);
+	ndelay(200);
+	atcphy_s2r_core_mask32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x000c, 0x0004);
+	ndelay(200);
+	atcphy_s2r_core_mask32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x00c0, 0x0040);
+	ndelay(200);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x0c00);
+	ndelay(200);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x000c);
+	ndelay(200);
+	atcphy_s2r_core_set32(atcphy, ACIOPHY_T8132_COMMON_CTRL, 0x00c0);
+	udelay(2);
+
+	/* Power down ATCPHY_POWER_DOWN_CONTROL_0 with 1000 us / 1 us polls. */
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+	udelay(1);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+	udelay(1);
+
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+	udelay(1);
+	ret = read_poll_timeout_atomic(atcphy_s2r_core_read32, val,
+				       !(val & ATCPHY_POWER_SLEEP_BIG),
+				       ATCPHY_S2R_USB3_PWR_POLL_INTERVAL_US,
+				       ATCPHY_S2R_USB3_PWR_POLL_TIMEOUT_US, false,
+				       atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R entry: SLEEP_B_BIG_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(1);
+
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+	udelay(100);
+	ret = read_poll_timeout_atomic(atcphy_s2r_core_read32, val,
+				       !(val & ATCPHY_POWER_SLEEP_SMALL),
+				       ATCPHY_S2R_USB3_PWR_POLL_INTERVAL_US,
+				       ATCPHY_S2R_USB3_PWR_POLL_TIMEOUT_US, false,
+				       atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R entry: SLEEP_B_SML_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(2);
+
+	s2r->usb3_valid = true;
+	return 0;
+}
+
+static int atcphy_s2r_usb3_exit(struct apple_atcphy *atcphy,
+				enum atcphy_mode fallback_mode)
+{
+	struct atcphy_s2r_state *s2r = &atcphy->s2r;
+	u32 val;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy))
+		return -EOPNOTSUPP;
+
+	/* Missing saved S2R state: fall back to full cold init. */
+	if (!s2r->usb3_valid)
+		return atcphy_configure(atcphy, fallback_mode);
+
+	udelay(40);
+	/* First CFG_S2R_FSM_BUSY poll (100 ms timeout, 1 ms interval). */
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				!(val & ATCPHY_SPARE_REG1_S2R_FSM_BUSY),
+				ATCPHY_S2R_FSM_BUSY_POLL_INTERVAL_US,
+				ATCPHY_S2R_FSM_BUSY_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_SPARE_REG1);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R exit: first CFG_S2R_FSM_BUSY timeout (%#x)\n", val);
+		return ret;
+	}
+
+	/* Power up ATCPHY_POWER_DOWN_CONTROL_0. */
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
+	udelay(100);
+	ret = read_poll_timeout_atomic(atcphy_s2r_core_read32, val,
+				       val & ATCPHY_POWER_SLEEP_SMALL,
+				       ATCPHY_S2R_USB3_PWR_POLL_INTERVAL_US,
+				       ATCPHY_S2R_USB3_PWR_POLL_TIMEOUT_US, false,
+				       atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R exit: SLEEP_B_SML_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(1);
+
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
+	udelay(1);
+	ret = read_poll_timeout_atomic(atcphy_s2r_core_read32, val,
+				       val & ATCPHY_POWER_SLEEP_BIG,
+				       ATCPHY_S2R_USB3_PWR_POLL_INTERVAL_US,
+				       ATCPHY_S2R_USB3_PWR_POLL_TIMEOUT_US, false,
+				       atcphy, ATCPHY_POWER_STAT);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R exit: SLEEP_B_BIG_OUT timeout (%#x)\n", val);
+		return ret;
+	}
+	udelay(1);
+
+	/* USB3 S2R exit order (reversed vs CIO): release APB reset BEFORE unclamping. */
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+	udelay(1);
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
+	udelay(1);
+
+	atcphy_s2r_apply_mode_tunables(atcphy, s2r->usb3_mode, false);
+
+	/* Restore saved calibration state for each active lane before releasing reset. */
+	for (unsigned int lane = 0; lane < 2; lane++)
+		if (s2r->usb3_lane_mask & BIT(lane))
+			atcphy_s2r_usb3_restore_lane_pre_reset(atcphy, lane);
+
+	atcphy_s2r_core_mask32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP,
+			       s2r->usb3_spare0 & ATCPHY_MISC_LANE_SWAP);
+	atcphy_s2r_core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_S2R_FSM_EN);
+	atcphy_s2r_core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+
+	udelay(400);
+	/* Second CFG_S2R_FSM_BUSY poll (100 ms timeout, 1 ms interval). */
+	ret = read_poll_timeout(atcphy_s2r_core_read32, val,
+				!(val & ATCPHY_SPARE_REG1_S2R_FSM_BUSY),
+				ATCPHY_S2R_FSM_BUSY_POLL_INTERVAL_US,
+				ATCPHY_S2R_FSM_BUSY_POLL_TIMEOUT_US, false,
+				atcphy, ATCPHY_SPARE_REG1);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R exit: second CFG_S2R_FSM_BUSY timeout (%#x)\n", val);
+		return ret;
+	}
+
+	/* Clear temporary analog overrides on both lanes once reset completes. */
+	atcphy_s2r_usb3_clear_lane_overrides(atcphy);
+
+	ret = atcphy_s2r_auscmn_up(atcphy);
+	if (ret) {
+		dev_err(atcphy->dev, "USB3 S2R exit: AUSCMN RCAL timeout\n");
+		return ret;
+	}
+
+	s2r->usb3_valid = false;
 	return 0;
 }
 
@@ -9803,12 +10634,20 @@ static bool atcphy_can_sleep_in_place(const struct apple_atcphy *atcphy)
 
 static void atcphy_usb2_sleep_enter(struct apple_atcphy *atcphy)
 {
+	if (atcphy_s2r_hw_fsm_enabled(atcphy)) {
+		atcphy_eusb2_s2r_enter(atcphy);
+		return;
+	}
 	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
 }
 
 static void atcphy_usb2_sleep_exit(struct apple_atcphy *atcphy)
 {
+	if (atcphy_s2r_hw_fsm_enabled(atcphy)) {
+		atcphy_eusb2_s2r_exit(atcphy);
+		return;
+	}
 	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
 	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 }
@@ -10464,7 +11303,10 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	if (!phy || phy->ops != &apple_atc_usb3_phy_ops)
 		return NULL;
 	atcphy = phy_get_drvdata(phy);
-	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 ||
+	    atcphy_s2r_hw_fsm_enabled(atcphy))
+		return atcphy;
+	return NULL;
 }
 
 /*
@@ -10507,9 +11349,11 @@ int apple_atcphy_cio_prepare(struct phy *phy)
 	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !atcphy->cio_sleep_planned))
 		return -EOPNOTSUPP;
 	s = &atcphy->cio_sleep;
-	if (s->prepared || !atcphy->t8132_common_owned || !atcphy->cio_tunables ||
-	    atcphy->t8132_failed || atcphy->mode_dirty || atcphy->pipe_pending ||
+	if (s->prepared || atcphy->t8132_failed || atcphy->mode_dirty || atcphy->pipe_pending ||
 	    !atcphy_mode_is_cio(atcphy->mode))
+		return -EBUSY;
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
+	    (!atcphy->t8132_common_owned || !atcphy->cio_tunables))
 		return -EBUSY;
 	*s = (struct atcphy_cio_sleep){
 		.prepared = true,
@@ -10599,6 +11443,16 @@ int apple_atcphy_cio_off(struct phy *phy)
 		return ret;
 	}
 	s->changed = true;
+	if (atcphy_s2r_hw_fsm_enabled(atcphy)) {
+		ret = atcphy_s2r_cio_entry(atcphy);
+		if (ret)
+			return ret;
+		s->misc = atcphy->s2r.cio_spare0;
+		s->lane_mode = atcphy->s2r.cio_mode_reg;
+		s->crossbar = atcphy->s2r.cio_xbar;
+		s->off = true;
+		return 0;
+	}
 	udelay(1);
 	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
@@ -10638,6 +11492,12 @@ int apple_atcphy_cio_on(struct phy *phy)
 		return -EUCLEAN;
 	if (!s->changed || s->restored)
 		return 0;
+	if (atcphy_s2r_hw_fsm_enabled(atcphy)) {
+		ret = atcphy_s2r_cio_exit(atcphy, s->mode);
+		if (ret)
+			return ret;
+		goto cio_clocks;
+	}
 	core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
 	ret = readl_poll_timeout_atomic(atcphy->regs.core + ATCPHY_POWER_STAT, value,
@@ -10661,6 +11521,7 @@ int apple_atcphy_cio_on(struct phy *phy)
 	writel(s->lane_mode, atcphy->regs.core + ACIOPHY_LANE_MODE_T8122);
 	writel(s->crossbar, atcphy->regs.core + ACIOPHY_CROSSBAR_T8122);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+cio_clocks:
 	/* The clock block was reset with the PHY: see atc_t8122_tunnel_start(). */
 	atcphy->tunnel_ack_stale = true;
 	ret = atcphy_cio_restart_clocks(atcphy, s);
@@ -10692,16 +11553,64 @@ int apple_atcphy_cio_finish(struct phy *phy)
 }
 EXPORT_SYMBOL_GPL(apple_atcphy_cio_finish);
 
+static int atcphy_s2r_suspend_locked(struct apple_atcphy *atcphy)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy) ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    atcphy->cio_sleep.prepared || atcphy->mode_dirty)
+		return 0;
+
+	if (atcphy_mode_is_cio(atcphy->mode)) {
+		ret = atcphy_s2r_cio_entry(atcphy);
+	} else if (atcphy->mode == APPLE_ATCPHY_MODE_USB3 ||
+		   atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP) {
+		u8 lane_mask = atcphy->swap_lanes ? BIT(1) : BIT(0);
+
+		ret = atcphy_s2r_usb3_entry(atcphy, lane_mask);
+		if (!ret && atcphy->regs.usb2phy && !atcphy->dp_only &&
+		    !atcphy->fixed_usb3 && !atcphy->cio_only)
+			atcphy_eusb2_s2r_enter(atcphy);
+	} else if (atcphy->mode == APPLE_ATCPHY_MODE_USB2) {
+		if (atcphy->regs.usb2phy)
+			atcphy_eusb2_s2r_enter(atcphy);
+	}
+	return ret;
+}
+
+static int atcphy_s2r_resume_locked(struct apple_atcphy *atcphy)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy_s2r_hw_fsm_enabled(atcphy))
+		return 0;
+
+	if (atcphy->s2r.usb3_valid) {
+		ret = atcphy_s2r_usb3_exit(atcphy, atcphy->s2r.usb3_mode);
+		if (!ret && atcphy->s2r.usb2_in_s2r)
+			atcphy_eusb2_s2r_exit(atcphy);
+	} else if (atcphy->s2r.cio_valid) {
+		ret = atcphy_s2r_cio_exit(atcphy, atcphy->s2r.cio_mode);
+	} else if (atcphy->s2r.usb2_in_s2r) {
+		atcphy_eusb2_s2r_exit(atcphy);
+	}
+	return ret;
+}
+
 static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret;
 
 	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss) {
 		guard(mutex)(&atcphy->lock);
 		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 					!atcphy->cio_sleep.prepared &&
 					atcphy_cio_can_hold(atcphy);
-		return 0;
+		return atcphy_s2r_suspend_locked(atcphy);
 	}
 
 	guard(mutex)(&atcphy->lock);
@@ -10748,6 +11657,9 @@ static int atcphy_suspend(struct device *dev)
 		return -EBUSY;
 	atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 				atcphy_cio_can_hold(atcphy);
+	ret = atcphy_s2r_suspend_locked(atcphy);
+	if (ret)
+		return ret;
 	/* Do not admit a new epoch after this check and before resume. */
 	atcphy->t8132_suspended = true;
 
@@ -10801,6 +11713,17 @@ static int atcphy_resume(struct device *dev)
 		return 0;
 	atcphy->t8132_suspended = false;
 	atcphy->pd_hold_sleep = false;
+	if (atcphy_s2r_hw_fsm_enabled(atcphy) &&
+	    (atcphy->s2r.usb3_valid || atcphy->s2r.cio_valid || atcphy->s2r.usb2_in_s2r)) {
+		int ret = atcphy_s2r_resume_locked(atcphy);
+
+		if (ret)
+			return ret;
+		WRITE_ONCE(atcphy->pd_was_off, false);
+		WRITE_ONCE(atcphy->pd_state_forgotten, false);
+		atcphy_rpm_sync_locked(atcphy);
+		return 0;
+	}
 	/*
 	 * Suspend admitted a common epoch only with DWC3 running, in either role,
 	 * or in CIO mode with the domain held: neither should have lost it.
@@ -10964,6 +11887,7 @@ static const struct atcphy_hw atcphy_hw_t8132 = {
 	.restore_after_pd_off = true,
 	.idle_power_off = true,
 	.tunnel_t8132_sources = true,
+	.has_s2r_hw_fsm = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t8140 = {
@@ -10994,6 +11918,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.restore_after_pd_off = true,
 	.clear_boot_hold = true,
 	.tunnel_t8132_sources = true,
+	.has_s2r_hw_fsm = true,
 };
 
 /*
@@ -11067,4 +11992,5 @@ MODULE_LICENSE("GPL");
 #include "atc-test.c"
 #include "atc-t8122-dp-test.c"
 #include "atc-tunnel-test.c"
+#include "atc-s2r-test.c"
 #endif
