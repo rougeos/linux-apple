@@ -1591,6 +1591,7 @@ static int cen_transport_state(struct cen_bt *bt, bool asleep)
 	return ret;
 }
 
+extern int apple_passive_finish_wake(bool, int, const void __iomem *, const void *);
 static int cen_resume(struct device *dev);
 
 static int cen_suspend(struct device *dev)
@@ -1670,6 +1671,10 @@ static int cen_resume(struct device *dev)
 
 	if (bt->transport_sleep_sent) {
 		ret = cen_transport_state(bt, false);
+		if (ret == -ETIMEDOUT)
+			ret = apple_passive_finish_wake(of_machine_is_compatible("apple,j813") &&
+						     of_machine_is_compatible("apple,t8142"),
+						     ret, bt->bar, bt->arena + 0x70);
 		if (ret)
 			return ret;
 		bt->transport_sleep_sent = false;
