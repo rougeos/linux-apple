@@ -19,6 +19,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/suspend.h>
 #include <linux/regmap.h>
+#include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
@@ -28,6 +29,15 @@
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
+
+#if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
+static bool t8142_vdd_cio_pg;
+module_param(t8142_vdd_cio_pg, bool, 0444);
+MODULE_PARM_DESC(t8142_vdd_cio_pg,
+		 "Enable T8142 (M5) VDD_CIO rail power-gating via SMC key 'pmVC' (default: 0)");
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -127,6 +137,9 @@ struct apple_pmgr_ps {
 	u32 census_reg;
 	int census_ret;
 	struct list_head census_node;
+	/* T8142 ATC0_USB_AON anchor in AON PMGR PS bank for VDD_CIO ('pmVC') sync. */
+	bool t8142_vdd_cio_anchor;
+	bool vdd_cio_always_on;
 };
 
 #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
@@ -730,6 +743,165 @@ static bool apple_pmgr_ps_in_aon(struct device_node *node)
 	       res.start == APPLE_PMGR_T8140_AON_BASE;
 }
 
+static bool apple_pmgr_ps_in_t8142_aon(struct device_node *node)
+{
+	struct resource res;
+
+	return node && node->parent &&
+	       !of_address_to_resource(node->parent, 0, &res) &&
+	       res.start == APPLE_PMGR_T8142_AON_PS_BASE;
+}
+
+static const u32 apple_pmgr_t8142_atc_usb_aon_offs[] = {
+	APPLE_PMGR_T8142_ATC0_USB_AON,
+	APPLE_PMGR_T8142_ATC1_USB_AON,
+	APPLE_PMGR_T8142_ATC2_USB_AON,
+	APPLE_PMGR_T8142_ATC3_USB_AON,
+};
+
+static int apple_pmgr_t8142_vdd_cio_vote(struct regmap *aon_ps_regmap,
+					 bool always_on, u32 *vote_out)
+{
+	bool any_active = false;
+	unsigned int i;
+
+	if (!aon_ps_regmap || !vote_out)
+		return -EINVAL;
+
+	if (always_on) {
+		*vote_out = APPLE_PMGR_T8142_VDD_CIO_ON;
+		return 0;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmgr_t8142_atc_usb_aon_offs); i++) {
+		unsigned int val = 0;
+		int ret;
+
+		ret = regmap_read(aon_ps_regmap,
+				  apple_pmgr_t8142_atc_usb_aon_offs[i], &val);
+		if (ret)
+			return ret;
+		if (val & APPLE_PMGR_PS_TARGET)
+			any_active = true;
+	}
+
+	*vote_out = any_active ? APPLE_PMGR_T8142_VDD_CIO_ON
+			       : APPLE_PMGR_T8142_VDD_CIO_OFF;
+	return 0;
+}
+
+static int apple_pmgr_t8142_smc_write_pmvc(struct apple_smc *smc,
+					   u32 val, bool noirq)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_t8142_smc_write_pmvc, smc, val, noirq);
+#endif
+	if (!smc)
+		return -ENODEV;
+#if IS_REACHABLE(CONFIG_MFD_MACSMC)
+	{
+		__le32 wire = cpu_to_le32(val);
+
+		if (noirq)
+			return apple_smc_write_noirq(smc, SMC_KEY(pmVC),
+						     &wire, sizeof(wire));
+		return apple_smc_write(smc, SMC_KEY(pmVC), &wire, sizeof(wire));
+	}
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/**
+ * apple_pmgr_t8142_vdd_cio_sync() - evaluate and write T8142 VDD_CIO SMC vote
+ * @aon_ps_regmap: regmap covering AON PMGR PS bank (0x0388280000)
+ * @smc: bound Apple SMC instance (receives 4-byte LE key 'pmVC')
+ * @always_on: true when vdd-cio-rail-always-on override is present
+ * @noirq: true when called from a noirq suspend/resume callback
+ * @vote_out: optional out-parameter receiving the written 'pmVC' value
+ *
+ * Opt-in via pmgr_pwrstate.t8142_vdd_cio_pg=1 (default 0). Checks
+ * vdd-cio-rail-always-on first; otherwise reads MANUAL_PS ([3:0]) of all four
+ * ATC{0..3}_USB_AON registers (0xC8, 0xD8, 0xE8, 0xF8). Votes OFF
+ * (0x0000_0100) only when all four are 0, and ON (0x0000_0101) whenever any
+ * port is active or the always-on override is set.
+ *
+ * Return: 0 on success (or when opt-in param is disabled), negative errno on
+ * regmap read or SMC write failure.
+ */
+int apple_pmgr_t8142_vdd_cio_sync(struct regmap *aon_ps_regmap,
+				  struct apple_smc *smc,
+				  bool always_on, bool noirq,
+				  u32 *vote_out)
+{
+	u32 vote;
+	int ret;
+
+	if (!READ_ONCE(t8142_vdd_cio_pg))
+		return 0;
+
+	ret = apple_pmgr_t8142_vdd_cio_vote(aon_ps_regmap, always_on, &vote);
+	if (ret)
+		return ret;
+
+	ret = apple_pmgr_t8142_smc_write_pmvc(smc, vote, noirq);
+	if (ret)
+		return ret;
+
+	if (vote_out)
+		*vote_out = vote;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_t8142_vdd_cio_sync);
+
+static struct apple_smc *apple_pmgr_t8142_find_smc(void)
+{
+	struct device_node *smc_np;
+	struct platform_device *pdev;
+	struct apple_smc *smc = NULL;
+
+#if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_t8142_find_smc);
+#endif
+	smc_np = of_find_compatible_node(NULL, NULL, "apple,t8142-smc");
+	if (!smc_np)
+		return NULL;
+	pdev = of_find_device_by_node(smc_np);
+	of_node_put(smc_np);
+	if (!pdev)
+		return NULL;
+	if (device_trylock(&pdev->dev)) {
+		if (device_is_bound(&pdev->dev))
+			smc = dev_get_drvdata(&pdev->dev);
+		device_unlock(&pdev->dev);
+	}
+	put_device(&pdev->dev);
+	return smc;
+}
+
+static void apple_pmgr_t8142_vdd_cio_sleep_sync(struct apple_pmgr_ps *ps,
+						bool noirq)
+{
+	struct apple_smc *smc;
+	u32 vote = 0;
+	int ret;
+
+	if (!ps->t8142_vdd_cio_anchor || !READ_ONCE(t8142_vdd_cio_pg))
+		return;
+
+	smc = apple_pmgr_t8142_find_smc();
+	if (!smc)
+		return;
+
+	ret = apple_pmgr_t8142_vdd_cio_sync(ps->regmap, smc,
+					    ps->vdd_cio_always_on, noirq,
+					    &vote);
+	if (ret)
+		dev_dbg(ps->dev, "T8142 VDD_CIO 'pmVC' sync failed: %d\n", ret);
+	else
+		dev_dbg(ps->dev, "T8142 VDD_CIO 'pmVC' = %#010x\n", vote);
+}
+
 /*
  * By the noirq phase genpd has powered off what it is going to. A domain it has off
  * whose target is still on was raised by a coprocessor's firmware: on T8140 the AOP
@@ -766,6 +938,8 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 					    ps->sleep_target != APPLE_PMGR_PS_PWRGATE;
 	}
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+
+	apple_pmgr_t8142_vdd_cio_sleep_sync(ps, true);
 
 	return 0;
 }
@@ -853,6 +1027,7 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 	if (!pm_resume_via_firmware() || ps->firmware_owned)
 		return 0;
 	apple_pmgr_ps_resync(dev, true);
+	apple_pmgr_t8142_vdd_cio_sleep_sync(ps, true);
 
 	return 0;
 }
@@ -1522,6 +1697,17 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 
 	if (of_property_read_bool(node, "apple,externally-clocked"))
 		ps->externally_clocked = true;
+
+	if (of_device_is_compatible(node, "apple,t8142-pmgr-pwrstate") &&
+	    ps->offset == APPLE_PMGR_T8142_ATC0_USB_AON &&
+	    apple_pmgr_ps_in_t8142_aon(node)) {
+		ps->t8142_vdd_cio_anchor = true;
+		ps->vdd_cio_always_on =
+			of_property_read_bool(node, "vdd-cio-rail-always-on") ||
+			of_property_read_bool(node, "apple,vdd-cio-rail-always-on") ||
+			of_property_read_bool(node->parent, "vdd-cio-rail-always-on") ||
+			of_property_read_bool(node->parent, "apple,vdd-cio-rail-always-on");
+	}
 
 	/*
 	 * An inherited-on domain has readable state but no transition ownership.
