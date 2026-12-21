@@ -21,6 +21,7 @@
 		dcp = &dcp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		sep = &sep;
 		sio = &sio;
 	};
 };
@@ -72,6 +73,17 @@
 
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
+};
+
+/*
+ * The sep alias lets m1n1/aura reserve the sepfw region and cold-boot
+ * manifests. Mac Studio has no built-in SPI Mesa sensor (spi2 CS 0 is wired
+ * to the USB3 hub SPI NOR flash); external Magic Keyboard Touch ID uses
+ * USB/Bluetooth HID (`stac`).
+ */
+&sep {
+	apple,no-biometric-sensor;
+	status = "okay";
 };
 
 #include "t6001-j375c-peripherals.dtsi"
