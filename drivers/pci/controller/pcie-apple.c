@@ -10652,7 +10652,7 @@ static void apple_pcie_hib_retain_failed(struct apple_pcie *pcie,
 	mutex_unlock(&pcie->hib_l1ss_lock);
 	if (requeue_d0)
 		queue_work(system_freezable_wq, &pcie->hib_l1ss_work);
-	if (!(ret == -EAGAIN &&
+	if (!((ret == -EAGAIN || ret == -EIO) &&
 	      (READ_ONCE(saved->parent->current_state) == PCI_D3cold ||
 	       READ_ONCE(saved->child->current_state) == PCI_D3cold)))
 		pci_warn(saved->child,
