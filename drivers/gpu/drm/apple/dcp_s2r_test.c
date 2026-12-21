@@ -1413,6 +1413,93 @@ static void dcp_s2r_t8103_ext_idle_busy_eligibility(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
 }
 
+struct dcp_s2r_poweroff_drain_ctx {
+	struct apple_dcp *dcp;
+	struct delayed_work complete_work;
+	bool completed;
+	bool saw_drained_at_poweroff;
+	bool saw_paused_at_poweroff;
+	unsigned int poweroff_calls;
+	unsigned int poweron_calls;
+};
+
+static void dcp_s2r_poweroff_complete_swap(struct work_struct *work)
+{
+	struct dcp_s2r_poweroff_drain_ctx *ctx =
+		container_of(to_delayed_work(work), struct dcp_s2r_poweroff_drain_ctx,
+			     complete_work);
+
+	guard(mutex)(&ctx->dcp->iomfb.lock);
+	ctx->dcp->present_state_h17p.pending = false;
+	WRITE_ONCE(ctx->completed, true);
+}
+
+static bool dcp_s2r_test_iomfb_poweroff_v27(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_poweroff_drain_ctx *ctx = test->priv;
+
+	ctx->poweroff_calls++;
+	ctx->saw_paused_at_poweroff = READ_ONCE(dcp->iomfb.poweroff_paused);
+	ctx->saw_drained_at_poweroff = !dcp->present_state_h17p.pending &&
+				       READ_ONCE(ctx->completed);
+	return true;
+}
+
+static void dcp_s2r_test_iomfb_poweron_v27(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_poweroff_drain_ctx *ctx = test->priv;
+
+	ctx->poweron_calls++;
+}
+
+static void dcp_s2r_poweroff_drains_swaps_and_rejects_late_test(struct kunit *test)
+{
+	struct dcp_s2r_poweroff_drain_ctx *ctx;
+	struct apple_dcp *dcp;
+	struct iomfb_transaction late_tx = {
+		.presentation = true,
+	};
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	spin_lock_init(&dcp->hdr.lock);
+	iomfb_queue_init(dcp);
+	dcp->present_state_h17p.pending = true;
+
+	ctx->dcp = dcp;
+	test->priv = ctx;
+	INIT_DELAYED_WORK(&ctx->complete_work, dcp_s2r_poweroff_complete_swap);
+
+	kunit_activate_static_stub(test, dcp_iomfb_poweroff_v27,
+				   dcp_s2r_test_iomfb_poweroff_v27);
+	kunit_activate_static_stub(test, dcp_iomfb_poweron_v27,
+				   dcp_s2r_test_iomfb_poweron_v27);
+
+	queue_delayed_work(system_dfl_wq, &ctx->complete_work, msecs_to_jiffies(20));
+
+	/* Power-off must pause presentations and drain pending swaps before set_power_state(0). */
+	KUNIT_EXPECT_TRUE(test, _dcp_poweroff(dcp, false));
+	cancel_delayed_work_sync(&ctx->complete_work);
+	KUNIT_EXPECT_EQ(test, ctx->poweroff_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->saw_paused_at_poweroff);
+	KUNIT_EXPECT_TRUE(test, ctx->saw_drained_at_poweroff);
+
+	/* Late presentation swap while powered off must be rejected with -EAGAIN. */
+	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &late_tx), -EAGAIN);
+
+	/* Power-on clears poweroff_paused so presentation swaps are admitted again. */
+	_dcp_poweron(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->iomfb.poweroff_paused));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1443,6 +1530,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 #endif
+	KUNIT_CASE(dcp_s2r_poweroff_drains_swaps_and_rejects_late_test),
 	{}
 };
 
