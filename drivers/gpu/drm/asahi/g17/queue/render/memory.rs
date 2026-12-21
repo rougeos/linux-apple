@@ -147,7 +147,7 @@ impl Graph {
         qids: [u8; 2],
         pointers: fw::variant::PointerLayout,
         records: usize,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         // The kernel's mappings of a pair's command storage and queue records sit in the upper
         // half, which every execution context includes: only the firmware reaches them there.
         // The GPU reads command storage only through the read-only aliases below.
@@ -246,7 +246,7 @@ impl Graph {
         for _ in 0..records {
             owners.push(None, GFP_KERNEL)?;
         }
-        Ok(Self {
+        Ok(KBox::new(Self {
             aliases: [Some(ta), fragment],
             descriptors,
             queues,
@@ -258,7 +258,7 @@ impl Graph {
             pointers,
             work_slot: None,
             m5,
-        })
+        }, GFP_KERNEL)?)
     }
     pub(super) fn queue_offset(&self, qid: u8) -> usize {
         usize::from(qid) * if self.m5 { size_of::<fw::m5::queue::QueueRecord>() }
@@ -582,7 +582,9 @@ impl NeoGeneration {
 
 pub(super) struct Memory {
     _fragment_view: Option<mmu::KernelMapping>,
-    pub(super) graph: Graph,
+    // Keep both the return slot and the captured Graph out of Memory::new's
+    // frame while it allocates the rest of the render pair on a 16 KiB stack.
+    pub(super) graph: KBox<Graph>,
     scratch: Compact,
     discard: Compact,
     /// M5 mesh rendering buffer of the queue's task-stage kicks. Shaders read
