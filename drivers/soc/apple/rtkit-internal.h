@@ -58,6 +58,7 @@ struct apple_rtkit {
 	struct completion iop_pwr_ack_completion;
 	struct completion ap_pwr_ack_completion;
 	struct completion strict_idle_done;
+	struct completion idle_msg_completion;
 
 	/* Serializes IOReport snapshot requests and shared buffer reads. */
 	struct mutex ioreport_lock;
@@ -65,6 +66,9 @@ struct apple_rtkit {
 	spinlock_t ioreport_state_lock;
 	enum apple_rtkit_ioreport_state ioreport_state;
 	unsigned int ioreport_timeout_ms;
+	unsigned int idle_msg_timeout_ms;
+	bool idle_msg_enabled;
+	bool idle_msg_waiting;
 	bool strict_idle_waiting, strict_idle_poisoned, strict_retained_buffers;
 	/* Firmware 27 sleep callbacks accepted, including queued work and reply ACKs. */
 	atomic_t v27_jobs;
