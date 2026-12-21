@@ -13,6 +13,31 @@ pub(crate) const EP_SBIO: u8 = 0x08;
 pub(crate) const EP_SCRD: u8 = 0x0a;
 pub(crate) const EP_SKS: u8 = 0x12;
 
+/// The exact 8 dynamic SEP endpoints excluded from per-endpoint power
+/// management: `cntl`, `log `, `arts`, `artr`, `xarm`,
+/// `debu`, `pair`, `unit`. All other discovered endpoints are power-managed.
+pub(crate) const NON_PM_ENDPOINT_NAMES: [u32; 8] = [
+    u32::from_be_bytes(*b"cntl"),
+    u32::from_be_bytes(*b"log "),
+    u32::from_be_bytes(*b"arts"),
+    u32::from_be_bytes(*b"artr"),
+    u32::from_be_bytes(*b"xarm"),
+    u32::from_be_bytes(*b"debu"),
+    u32::from_be_bytes(*b"pair"),
+    u32::from_be_bytes(*b"unit"),
+];
+
+pub(crate) const fn is_non_pm_endpoint_name(name: u32) -> bool {
+    name == NON_PM_ENDPOINT_NAMES[0]
+        || name == NON_PM_ENDPOINT_NAMES[1]
+        || name == NON_PM_ENDPOINT_NAMES[2]
+        || name == NON_PM_ENDPOINT_NAMES[3]
+        || name == NON_PM_ENDPOINT_NAMES[4]
+        || name == NON_PM_ENDPOINT_NAMES[5]
+        || name == NON_PM_ENDPOINT_NAMES[6]
+        || name == NON_PM_ENDPOINT_NAMES[7]
+}
+
 pub(crate) const DISCOVER_TYPE_DESCRIPTOR: u8 = 0x00;
 pub(crate) const DISCOVER_TYPE_CONFIG: u8 = 0x01;
 
@@ -116,6 +141,16 @@ pub(crate) const WAKE_KICK: Message = Message {
 /// The control messages a woken enclave sends without being asked, in order.
 pub(crate) const WAKE_TYPES: [u8; 2] = [0x0d, 0x10];
 
+/// Control endpoint (`EP_CONTROL`) runtime Nap, Wake, and S2R ready opcodes.
+pub(crate) const OP_WAKE: u8 = 0x0d;
+pub(crate) const OP_NAP_OK: u8 = 0x12;
+pub(crate) const OP_NAP: u8 = 0x13;
+pub(crate) const OP_AP_SLEEP_READY: u8 = 0x2a;
+
+/// Per-attempt timeout and retry limit when waking SEP from runtime Nap (1 s x 5).
+pub(crate) const NAP_WAKE_TIMEOUT_MS: u32 = 1000;
+pub(crate) const NAP_WAKE_MAX_RETRIES: u32 = 5;
+
 pub(crate) const CONTROL_TIMEOUT_MS: u32 = 2000;
 
 pub(crate) const TAG_POOL_FIRST: u8 = 0x01;
@@ -217,6 +252,67 @@ pub(crate) fn op_hibernate() -> ControlOp {
         name: c"HIBERNATE",
     }
 }
+
+/// Wakes SEP from runtime idle Nap (retried up to `NAP_WAKE_MAX_RETRIES` x `NAP_WAKE_TIMEOUT_MS`).
+pub(crate) fn op_wake() -> ControlOp {
+    ControlOp {
+        ty: OP_WAKE,
+        param: 0x00,
+        data: 0,
+        expect_reply: true,
+        timeout_ms: NAP_WAKE_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"WAKE",
+    }
+}
+
+/// Acknowledges a SEP runtime Nap request (`0x12`, `NAP_OK`).
+pub(crate) fn op_nap_ok() -> ControlOp {
+    ControlOp {
+        ty: OP_NAP_OK,
+        param: 0x00,
+        data: 0,
+        expect_reply: false,
+        timeout_ms: CONTROL_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"NAP_OK",
+    }
+}
+
+/// Requests SEP to enter runtime idle Nap (`0x13`, `NAP`).
+pub(crate) fn op_nap() -> ControlOp {
+    ControlOp {
+        ty: OP_NAP,
+        param: 0x00,
+        data: 0,
+        expect_reply: true,
+        timeout_ms: CONTROL_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"NAP",
+    }
+}
+
+/// Fire-and-forget notification sent immediately before AP enters S2R (`0x2A`, `AP_SLEEP_READY`).
+pub(crate) fn op_ap_sleep_ready() -> ControlOp {
+    ControlOp {
+        ty: OP_AP_SLEEP_READY,
+        param: 0x00,
+        data: 0,
+        expect_reply: false,
+        timeout_ms: 0,
+        reserved_tag: false,
+        name: c"AP_SLEEP_READY",
+    }
+}
+
+pub(crate) const fn encode_ap_sleep_ready() -> Message {
+    Message {
+        msg0: (EP_CONTROL as u64) | ((OP_AP_SLEEP_READY as u64) << MSG_TYPE_SHIFT),
+        msg1: 0,
+    }
+}
+
+static_assert!(encode_ap_sleep_ready().msg0 == 0x0000_0000_002a_0000);
 
 pub(crate) fn encode_control(op: &ControlOp, tag: u8) -> Message {
     Message {
@@ -415,5 +511,58 @@ mod tests {
         assert!(shmem_registration(0xBEE0_0000, 0x100 << IOVA_SHIFT).is_err());
         // The IOVA field is 32 bits of pages.
         assert!(shmem_registration(1u64 << (32 + IOVA_SHIFT), 0x1000).is_err());
+    }
+
+    #[test]
+    fn nap_wake_and_ap_sleep_ready_encode_wire_opcodes() {
+        let nap = encode_control(&op_nap(), 0x11);
+        let f = decode(&nap);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.tag, 0x11);
+        assert_eq!(f.ty, OP_NAP);
+        assert_eq!(f.param, 0);
+        assert_eq!(f.data_lo, 0);
+
+        let nap_ok = encode_control(&op_nap_ok(), 0x12);
+        let f = decode(&nap_ok);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.tag, 0x12);
+        assert_eq!(f.ty, OP_NAP_OK);
+        assert!(!op_nap_ok().expects_reply());
+
+        let wake = encode_control(&op_wake(), 0x13);
+        let f = decode(&wake);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.tag, 0x13);
+        assert_eq!(f.ty, OP_WAKE);
+        assert_eq!(op_wake().timeout_ms(), NAP_WAKE_TIMEOUT_MS);
+        assert_eq!(NAP_WAKE_TIMEOUT_MS, 1000);
+        assert_eq!(NAP_WAKE_MAX_RETRIES, 5);
+
+        let ready = encode_ap_sleep_ready();
+        assert_eq!(ready.msg0, 0x0000_0000_002a_0000);
+        assert_eq!(ready.msg1, 0);
+        let f = decode(&ready);
+        assert_eq!(f.ep, EP_CONTROL);
+        assert_eq!(f.ty, OP_AP_SLEEP_READY);
+        assert_eq!(f.param, 0);
+        assert!(!op_ap_sleep_ready().expects_reply());
+    }
+
+    #[test]
+    fn exactly_eight_non_pm_endpoints_are_classified() {
+        let non_pm = [
+            *b"cntl", *b"log ", *b"arts", *b"artr", *b"xarm", *b"debu", *b"pair", *b"unit",
+        ];
+        for name in non_pm {
+            assert!(is_non_pm_endpoint_name(u32::from_be_bytes(name)));
+        }
+        let pm = [
+            *b"sks ", *b"scrd", *b"sbio", *b"stac", *b"hibe", *b"xars", *b"hdcp", *b"pnon",
+            *b"sse ", *b"skdl", *b"srep", *b"hilo",
+        ];
+        for name in pm {
+            assert!(!is_non_pm_endpoint_name(u32::from_be_bytes(name)));
+        }
     }
 }

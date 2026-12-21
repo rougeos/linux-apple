@@ -37,6 +37,11 @@ pub(crate) const PNON_WORK_ID: u64 = 6;
 static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
 static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
 static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
+/// Runtime idle Nap entry timer; see `pm::NapMachine`.
+pub(crate) const NAP_WORK_ID: u64 = 7;
+static_assert!(NAP_WORK_ID != PNON_WORK_ID && NAP_WORK_ID != STAC_WORK_ID);
+static_assert!(NAP_WORK_ID != LATE_ATTACH_WORK_ID && NAP_WORK_ID != VERIFY_WORK_ID);
+static_assert!(NAP_WORK_ID != ENROL_WORK_ID && NAP_WORK_ID != SETTLE_WORK_ID && NAP_WORK_ID != 0);
 
 extern "C" {
     fn sep_cancel_work_sync(work: *mut c_void) -> bool;
@@ -110,6 +115,7 @@ impl WorkItem for SepData {
         }
         if this.drain() > 0 {
             SepData::arm_settle(&this);
+            SepData::arm_nap_idle(&this);
         }
     }
 }
@@ -138,6 +144,17 @@ impl WorkItem<PNON_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         this.run_pnon_digest();
+    }
+}
+
+impl WorkItem<NAP_WORK_ID> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        if this.shutting_down.load(Relaxed) {
+            return;
+        }
+        this.nap_try_enter();
     }
 }
 

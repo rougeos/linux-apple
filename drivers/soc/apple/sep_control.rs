@@ -107,8 +107,17 @@ impl SepData {
 
     pub(crate) fn on_control(&self, msg: Message, f: proto::Fields) {
         if f.ty != proto::CONTROL_REPLY_TYPE {
-            self.control.lock().wake_note(f.ty);
+            {
+                let mut ctrl = self.control.lock();
+                ctrl.wake_note(f.ty);
+                ctrl.nap_note(f.ty);
+            }
             self.control_wq.notify_all();
+            match f.ty {
+                proto::OP_NAP => self.handle_sep_nap_request(f.tag),
+                proto::OP_NAP_OK => self.nap.lock().complete_nap(),
+                _ => {}
+            }
             return;
         }
 
