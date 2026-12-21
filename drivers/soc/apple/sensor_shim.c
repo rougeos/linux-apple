@@ -121,8 +121,10 @@ static int sep_power_source;
  */
 #define SEP_SMC_MAX_RAILS	4
 static struct apple_smc *sep_smc;
+#if IS_ENABLED(CONFIG_MFD_MACSMC)
 static smc_key sep_smc_key;
 static u32 sep_smc_rails[SEP_SMC_MAX_RAILS];
+#endif
 static int sep_smc_nrails;
 
 /*
