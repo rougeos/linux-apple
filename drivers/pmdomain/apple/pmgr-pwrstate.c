@@ -75,6 +75,7 @@ struct apple_pmgr_ps {
 	struct regmap *regmap;
 	u32 offset;
 	u32 min_state;
+	bool has_min_state;
 	bool force_disable;
 	bool force_reset;
 	bool externally_clocked;
@@ -808,7 +809,7 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 	 * AUTO_ENABLE on and a minimum of 0, the hardware power-gates a domain whose
 	 * coprocessor is only waiting in WFI, as a display coprocessor's CPU does.
 	 */
-	if (ps->min_state && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
+	if ((ps->has_min_state || ps->min_state) && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
 		spin_lock_irqsave(&ps->genpd.slock, flags);
 		if (!regmap_read(ps->regmap, ps->offset, &reg) &&
 		    FIELD_GET(APPLE_PMGR_PS_MIN, reg) != ps->min_state)
@@ -1514,10 +1515,13 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		return dev_err_probe(dev, ret, "parent power domain unavailable\n");
 
 	ret = of_property_read_u32(node, "apple,min-state", &ps->min_state);
-	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE &&
-	    !ps->firmware_owned && !ps->auto_managed)
-		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
-				   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
+		ps->has_min_state = true;
+		if (!ps->firmware_owned && !ps->auto_managed)
+			regmap_update_bits(regmap, ps->offset,
+					   APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
+					   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+	}
 
 	if (of_property_read_bool(node, "apple,force-disable"))
 		ps->force_disable = true;
@@ -2159,28 +2163,44 @@ MODULE_DEVICE_TABLE(of, apple_pmgr_ps_of_match);
 /*
  * Switch a power-state word left forced on by the boot loader (target 0xf,
  * AUTO_ENABLE clear) to hardware automatic power management, early at boot,
- * before the PMP starts: write target 0xf, wait for actual 0xf, then set
- * AUTO_ENABLE. Words that are fused off, not forced on, held in reset, or
- * already on AUTO_ENABLE are left untouched (returns 0). Returns 1 if
- * switched, or a negative errno on read/write error or timeout.
+ * before the PMP starts: program AUTO_MIN_LEVEL (PS_MIN) to @min_state (0
+ * allows full autonomous power-gating), write target 0xf, wait for actual 0xf,
+ * then set AUTO_ENABLE. Words already on AUTO_ENABLE with a stale PS_MIN are
+ * updated to @min_state without dropping AUTO_ENABLE. Words that are fused
+ * off, not forced on, held in reset, disabled, or already at AUTO_ENABLE with
+ * PS_MIN == @min_state are left untouched (returns 0). Returns 1 if switched
+ * or updated, or a negative errno on read/write error or timeout.
  */
-static int apple_pmgr_ps_auto_enable(struct regmap *regmap, u32 offset)
+static int apple_pmgr_ps_auto_enable_min(struct regmap *regmap, u32 offset, u32 min_state)
 {
 	u32 v;
 	int ret;
+
+	if (min_state > APPLE_PMGR_PS_ACTIVE)
+		min_state = APPLE_PMGR_PS_PWRGATE;
 
 	ret = regmap_read(regmap, offset, &v);
 	if (ret)
 		return ret;
 
 	if (FIELD_GET(APPLE_PMGR_PS_TARGET, v) != APPLE_PMGR_PS_ACTIVE ||
-	    (v & (APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_RESET |
-		  APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE)))
+	    (v & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE)))
 		return 0;
+
+	if (v & APPLE_PMGR_AUTO_ENABLE) {
+		if (FIELD_GET(APPLE_PMGR_PS_MIN, v) == min_state)
+			return 0;
+		ret = regmap_write(regmap, offset,
+				   (v & ~(APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY |
+					  APPLE_PMGR_PS_MIN)) |
+				   FIELD_PREP(APPLE_PMGR_PS_MIN, min_state));
+		return ret ?: 1;
+	}
 
 	ret = regmap_write(regmap, offset,
 			   (v & ~(APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY |
-				  APPLE_PMGR_PS_TARGET)) |
+				  APPLE_PMGR_PS_MIN | APPLE_PMGR_PS_TARGET)) |
+			   FIELD_PREP(APPLE_PMGR_PS_MIN, min_state) |
 			   FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE));
 	if (ret)
 		return ret;
@@ -2193,9 +2213,16 @@ static int apple_pmgr_ps_auto_enable(struct regmap *regmap, u32 offset)
 		return ret;
 
 	ret = regmap_write(regmap, offset,
-			   (v & ~(APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY)) |
+			   (v & ~(APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY |
+				  APPLE_PMGR_PS_MIN)) |
+			   FIELD_PREP(APPLE_PMGR_PS_MIN, min_state) |
 			   APPLE_PMGR_AUTO_ENABLE);
 	return ret ?: 1;
+}
+
+static int apple_pmgr_ps_auto_enable(struct regmap *regmap, u32 offset)
+{
+	return apple_pmgr_ps_auto_enable_min(regmap, offset, APPLE_PMGR_PS_PWRGATE);
 }
 
 static const struct of_device_id apple_pmgr_of_match[] __initconst = {
@@ -2233,7 +2260,7 @@ static int __init apple_pmgr_ps_auto_init(void)
 			continue;
 
 		for_each_available_child_of_node(pmgr_np, child) {
-			u32 offset;
+			u32 offset, min_state = APPLE_PMGR_PS_PWRGATE, dt_min;
 			int ret;
 
 			if (!apple_pmgr_ps_node_is_auto_managed(child))
@@ -2245,6 +2272,10 @@ static int __init apple_pmgr_ps_auto_init(void)
 				continue;
 			}
 
+			if (!of_property_read_u32(child, "apple,min-state", &dt_min) &&
+			    dt_min <= APPLE_PMGR_PS_ACTIVE)
+				min_state = dt_min;
+
 			if (!regmap) {
 				regmap = syscon_node_to_regmap(pmgr_np);
 				if (IS_ERR(regmap)) {
@@ -2255,7 +2286,7 @@ static int __init apple_pmgr_ps_auto_init(void)
 				}
 			}
 
-			ret = apple_pmgr_ps_auto_enable(regmap, offset);
+			ret = apple_pmgr_ps_auto_enable_min(regmap, offset, min_state);
 			if (ret > 0) {
 				done++;
 			} else if (ret < 0) {
