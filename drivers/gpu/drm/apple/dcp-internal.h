@@ -709,6 +709,8 @@ struct apple_dcp_hw_data {
 	bool v27_dual_pipe_peer;
 	/* External processor holds the internal DCP's pipe/power while active. */
 	bool ext_holds_int_pipe;
+	/* Internal panel supports firmware-27 backlight power gating. */
+	bool v27_blm_powergate_capable;
 	/* Apply firmware-27 Type-C route only after the PHY finishes its mode change. */
 	bool typec_route_after_phy;
 	/* Firmware-27 external processor without an apple,clock-ids provider table. */
@@ -1587,6 +1589,16 @@ struct apple_dcp {
 	 */
 	bool v27_blm_edr;
 	u64 v27_blm_swaps;
+	/* Firmware 27 clamshell, hotplug, DART, and backlight power-gating state. */
+	u8 v27_clamshell_state;
+	bool v27_shared_pipe;
+	bool v27_second_external_active;
+	bool v27_hpd_state;
+	unsigned int v27_dart_refcnt;
+	bool v27_dart_active;
+	u32 v27_dart_underflows;
+	bool v27_blm_powergate_enabled;
+	bool v27_blm_powergate_refused;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
 
