@@ -939,6 +939,41 @@ module_param(t8142_idle_cache, bool, 0444);
 MODULE_PARM_DESC(t8142_idle_cache,
 		 "Enable static-frame idle caching on T8142 firmware-27 internal panel");
 
+/* Opt-in backlight power gating for T8142 internal panels. */
+static bool v27_blm_powergate;
+module_param(v27_blm_powergate, bool, 0444);
+MODULE_PARM_DESC(v27_blm_powergate,
+		 "Enable firmware-27 backlight power gating on T8142 internal panels");
+
+bool dcp_v27_blm_powergate_supported(struct apple_dcp *dcp)
+{
+	if (!dcp || !READ_ONCE(v27_blm_powergate))
+		return false;
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return false;
+	if (!dcp->hw.v27_blm_powergate_capable ||
+	    dcp->external || dcp->hw.external_processor ||
+	    !dcp->main_display || !dcp_has_panel(dcp))
+		return false;
+	if (!dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_export_runtime_prop].tag[0] ||
+	    !dcp->v27_methods[dcpep_v27_apply_runtime_prop].tag[0])
+		return false;
+	return true;
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcp_v27_get_blm_powergate_param(void)
+{
+	return READ_ONCE(v27_blm_powergate);
+}
+
+void dcp_v27_set_blm_powergate_param(bool enable)
+{
+	WRITE_ONCE(v27_blm_powergate, enable);
+}
+#endif
+
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
 static struct platform_driver apple_platform_driver;
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
@@ -7054,6 +7089,10 @@ static void dcp_lid_work_fn(struct work_struct *work)
 			dcp_typec_pipeline_changed(dcp);
 		}
 	}
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		iomfb_v27_set_clamshell_state(dcp, dcp_v27_clamshell_from_lid(closed));
+		return;
+	}
 	iomfb_v14_7_set_lid(dcp, closed);
 	if (closed) {
 		dcp_clamshell_panel_away(dcp);
@@ -7958,6 +7997,10 @@ int dcp_poweron(struct platform_device *pdev)
 				return 0;
 			}
 		}
+		if (dcp_v27_blm_powergate_supported(dcp) &&
+		    !READ_ONCE(dcp->v27_blm_powergate_refused) &&
+		    !READ_ONCE(dcp->v27_blm_powergate_enabled))
+			iomfb_v27_set_blm_powergate(dcp, true);
 		/*
 		 * The powerlog takeover report normally precedes this. A pipe adopted already
 		 * running (J716c) gets none either: without a level, a panel the firmware turned
@@ -8394,6 +8437,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	stop_confirmed = _dcp_poweroff(dcp, false);
+	WRITE_ONCE(dcp->v27_blm_powergate_enabled, false);
 	if (dcp->t8103_dpms_idle && stop_confirmed)
 		dcp_t8103_dpms_idle_off(dcp);
 
@@ -13572,6 +13616,104 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 		WRITE_ONCE(dcp->s2r_dart_err, ret);
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP || !on || ret)
 		complete(&dcp->s2r_dart_done);
+}
+
+static int dcp_v27_dart_set_active(struct apple_dcp *dcp, bool active)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_dart_set_active, dcp, active);
+	if (!dcp->s2r_disp_dart || !dcp_s2r_layout(dcp))
+		return 0;
+	return dcp_s2r_dart_display_streams(dcp->s2r_disp_dart,
+					    dcp_s2r_layout(dcp)->disp_streams,
+					    active, false);
+}
+
+u32 dcp_v27_dart_power(struct apple_dcp *dcp, u8 enable_byte, u8 mode_byte)
+{
+	bool enable = !!(enable_byte & BIT(0));
+	bool v2_mode = !!(mode_byte & BIT(0));
+	int ret = 0;
+
+	if (READ_ONCE(dcp->s2r_active)) {
+		dcp_s2r_dart_power(dcp, enable ? 1U : 0U);
+		return READ_ONCE(dcp->s2r_dart_err) ? 1U : 0U;
+	}
+
+	guard(mutex)(&dcp->s2r_dart_lock);
+
+	/* Re-check under lock in case S2R entered concurrently. */
+	if (READ_ONCE(dcp->s2r_active)) {
+		if (dcp->s2r_disp_dart && dcp_s2r_layout(dcp))
+			ret = dcp_s2r_dart_display_streams(dcp->s2r_disp_dart,
+							   dcp_s2r_layout(dcp)->disp_streams,
+							   enable, false);
+		if (ret)
+			WRITE_ONCE(dcp->s2r_dart_err, ret);
+		complete(&dcp->s2r_dart_done);
+		return ret ? 1U : 0U;
+	}
+
+	if (!dcp_desktop_external(dcp) && !dcp_has_panel(dcp) && !enable && !dcp->active) {
+		dev_dbg(dcp->dev, "display pipe off since start-up\n");
+		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
+	}
+
+	if (v2_mode) {
+		if (enable) {
+			if (dcp->v27_dart_refcnt == 0) {
+				ret = dcp_v27_dart_set_active(dcp, true);
+				if (ret)
+					return 1U;
+				dcp->v27_dart_refcnt = 1;
+				dcp->v27_dart_active = true;
+			} else if (dcp->v27_dart_refcnt < UINT_MAX) {
+				dcp->v27_dart_refcnt++;
+			}
+		} else {
+			if (dcp->v27_dart_refcnt == 0) {
+				dcp->v27_dart_underflows++;
+				dev_warn_ratelimited(dcp->dev,
+						     "D572: spurious release with refcount 0\n");
+				return 0U;
+			}
+			if (dcp->v27_dart_refcnt == 1) {
+				ret = dcp_v27_dart_set_active(dcp, false);
+				if (ret)
+					return 1U;
+				dcp->v27_dart_refcnt = 0;
+				dcp->v27_dart_active = false;
+			} else {
+				dcp->v27_dart_refcnt--;
+			}
+		}
+		return 0U;
+	}
+
+	/* Direct (non-v2) assertion path: guard against redundant/underflow disable. */
+	if (enable) {
+		if (!dcp->v27_dart_active) {
+			ret = dcp_v27_dart_set_active(dcp, true);
+			if (ret)
+				return 1U;
+			dcp->v27_dart_active = true;
+		}
+		if (dcp->v27_dart_refcnt == 0)
+			dcp->v27_dart_refcnt = 1;
+	} else {
+		if (!dcp->v27_dart_active && dcp->v27_dart_refcnt == 0) {
+			dcp->v27_dart_underflows++;
+			dev_warn_ratelimited(dcp->dev,
+					     "D572: spurious direct release while inactive\n");
+			return 0U;
+		}
+		ret = dcp_v27_dart_set_active(dcp, false);
+		if (ret)
+			return 1U;
+		dcp->v27_dart_active = false;
+		dcp->v27_dart_refcnt = 0;
+	}
+	return 0U;
 }
 
 /*
@@ -19923,6 +20065,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.s2r_layout = &dcp_s2r_t8142,
 	.fw27_xrgb_alpha_only = true,
 	.ext_holds_int_pipe = true,
+	.v27_blm_powergate_capable = true,
 };
 
 /* T8103's DCP: the firmware stop around DPMS off and system sleep, with its own power words */
