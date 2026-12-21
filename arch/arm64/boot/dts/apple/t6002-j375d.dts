@@ -18,6 +18,9 @@
 	aliases {
 		atcphy4 = &atcphy0_die1;
 		atcphy5 = &atcphy1_die1;
+		#ifndef NO_DCP
+		dcpext1 = &dcpext1;
+		#endif
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		sep = &sep;
@@ -39,6 +42,202 @@
 
 &dpaudio0 {
 	status = "okay";
+};
+
+/*
+ * Die 0 dcpext1 drives the four rear USB-C / Thunderbolt 4 ports through the
+ * display crossbar on M1 Ultra, matching t6001-j375c and M2 Ultra (J475d).
+ * Wire explicit typec0..3-dpin0/1 mux controls for USB4 DP tunneling and
+ * tiled display support.
+ */
+&display {
+	iommus = <&disp0_dart 0 0x0 0x0 0x0 0xfc000000>,
+		 <&dispext1_dart 0 0x0 0x0 0x0 0xfc000000>;
+};
+
+&dispext1_dart {
+	status = "okay";
+};
+
+&dcpext1_dart {
+	status = "okay";
+};
+
+&dcpext1_mbox {
+	status = "okay";
+};
+
+&dcpext1 {
+	status = "okay";
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>, <&atcphy3_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec1-dpin0",
+			    "typec2-dpin0", "typec3-dpin0",
+			    "typec0-dpin1", "typec1-dpin1",
+			    "typec2-dpin1", "typec3-dpin1";
+	apple,typec-mux-indices = <2 2 2 2>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcp>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcp>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+
+			port {
+				dcpext1_typec2: endpoint {
+					remote-endpoint = <&typec2_dcp>;
+				};
+			};
+		};
+
+		route@3 {
+			reg = <3>;
+			mode-switch;
+
+			port {
+				dcpext1_typec3: endpoint {
+					remote-endpoint = <&typec3_dcp>;
+				};
+			};
+		};
+	};
+};
+
+&dpaudio2 {
+	status = "okay";
+};
+
+&atcphy0_xbar {
+	status = "okay";
+};
+
+&atcphy1_xbar {
+	status = "okay";
+};
+
+&atcphy2_xbar {
+	status = "okay";
+};
+
+&atcphy3_xbar {
+	status = "okay";
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+			typec0_dcp: endpoint {
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+			typec1_dcp: endpoint {
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+			typec2_dcp: endpoint {
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			reg = <3>;
+			typec3_dcp: endpoint {
+				remote-endpoint = <&dcpext1_typec3>;
+			};
+		};
+	};
+};
+
+/*
+ * Enable runtime idle power-off on all six active Thunderbolt 4 PHYs
+ * (four rear on die 0, two front on die 1), matching t6001-j375c and
+ * t600x-j314-j316.
+ */
+&atcphy0 {
+	apple,idle-power-off;
+};
+
+&atcphy1 {
+	apple,idle-power-off;
+};
+
+&atcphy2 {
+	apple,idle-power-off;
+};
+
+&atcphy3 {
+	apple,idle-power-off;
+};
+
+&atcphy0_die1 {
+	apple,idle-power-off;
+};
+
+&atcphy1_die1 {
+	apple,idle-power-off;
+};
+
+/*
+ * dcpext0 is disabled on Mac Studio (HDMI-A is driven by dcp); drop
+ * apple,always-on from its PMP report entry so ps_dispext0_{cpu0,fe} stay
+ * off at idle while keeping s2idle wakeup-path safety if ever enabled.
+ */
+&pmp_report_dispext0 {
+	/delete-property/ apple,always-on;
+	apple,sleep-wakeup-path;
 };
 
 &sound {
@@ -141,10 +340,23 @@
 
 &wifi0 {
 	brcm,board-type = "apple,okinawa";
+	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,okinawa";
+};
+
+/*
+ * CLKREQ# lines for port00 (BCM4387 Wi-Fi/BT) and port01 (GL9755 SDXC) are
+ * wired through pcie_pins (AP GPIOs 0-3), matching t6000.dtsi and t6001-j375c.
+ */
+&port00 {
+	supports-clkreq;
+};
+
+&port01 {
+	supports-clkreq;
 };
 
 /* USB controllers on die 1 */
@@ -194,6 +406,10 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
 
 #include "t6002-j375d-control.dtsi"
 
