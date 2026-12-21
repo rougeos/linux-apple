@@ -83,6 +83,12 @@ void sep_hwrng_unregister(void *mem);
 
 /* -- store_shim.c ------------------------------------------------------- */
 
+int sep_store_validate_state_dir(const char *raw, char *out, size_t out_size);
+int sep_store_resolve_path(const char *state_dir, const char *path,
+			   char *out, size_t out_size);
+int sep_store_init_state_dir(void);
+const char *sep_store_state_dir(void);
+
 void *sep_store_open(const char *path);
 void *sep_store_open_host(const char *path, bool *created);
 void *sep_store_open_trunc(const char *path);
@@ -288,6 +294,7 @@ int sep_diag_register(struct device *dev, const char *profile,
 		      size_t profile_len, bool cold, bool sepos13, bool xart);
 void sep_diag_set_policy(bool trusted_keys, bool filevault_api,
 			 bool xarm_trace, bool refkey_v2, bool identity_override);
+void sep_diag_set_state_dir(const char *dir, size_t len);
 void sep_diag_set_identity_source(unsigned int source);
 void sep_diag_set_attach(bool attached);
 void sep_diag_set_endpoints(unsigned int count);
