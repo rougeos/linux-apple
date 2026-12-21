@@ -162,7 +162,7 @@ void dcp_typec_route_waiting(void);
 struct apple_dcp_typec_route *dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving,
 							 unsigned int dpin);
 void dcp_typec_pipeline_freed(void);
-bool dcp_t8142_ext(struct apple_dcp *dcp);
+bool dcp_t8142_ext(const struct apple_dcp *dcp);
 int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 			    struct typec_mux_state *state);
 int dcp_typec_route_finish(struct typec_mux_dev *mux,
