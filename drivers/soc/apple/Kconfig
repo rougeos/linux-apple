@@ -362,6 +362,14 @@ config APPLE_SEP_HDCP_INTERFACE
 	  The kernel interface through which the display driver runs HDCP 2.2
 	  authentication on the SEP. Selected by the SEP driver.
 
+config APPLE_SEP_STAC_INTERFACE
+	bool
+	help
+	  Built-in bridge interface connecting external Apple Magic Keyboard
+	  with Touch ID HID interfaces (UsagePage 0xFF00, Usage 77, 'TACP'
+	  framing) to the Apple SEP trusted-accessory endpoint (`stac`) and
+	  `/dev/sep-bio`. Selected by the SEP driver.
+
 config APPLE_TOUCHID_BUSY
 	bool
 	help
@@ -402,6 +410,7 @@ config APPLE_SEP
 	select CRYPTO_ECDH
 	select APPLE_SEP_FV_INTERFACE
 	select APPLE_SEP_HDCP_INTERFACE
+	select APPLE_SEP_STAC_INTERFACE
 	select APPLE_TOUCHID_BUSY
 	select RUST_FW_LOADER_ABSTRACTIONS
 	help

@@ -17,14 +17,18 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/apple-sep-stac.h>
+#include <linux/apple-touchid.h>
 #include <linux/device.h>
 #include <linux/hid.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/timer.h>
 #include <linux/string.h>
 #include <linux/leds.h>
+#include <linux/unaligned.h>
 #include <dt-bindings/leds/common.h>
 
 #include "hid-ids.h"
@@ -130,6 +134,8 @@ struct apple_sc {
 	DECLARE_BITMAP(pressed_numlock, KEY_CNT);
 	struct timer_list battery_timer;
 	struct apple_sc_backlight *backlight;
+	struct apple_stac_accessory *stac_acc;
+	u8 stac_report_id;
 };
 
 struct apple_key_translation {
@@ -648,6 +654,8 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 	return 0;
 }
 
+static bool apple_has_touchid_key(struct hid_device *hdev);
+
 static int apple_event(struct hid_device *hdev, struct hid_field *field,
 		struct hid_usage *usage, __s32 value)
 {
@@ -669,6 +677,10 @@ static int apple_event(struct hid_device *hdev, struct hid_field *field,
 				usage, value))
 		return 1;
 
+	/* Suppress accidental power-key press while Touch ID capture is active. */
+	if (usage->type == EV_KEY && usage->code == KEY_POWER && value &&
+	    apple_has_touchid_key(hdev) && apple_touchid_busy(ktime_get_ns()))
+		return 1;
 
 	return 0;
 }
@@ -1021,11 +1033,185 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 
 }
 
+static bool apple_stac_find_touchid_interface(struct hid_device *hdev,
+					      u8 *report_id_out)
+{
+	struct hid_report *report;
+	unsigned int i, j;
+	bool found = false;
+	u8 report_id = 0;
+
+	if (!apple_stac_is_touchid_keyboard_id(hdev->bus, hdev->vendor,
+					       hdev->product))
+		return false;
+
+	for (i = 0; i < hdev->maxcollection; i++) {
+		if (hdev->collection[i].usage == APPLE_STAC_HID_USAGE_FULL) {
+			found = true;
+			break;
+		}
+	}
+
+	list_for_each_entry(report,
+			    &hdev->report_enum[HID_FEATURE_REPORT].report_list,
+			    list) {
+		for (i = 0; i < report->maxfield; i++) {
+			for (j = 0; j < report->field[i]->maxusage; j++) {
+				if (report->field[i]->usage[j].hid ==
+				    APPLE_STAC_HID_USAGE_FULL) {
+					found = true;
+					report_id = report->id;
+					goto out;
+				}
+			}
+		}
+	}
+
+	list_for_each_entry(report,
+			    &hdev->report_enum[HID_INPUT_REPORT].report_list,
+			    list) {
+		for (i = 0; i < report->maxfield; i++) {
+			for (j = 0; j < report->field[i]->maxusage; j++) {
+				if (report->field[i]->usage[j].hid ==
+				    APPLE_STAC_HID_USAGE_FULL) {
+					found = true;
+					if (!report_id)
+						report_id = report->id;
+					goto out;
+				}
+			}
+		}
+	}
+
+out:
+	if (found && report_id_out)
+		*report_id_out = report_id;
+	return found;
+}
+
+static int apple_stac_hid_send_feature(void *transport_ctx, u8 report_id,
+				       const u8 *buf, size_t len)
+{
+	struct hid_device *hdev = transport_ctx;
+	u8 *dma_buf;
+	size_t xfer_len;
+	int ret;
+
+	if (!hdev || !buf || !len || len > APPLE_STAC_MAX_FRAME_LEN)
+		return -EINVAL;
+
+	xfer_len = report_id ? (len + 1) : len;
+	dma_buf = kmalloc(xfer_len, GFP_KERNEL);
+	if (!dma_buf)
+		return -ENOMEM;
+
+	if (report_id) {
+		dma_buf[0] = report_id;
+		memcpy(dma_buf + 1, buf, len);
+	} else {
+		memcpy(dma_buf, buf, len);
+	}
+
+	ret = hid_hw_raw_request(hdev, report_id, dma_buf, xfer_len,
+				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
+	kfree_sensitive(dma_buf);
+	return ret < 0 ? ret : 0;
+}
+
+static int apple_stac_hid_get_feature(void *transport_ctx, u8 report_id,
+				      u8 *buf, size_t cap, size_t *out_len)
+{
+	struct hid_device *hdev = transport_ctx;
+	u8 *dma_buf;
+	size_t req_len;
+	int ret;
+
+	if (!hdev || !buf || !cap || !out_len)
+		return -EINVAL;
+
+	req_len = min_t(size_t, cap + (report_id ? 1 : 0),
+			APPLE_STAC_MAX_FRAME_LEN + 1);
+	dma_buf = kzalloc(req_len, GFP_KERNEL);
+	if (!dma_buf)
+		return -ENOMEM;
+
+	ret = hid_hw_raw_request(hdev, report_id, dma_buf, req_len,
+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	if (ret > 0) {
+		const u8 *src = dma_buf;
+		size_t n = (size_t)ret;
+
+		if (report_id && n > 1 && src[0] == report_id &&
+		    get_unaligned_le32(src + 1) == APPLE_STAC_TACP_MAGIC) {
+			src++;
+			n--;
+		}
+		if (n > cap) {
+			ret = -EMSGSIZE;
+		} else {
+			memcpy(buf, src, n);
+			*out_len = n;
+			ret = 0;
+		}
+	} else if (ret == 0) {
+		*out_len = 0;
+	}
+
+	kfree_sensitive(dma_buf);
+	return ret;
+}
+
+static const struct apple_stac_hid_ops apple_stac_hid_ops = {
+	.send_feature = apple_stac_hid_send_feature,
+	.get_feature = apple_stac_hid_get_feature,
+};
+
+static bool apple_stac_is_tacp_report(struct apple_sc *asc,
+				      struct hid_report *report,
+				      const u8 *data, int size)
+{
+	if (!data || size < (int)APPLE_STAC_TACP_HDR_LEN)
+		return false;
+	if (get_unaligned_le32(data) == APPLE_STAC_TACP_MAGIC)
+		return true;
+	if (size >= (int)(APPLE_STAC_TACP_HDR_LEN + 1) &&
+	    report && data[0] == report->id &&
+	    get_unaligned_le32(data + 1) == APPLE_STAC_TACP_MAGIC)
+		return true;
+	if (asc->stac_report_id && report && report->id == asc->stac_report_id)
+		return true;
+	return false;
+}
+
+static int apple_raw_event(struct hid_device *hdev, struct hid_report *report,
+			   u8 *data, int size)
+{
+	struct apple_sc *asc = hid_get_drvdata(hdev);
+
+	if (!asc || !asc->stac_acc)
+		return 0;
+
+	if (apple_stac_is_tacp_report(asc, report, data, size)) {
+		int ret = apple_sep_stac_rx_input_report(asc->stac_acc,
+							 report ? report->id : 0,
+							 data, (size_t)size);
+		if (ret && ret != -ECONNRESET)
+			hid_dbg(hdev, "stac: dropped HID Touch ID report (%d)\n",
+				ret);
+	}
+
+	/* Keep returning 0 so standard keyboard/Fn/power-key input is untouched. */
+	return 0;
+}
+
 static int apple_probe(struct hid_device *hdev,
 		const struct hid_device_id *id)
 {
 	unsigned long quirks = id->driver_data;
 	struct apple_sc *asc;
+	bool is_stac = false;
+	u8 stac_report_id = 0;
+	unsigned int connect_mask = HID_CONNECT_DEFAULT;
 	int ret;
 
 	if ((id->bus == BUS_SPI || id->bus == BUS_HOST) && id->vendor == SPI_VENDOR_ID_APPLE &&
@@ -1049,10 +1235,31 @@ static int apple_probe(struct hid_device *hdev,
 		return ret;
 	}
 
-	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+	is_stac = apple_stac_find_touchid_interface(hdev, &stac_report_id);
+	if (is_stac) {
+		asc->stac_report_id = stac_report_id;
+		connect_mask |= HID_CONNECT_DRIVER;
+	}
+
+	ret = hid_hw_start(hdev, connect_mask);
 	if (ret) {
 		hid_err(hdev, "hw start failed\n");
 		return ret;
+	}
+
+	if (is_stac) {
+		struct apple_stac_accessory *acc;
+
+		acc = apple_sep_stac_attach(hdev->bus, hdev->vendor,
+					    hdev->product, stac_report_id,
+					    hdev, &apple_stac_hid_ops);
+		if (IS_ERR(acc)) {
+			hid_warn(hdev,
+				 "stac: Touch ID HID bridge attach deferred/failed (%ld)\n",
+				 PTR_ERR(acc));
+		} else {
+			asc->stac_acc = acc;
+		}
 	}
 
 	if (quirks & APPLE_RDESC_BATTERY) {
@@ -1074,6 +1281,10 @@ static int apple_probe(struct hid_device *hdev,
 	return 0;
 
 out_err:
+	if (asc->stac_acc) {
+		apple_sep_stac_detach(asc->stac_acc);
+		asc->stac_acc = NULL;
+	}
 	if (quirks & APPLE_RDESC_BATTERY)
 		timer_delete_sync(&asc->battery_timer);
 
@@ -1085,6 +1296,10 @@ static void apple_remove(struct hid_device *hdev)
 {
 	struct apple_sc *asc = hid_get_drvdata(hdev);
 
+	if (asc->stac_acc) {
+		apple_sep_stac_detach(asc->stac_acc);
+		asc->stac_acc = NULL;
+	}
 	if (asc->quirks & APPLE_RDESC_BATTERY)
 		timer_delete_sync(&asc->battery_timer);
 	if (asc->backlight)
@@ -1093,6 +1308,26 @@ static void apple_remove(struct hid_device *hdev)
 
 	hid_hw_stop(hdev);
 }
+
+#ifdef CONFIG_PM
+static int apple_resume(struct hid_device *hdev)
+{
+	struct apple_sc *asc = hid_get_drvdata(hdev);
+
+	if (asc && asc->stac_acc)
+		apple_sep_stac_handle_wake(asc->stac_acc, false);
+	return 0;
+}
+
+static int apple_reset_resume(struct hid_device *hdev)
+{
+	struct apple_sc *asc = hid_get_drvdata(hdev);
+
+	if (asc && asc->stac_acc)
+		apple_sep_stac_handle_wake(asc->stac_acc, true);
+	return 0;
+}
+#endif
 
 static const struct hid_device_id apple_devices[] = {
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_MIGHTYMOUSE),
@@ -1349,12 +1584,158 @@ static struct hid_driver apple_driver = {
 	.report_fixup = apple_report_fixup,
 	.probe = apple_probe,
 	.remove = apple_remove,
+	.raw_event = apple_raw_event,
 	.event = apple_event,
 	.input_mapping = apple_input_mapping,
 	.input_mapped = apple_input_mapped,
 	.input_configured = apple_input_configured,
+#ifdef CONFIG_PM
+	.resume = apple_resume,
+	.reset_resume = apple_reset_resume,
+#endif
 };
 module_hid_driver(apple_driver);
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void hid_apple_stac_detects_touchid_vendor_collection(struct kunit *test)
+{
+	struct hid_device *hdev;
+	struct hid_collection col;
+	u8 report_id = 0x55;
+	static const u32 touchid_pids[] = {
+		USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2021,
+		USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2021,
+		USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2024,
+		USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2024,
+	};
+	unsigned int i;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	INIT_LIST_HEAD(&hdev->report_enum[HID_FEATURE_REPORT].report_list);
+	INIT_LIST_HEAD(&hdev->report_enum[HID_INPUT_REPORT].report_list);
+	memset(&col, 0, sizeof(col));
+	hdev->collection = &col;
+	hdev->maxcollection = 1;
+
+	/* Vendor collection UsagePage 0xFF00 / Usage 77 matches all 4 PIDs (USB+BT). */
+	col.usage = APPLE_STAC_HID_USAGE_FULL;
+	for (i = 0; i < ARRAY_SIZE(touchid_pids); i++) {
+		hdev->bus = BUS_USB;
+		hdev->vendor = USB_VENDOR_ID_APPLE;
+		hdev->product = touchid_pids[i];
+		KUNIT_EXPECT_TRUE(test,
+			apple_stac_find_touchid_interface(hdev, &report_id));
+		KUNIT_EXPECT_TRUE(test, apple_has_touchid_key(hdev));
+
+		hdev->bus = BUS_BLUETOOTH;
+		hdev->vendor = BT_VENDOR_ID_APPLE;
+		KUNIT_EXPECT_TRUE(test,
+			apple_stac_find_touchid_interface(hdev, &report_id));
+	}
+
+	/* Standard keyboard collection on the SAME Touch ID PID must NOT bind stac. */
+	col.usage = HID_GD_KEYBOARD;
+	hdev->bus = BUS_USB;
+	hdev->vendor = USB_VENDOR_ID_APPLE;
+	hdev->product = USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2021;
+	KUNIT_EXPECT_FALSE(test,
+		apple_stac_find_touchid_interface(hdev, &report_id));
+
+	/* Non-Touch-ID Magic Keyboards must never bind stac even with 0xFF00004D. */
+	col.usage = APPLE_STAC_HID_USAGE_FULL;
+	hdev->product = USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_2021;
+	KUNIT_EXPECT_FALSE(test,
+		apple_stac_find_touchid_interface(hdev, &report_id));
+	hdev->product = USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_2024;
+	KUNIT_EXPECT_FALSE(test,
+		apple_stac_find_touchid_interface(hdev, &report_id));
+}
+
+static int kunit_dummy_send_feature(void *ctx, u8 report_id,
+				    const u8 *buf, size_t len)
+{
+	return 0;
+}
+
+static void hid_apple_stac_raw_event_forwards_tacp_and_ignores_keyboard(struct kunit *test)
+{
+	static const struct apple_stac_hid_ops dummy_ops = {
+		.send_feature = kunit_dummy_send_feature,
+	};
+	struct hid_device *hdev;
+	struct apple_sc *asc;
+	struct hid_report rep;
+	struct apple_stac_tacp_header hdr = {
+		.magic = APPLE_STAC_TACP_MAGIC,
+		.protocol_version = 1,
+		.msg_type = APPLE_STAC_MSG_ESTABLISH_PROTO,
+		.seq = 1,
+		.boot_nonce = 0x123456789abcdef0ULL,
+		.payload_len = 4,
+		.flags = 0,
+	};
+	u8 kbd_report[8] = { 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	u8 tacp_report[1 + APPLE_STAC_TACP_HDR_LEN + 4];
+	size_t frame_len = 0;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	asc = kunit_kzalloc(test, sizeof(*asc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	memset(&rep, 0, sizeof(rep));
+
+	asc->hdev = hdev;
+	asc->stac_report_id = 0x77;
+	hid_set_drvdata(hdev, asc);
+
+	asc->stac_acc = apple_sep_stac_attach(BUS_USB, USB_VENDOR_ID_APPLE,
+					      USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2024,
+					      0x77, hdev, &dummy_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(asc->stac_acc));
+
+	/* Normal keyboard report passes through untouched (returns 0). */
+	rep.id = 0x01;
+	KUNIT_EXPECT_FALSE(test,
+		apple_stac_is_tacp_report(asc, &rep, kbd_report,
+					  sizeof(kbd_report)));
+	KUNIT_EXPECT_EQ(test,
+		apple_raw_event(hdev, &rep, kbd_report, sizeof(kbd_report)), 0);
+
+	/* 'TACP' report on Touch ID interface is identified and forwarded cleanly. */
+	rep.id = 0x77;
+	tacp_report[0] = 0x77;
+	KUNIT_ASSERT_EQ(test,
+		apple_stac_frame_encode(&hdr, (const u8 *)"ok!!",
+					tacp_report + 1,
+					sizeof(tacp_report) - 1, &frame_len),
+		0);
+	KUNIT_EXPECT_TRUE(test,
+		apple_stac_is_tacp_report(asc, &rep, tacp_report,
+					  (int)(frame_len + 1)));
+	KUNIT_EXPECT_EQ(test,
+		apple_raw_event(hdev, &rep, tacp_report, (int)(frame_len + 1)),
+		0);
+
+	apple_sep_stac_detach(asc->stac_acc);
+	asc->stac_acc = NULL;
+}
+
+static struct kunit_case hid_apple_stac_test_cases[] = {
+	KUNIT_CASE(hid_apple_stac_detects_touchid_vendor_collection),
+	KUNIT_CASE(hid_apple_stac_raw_event_forwards_tacp_and_ignores_keyboard),
+	{}
+};
+
+static struct kunit_suite hid_apple_stac_test_suite = {
+	.name = "hid_apple_stac",
+	.test_cases = hid_apple_stac_test_cases,
+};
+
+kunit_test_suite(hid_apple_stac_test_suite);
+#endif
 
 MODULE_DESCRIPTION("Apple USB HID quirks support for Linux");
 MODULE_LICENSE("GPL");

@@ -987,12 +987,16 @@ struct SepData {
     #[pin]
     ool_stac: Mutex<Option<OolPair>>,
     #[pin]
+    stac_exchange_lock: Mutex<()>,
+    #[pin]
     stac_rx: Mutex<stac::Exchange>,
     #[pin]
     stac_wq: CondVar,
     stac_named: Atomic<bool>,
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
+    stac_accessory_present: Atomic<bool>,
+    stac_bio_sync_pending: Atomic<bool>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -1514,11 +1518,14 @@ impl SepData {
                 scrd_probe <- new_mutex!(ScrdProbe::new()),
                 scrd_wq <- new_condvar!("SepData::scrd_wq"),
                 ool_stac <- new_mutex!(Some(ool_stac)),
+                stac_exchange_lock <- new_mutex!(()),
                 stac_rx <- new_mutex!(stac::Exchange::new()),
                 stac_wq <- new_condvar!("SepData::stac_wq"),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                stac_accessory_present: Atomic::new(false),
+                stac_bio_sync_pending: Atomic::new(false),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
@@ -3972,6 +3979,7 @@ impl SepData {
         trusted::unregister();
         self.unregister_fv_kernel();
         self.unregister_hdcp_kernel();
+        self.unregister_stac_kernel();
 
         let dev = self.bio_dev.lock().take();
         drop(dev);
@@ -4380,6 +4388,11 @@ impl platform::Driver for SepDriver {
         // to the endpoint until the display driver starts a session.
         if let Err(e) = data.register_hdcp_kernel() {
             dev_warn_ratelimited!(dev, "hdcp: could not register the kernel API: {:?}\n", e);
+        }
+
+        // The Magic Keyboard with Touch ID HID <-> stac bridge.
+        if let Err(e) = data.register_stac_kernel() {
+            dev_warn_ratelimited!(dev, "stac: could not register the kernel API: {:?}\n", e);
         }
 
         if module_parameters::trusted_keys.value() != 0 {

@@ -388,6 +388,20 @@ struct sep_hdcp_ops {
 int sep_hdcp_register(void *context, const struct sep_hdcp_ops *ops);
 void sep_hdcp_unregister(void *context);
 
+/* -- stac_shim.c ------------------------------------------------------- */
+
+#define SEP_STAC_OP_TACP_FORWARD	0x0010
+
+struct sep_stac_ops {
+	bool (*available)(void *context);
+	int (*transact)(void *context, u16 opcode, const u8 *in, size_t in_len,
+			u8 *out, size_t out_cap, size_t *out_len);
+	void (*notify_event)(void *context, u32 event, bool accessory_present);
+};
+
+int sep_stac_register(void *context, const struct sep_stac_ops *ops);
+void sep_stac_unregister(void *context);
+
 /* Initrd attach and completion; sysfs removal drains the callback. */
 bool sep_keystore_only(void);
 bool sep_keystore_user_bags(void);
