@@ -196,6 +196,8 @@ static int rtk_test_init(struct kunit *test)
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
 	init_completion(&rtk->strict_idle_done);
+	init_completion(&rtk->idle_msg_completion);
+	rtk->idle_msg_timeout_ms = APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS;
 	mutex_init(&rtk->ioreport_lock);
 	spin_lock_init(&rtk->ioreport_state_lock);
 	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
@@ -2434,6 +2436,199 @@ static void rtk_test_readopt_balances_saved_jobs_on_cancel(struct kunit *test)
 	rtk_test_sync_ack_state = NULL;
 }
 
+struct rtk_test_idle_msg_reply {
+	bool send_power_idle;
+	bool crash_instead;
+	u64 power_idle_payload;
+};
+
+static struct rtk_test_idle_msg_reply rtk_test_idle_reply;
+
+static void rtk_test_idle_on_send(struct rtk_test_ctx *ctx, u8 ep, u64 message)
+{
+	struct apple_rtkit *rtk = ctx->rtk;
+	u8 type;
+	u64 state;
+
+	if (ep != APPLE_RTKIT_EP_MGMT)
+		return;
+	type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, message);
+	state = FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, message);
+	if (type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) {
+		apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_MGMT,
+					rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+						      FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, state)),
+					false, 0);
+	} else if (type == APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE) {
+		apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_MGMT,
+					rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK,
+						      FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, state)),
+					false, 0);
+		if (rtk_test_idle_reply.crash_instead) {
+			apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG,
+						FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+							   APPLE_RTKIT_CRASHLOG_CRASH),
+						false, 0);
+		} else if (rtk_test_idle_reply.send_power_idle) {
+			apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_MGMT,
+						rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY,
+							      rtk_test_idle_reply.power_idle_payload),
+						false, 0);
+		}
+	}
+}
+
+static void rtk_test_idle_msg_dt_parse(struct kunit *test)
+{
+	__be32 one = cpu_to_be32(1);
+	__be32 zero = cpu_to_be32(0);
+	__be32 five = cpu_to_be32(5);
+	__be32 huge = cpu_to_be32(99999);
+	struct property p_timeout = { .name = "timeout", .length = sizeof(five), .value = &five };
+	struct property p_idle_bool = { .name = "idle-msg", .length = 0, .value = NULL };
+	struct property p_idle_u32 = { .name = "idle-msg", .length = sizeof(one), .value = &one, .next = &p_timeout };
+	struct property p_apple_zero = { .name = "apple,idle-msg", .length = sizeof(zero), .value = &zero };
+	struct property p_huge = { .name = "timeout", .length = sizeof(huge), .value = &huge };
+	struct property p_apple_bool = { .name = "apple,idle-msg", .length = 0, .value = NULL, .next = &p_huge };
+	struct device_node np = { .name = "iop-dcp-nub", .full_name = "iop-dcp-nub" };
+	bool enabled = true;
+	unsigned int timeout_ms = 0;
+
+	/* Absent DT node -> disabled, default 20 s timeout. */
+	apple_rtkit_parse_idle_msg_dt(NULL, &enabled, &timeout_ms);
+	KUNIT_EXPECT_FALSE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, (unsigned int)APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS);
+
+	/* Empty node (no idle-msg property) -> disabled, default 20 s timeout. */
+	apple_rtkit_parse_idle_msg_dt(&np, &enabled, &timeout_ms);
+	KUNIT_EXPECT_FALSE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, (unsigned int)APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS);
+
+	/* Boolean "idle-msg" without timeout -> enabled, default 20 s. */
+	np.properties = &p_idle_bool;
+	apple_rtkit_parse_idle_msg_dt(&np, &enabled, &timeout_ms);
+	KUNIT_EXPECT_TRUE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, (unsigned int)APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS);
+
+	/* Non-zero u32 "idle-msg" + "timeout" = 5 s -> enabled, 5000 ms. */
+	np.properties = &p_idle_u32;
+	apple_rtkit_parse_idle_msg_dt(&np, &enabled, &timeout_ms);
+	KUNIT_EXPECT_TRUE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, 5000U);
+
+	/* Explicit 0 in "apple,idle-msg" -> disabled. */
+	np.properties = &p_apple_zero;
+	apple_rtkit_parse_idle_msg_dt(&np, &enabled, &timeout_ms);
+	KUNIT_EXPECT_FALSE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, (unsigned int)APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS);
+
+	/* Excessive "timeout" clamped safely to 3600 s. */
+	np.properties = &p_apple_bool;
+	apple_rtkit_parse_idle_msg_dt(&np, &enabled, &timeout_ms);
+	KUNIT_EXPECT_TRUE(test, enabled);
+	KUNIT_EXPECT_EQ(test, timeout_ms, 3600U * MSEC_PER_SEC);
+}
+
+static void rtk_test_idle_msg_disabled_returns_on_iop_ack(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_set_idle_msg(rtk, false, 20);
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_idle_msg_enabled(rtk));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_idle_msg_timeout_ms(rtk), 20U);
+
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.send_power_idle = false,
+	};
+	ctx->on_send = rtk_test_idle_on_send;
+
+	/* Disabled idle-msg returns 0 immediately on IOP_PWR_STATE_ACK (0x7). */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_idle(rtk), 0);
+	KUNIT_EXPECT_EQ(test, rtk->iop_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_IDLE);
+	KUNIT_EXPECT_EQ(test, rtk->ap_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_IDLE);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+}
+
+static void rtk_test_idle_msg_timeout_without_power_idle(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_set_idle_msg(rtk, true, 20);
+	KUNIT_EXPECT_TRUE(test, apple_rtkit_idle_msg_enabled(rtk));
+
+	/* Firmware sends 0xB and 0x7 ONLY, omitting POWER_IDLE (0xC). */
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.send_power_idle = false,
+	};
+	ctx->on_send = rtk_test_idle_on_send;
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_idle(rtk), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+}
+
+static void rtk_test_idle_msg_succeeds_with_ack_and_power_idle(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_set_idle_msg(rtk, true, 200);
+
+	/* Firmware sends 0xB, 0x7, then POWER_IDLE (0xC) with arbitrary unused bits [51:0]. */
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.send_power_idle = true,
+		.power_idle_payload = 0x12345ULL,
+	};
+	ctx->on_send = rtk_test_idle_on_send;
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_idle(rtk), 0);
+	KUNIT_EXPECT_EQ(test, rtk->iop_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_IDLE);
+	KUNIT_EXPECT_EQ(test, rtk->ap_power_state, (unsigned int)APPLE_RTKIT_PWR_STATE_IDLE);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+}
+
+static void rtk_test_idle_msg_iop_idle_and_crash_abort(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_set_idle_msg(rtk, true, 20);
+	ctx->on_send = rtk_test_idle_on_send;
+
+	/* apple_rtkit_iop_idle(): 0x7 without 0xC times out with -ETIMEDOUT. */
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.send_power_idle = false,
+	};
+	KUNIT_EXPECT_EQ(test, apple_rtkit_iop_idle(rtk), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+
+	/* apple_rtkit_iop_idle(): 0x7 followed by 0xC succeeds. */
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.send_power_idle = true,
+	};
+	KUNIT_EXPECT_EQ(test, apple_rtkit_iop_idle(rtk), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+
+	/* Crash while waiting for 0xC aborts promptly with -EIO. */
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_set_idle_msg(rtk, true, 5000);
+	rtk_test_idle_reply = (struct rtk_test_idle_msg_reply){
+		.crash_instead = true,
+	};
+	KUNIT_EXPECT_EQ(test, apple_rtkit_iop_idle(rtk), -EIO);
+	KUNIT_EXPECT_TRUE(test, rtk->crashed);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->idle_msg_waiting));
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -2497,6 +2692,11 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
+	KUNIT_CASE(rtk_test_idle_msg_dt_parse),
+	KUNIT_CASE(rtk_test_idle_msg_disabled_returns_on_iop_ack),
+	KUNIT_CASE(rtk_test_idle_msg_timeout_without_power_idle),
+	KUNIT_CASE(rtk_test_idle_msg_succeeds_with_ack_and_power_idle),
+	KUNIT_CASE(rtk_test_idle_msg_iop_idle_and_crash_abort),
 	{}
 };
 

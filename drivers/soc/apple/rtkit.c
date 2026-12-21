@@ -587,6 +587,8 @@ static void apple_rtkit_management_rx(struct apple_rtkit *rtk, u64 msg)
 		apple_rtkit_management_rx_ap_pwr_ack(rtk, msg);
 		break;
 	case APPLE_RTKIT_MGMT_IDLE_NOTIFY:
+		if (READ_ONCE(rtk->idle_msg_waiting))
+			complete_all(&rtk->idle_msg_completion);
 		if (READ_ONCE(rtk->strict_idle_waiting) && !(msg & GENMASK_ULL(51, 0)) &&
 		    rtk->iop_power_state == APPLE_RTKIT_PWR_STATE_IDLE &&
 		    rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_IDLE)
@@ -1318,6 +1320,8 @@ crashed:
 		if (READ_ONCE(rtk->ans_hold))
 			apple_rtkit_ans_fail(rtk, -EIO);
 		rtk->crashed = true;
+		if (READ_ONCE(rtk->idle_msg_waiting))
+			complete_all(&rtk->idle_msg_completion);
 		apple_sleep_coproc_crashed(rtk->dev);
 		if (rtk->ops->crashed)
 			rtk->ops->crashed(rtk->cookie, bfr, bfr ? rtk->crashlog_buffer.size : 0);
@@ -2346,6 +2350,8 @@ int apple_rtkit_readopt(struct apple_rtkit *rtk)
 
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
+	reinit_completion(&rtk->idle_msg_completion);
+	WRITE_ONCE(rtk->idle_msg_waiting, false);
 
 	/* Messages the other kernel left queued in the mailbox arrive now. */
 	apple_mbox_release_rx(rtk->mbox);
@@ -2714,6 +2720,49 @@ static int apple_rtkit_inherit_endpoints(
 	return 0;
 }
 
+static void apple_rtkit_parse_idle_msg_dt(const struct device_node *np,
+					  bool *enabled,
+					  unsigned int *timeout_ms)
+{
+	const struct property *prop;
+	u32 val = 0;
+	int len = 0;
+
+	*enabled = false;
+	*timeout_ms = APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS;
+	if (!np)
+		return;
+
+	prop = of_find_property(np, "apple,idle-msg", &len);
+	if (!prop)
+		prop = of_find_property(np, "idle-msg", &len);
+	if (prop) {
+		if (len == 0) {
+			*enabled = true;
+		} else if (len >= (int)sizeof(u32)) {
+			if (!of_property_read_u32(np, prop->name, &val))
+				*enabled = val != 0;
+		} else if (prop->value && len > 0) {
+			const u8 *bytes = prop->value;
+			int i;
+
+			for (i = 0; i < len; i++) {
+				if (bytes[i]) {
+					*enabled = true;
+					break;
+				}
+			}
+		}
+	}
+
+	val = 0;
+	if (!of_property_read_u32(np, "apple,idle-msg-timeout", &val) ||
+	    !of_property_read_u32(np, "timeout", &val)) {
+		if (val > 0)
+			*timeout_ms = min_t(u32, val, 3600U) * MSEC_PER_SEC;
+	}
+}
+
 static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 					      const char *mbox_prop,
 					      const char *mbox_name, int mbox_idx,
@@ -2782,6 +2831,9 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
 	init_completion(&rtk->strict_idle_done);
+	init_completion(&rtk->idle_msg_completion);
+	apple_rtkit_parse_idle_msg_dt(dev->of_node, &rtk->idle_msg_enabled,
+				      &rtk->idle_msg_timeout_ms);
 	mutex_init(&rtk->ioreport_lock);
 	spin_lock_init(&rtk->ioreport_state_lock);
 	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
@@ -3033,6 +3085,8 @@ static int apple_rtkit_prepare_restart(struct apple_rtkit *rtk, bool full_handsh
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
+	reinit_completion(&rtk->idle_msg_completion);
+	WRITE_ONCE(rtk->idle_msg_waiting, false);
 
 	if (full_handshake) {
 		bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
@@ -3144,6 +3198,8 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 		reinit_completion(&rtk->coreanalytics_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
+	reinit_completion(&rtk->idle_msg_completion);
+	WRITE_ONCE(rtk->idle_msg_waiting, false);
 
 	rtk->crashed = false;
 	rtk->pwrgate_wake_pending = false;
@@ -3432,6 +3488,63 @@ int apple_rtkit_adopt_running(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_adopt_running);
 
+static void apple_rtkit_idle_msg_arm(struct apple_rtkit *rtk)
+{
+	if (!READ_ONCE(rtk->idle_msg_enabled))
+		return;
+	reinit_completion(&rtk->idle_msg_completion);
+	WRITE_ONCE(rtk->idle_msg_waiting, true);
+}
+
+static void apple_rtkit_idle_msg_disarm(struct apple_rtkit *rtk)
+{
+	WRITE_ONCE(rtk->idle_msg_waiting, false);
+}
+
+static int apple_rtkit_wait_idle_msg(struct apple_rtkit *rtk)
+{
+	unsigned int ms;
+	int ret;
+
+	if (!READ_ONCE(rtk->idle_msg_enabled))
+		return 0;
+
+	ms = READ_ONCE(rtk->idle_msg_timeout_ms) ?: APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS;
+	ret = apple_rtkit_wait_ms(rtk, &rtk->idle_msg_completion, ms);
+	apple_rtkit_idle_msg_disarm(rtk);
+	if (ret == -ETIME)
+		ret = -ETIMEDOUT;
+	if (!ret && READ_ONCE(rtk->crashed))
+		ret = -EIO;
+	if (ret)
+		dev_err(rtk->dev,
+			"RTKit: POWER_IDLE (0xC) not received within %u ms: %d\n",
+			ms, ret);
+	return ret;
+}
+
+bool apple_rtkit_idle_msg_enabled(struct apple_rtkit *rtk)
+{
+	return READ_ONCE(rtk->idle_msg_enabled);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_idle_msg_enabled);
+
+unsigned int apple_rtkit_idle_msg_timeout_ms(struct apple_rtkit *rtk)
+{
+	return READ_ONCE(rtk->idle_msg_timeout_ms) ?:
+	       APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_idle_msg_timeout_ms);
+
+void apple_rtkit_set_idle_msg(struct apple_rtkit *rtk, bool enabled,
+			      unsigned int timeout_ms)
+{
+	WRITE_ONCE(rtk->idle_msg_enabled, enabled);
+	if (timeout_ms)
+		WRITE_ONCE(rtk->idle_msg_timeout_ms, timeout_ms);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_set_idle_msg);
+
 int apple_rtkit_shutdown(struct apple_rtkit *rtk)
 {
 	int ret;
@@ -3442,7 +3555,14 @@ int apple_rtkit_shutdown(struct apple_rtkit *rtk)
 	if (ret)
 		return ret;
 
+	apple_rtkit_idle_msg_arm(rtk);
 	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_SLEEP);
+	if (ret) {
+		apple_rtkit_idle_msg_disarm(rtk);
+		return ret;
+	}
+
+	ret = apple_rtkit_wait_idle_msg(rtk);
 	if (ret)
 		return ret;
 
@@ -3481,16 +3601,23 @@ int apple_rtkit_idle_with(struct apple_rtkit *rtk, void (*after_ap)(void *data),
 	if (after_ap)
 		after_ap(data);
 
+	apple_rtkit_idle_msg_arm(rtk);
 	ret = apple_rtkit_send_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
 	if (ret) {
+		apple_rtkit_idle_msg_disarm(rtk);
 		dev_err(rtk->dev, "RTKit: IOP idle not acknowledged: %d\n", ret);
 		return ret;
 	}
 	if (rtk->iop_power_state != APPLE_RTKIT_PWR_STATE_IDLE) {
+		apple_rtkit_idle_msg_disarm(rtk);
 		dev_dbg(rtk->dev, "RTKit: IOP acknowledged %#x instead of idle\n",
 			rtk->iop_power_state);
 		return APPLE_RTKIT_IDLE_RETAINED;
 	}
+
+	ret = apple_rtkit_wait_idle_msg(rtk);
+	if (ret)
+		return ret;
 
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
@@ -3680,7 +3807,15 @@ EXPORT_SYMBOL_GPL(apple_rtkit_ap_power_timeout);
  */
 int apple_rtkit_iop_idle(struct apple_rtkit *rtk)
 {
-	return apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	int ret;
+
+	apple_rtkit_idle_msg_arm(rtk);
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret) {
+		apple_rtkit_idle_msg_disarm(rtk);
+		return ret;
+	}
+	return apple_rtkit_wait_idle_msg(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_idle);
 
@@ -4665,6 +4800,8 @@ int apple_rtkit_wake_retained(struct apple_rtkit *rtk, int (*start)(void *), voi
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
+	reinit_completion(&rtk->idle_msg_completion);
+	WRITE_ONCE(rtk->idle_msg_waiting, false);
 	rtk->boot_result = -EINPROGRESS;
 	rtk->retained_on_sent = false;
 	WRITE_ONCE(rtk->retained_wake, true);
