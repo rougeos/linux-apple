@@ -104,6 +104,16 @@ static int t6050_sd_port_wake = 2;
 module_param(t6050_sd_port_wake, int, 0644);
 MODULE_PARM_DESC(t6050_sd_port_wake,
 		 "T6050: the SD card reader's port after a firmware sleep: back once the resume is over (2, default), back in the early resume (1), or parked until a restart (0)");
+
+static bool apple_l1ss_threshold;
+module_param(apple_l1ss_threshold, bool, 0444);
+MODULE_PARM_DESC(apple_l1ss_threshold,
+		 "Program Apple L1SS_CTL1 87.04 us LTR L1.2 threshold (0x4055000F) on supports-clkreq conventional links (default 0)");
+
+static bool gen4_cg_tunables;
+module_param(gen4_cg_tunables, bool, 0444);
+MODULE_PARM_DESC(gen4_cg_tunables,
+		 "Enable Gen4+ port internal clock-gating/L1SS tunables (0x140/0x8A8/0x8AC bit 0; never T8103; default 0)");
 /* T8103 (original M1) and related SoCs */
 #define CORE_RC_PHYIF_CTL		0x00024
 #define   CORE_RC_PHYIF_CTL_RUN		BIT(0)
@@ -237,6 +247,16 @@ MODULE_PARM_DESC(t6050_sd_port_wake,
 #define   PORT_T8152_PIPE_RST_STS_LANES	GENMASK(3, 0)
 #define PORT_T602X_RID2SID	0x3000
 #define PORT_T602X_MSIMAP	0x3800
+
+/*
+ * Gen4+ (T602x/T6030/T604x/T8132/T8152) port internal clock-gating & L1SS
+ * config tunables. NEVER touch on T8103 where PORT_RID2SID (0x828..0x924)
+ * overlaps 0x8A8 and 0x8AC.
+ */
+#define PORT_GEN4_CG_TUNABLE_0		0x00140
+#define PORT_GEN4_CG_TUNABLE_1		0x008a8
+#define PORT_GEN4_CG_TUNABLE_2		0x008ac
+#define   PORT_GEN4_CG_TUNABLE_EN	BIT(0)
 
 #define PORT_MSIMAP_ENABLE	BIT(31)
 #define PORT_MSIMAP_TARGET	GENMASK(7, 0)
@@ -3587,31 +3607,89 @@ put_dart:
 	return ret;
 }
 
-static void apple_pcie_port_enable_cg(struct apple_pcie *pcie,
-				      struct apple_pcie_port *port)
+struct apple_pcie_cg_ops {
+	void (*rmw_port)(void *ctx, u32 offset, u32 clear, u32 set);
+	void (*rmw_phy)(void *ctx, u32 offset, u32 clear, u32 set);
+};
+
+static void apple_pcie_cg_hw_rmw_port(void *ctx, u32 offset, u32 clear, u32 set)
 {
-	if (pcie->hw->retain_clocks)
+	struct apple_pcie_port *port = ctx;
+	u32 val = apple_pcie_port_readl(port, offset);
+
+	apple_pcie_port_writel(port, (val & ~clear) | set, offset);
+}
+
+static void apple_pcie_cg_hw_rmw_phy(void *ctx, u32 offset, u32 clear, u32 set)
+{
+	struct apple_pcie_port *port = ctx;
+	u32 val = readl_relaxed(port->phy + offset);
+
+	writel_relaxed((val & ~clear) | set, port->phy + offset);
+}
+
+static const struct apple_pcie_cg_ops apple_pcie_cg_hw_ops = {
+	.rmw_port	= apple_pcie_cg_hw_rmw_port,
+	.rmw_phy	= apple_pcie_cg_hw_rmw_phy,
+};
+
+static bool apple_pcie_port_can_apply_gen4_cg_tunables(const struct hw_info *hw)
+{
+	return hw && !hw->tunneled && !hw->retain_clocks && !hw->port_refclk &&
+	       hw->port_rid2sid >= PORT_T602X_RID2SID;
+}
+
+static bool apple_pcie_port_apply_gen4_cg_tunables(const struct apple_pcie_cg_ops *ops,
+						   void *ctx,
+						   const struct hw_info *hw)
+{
+	if (!apple_pcie_port_can_apply_gen4_cg_tunables(hw))
+		return false;
+
+	ops->rmw_port(ctx, PORT_GEN4_CG_TUNABLE_0, 0, PORT_GEN4_CG_TUNABLE_EN);
+	ops->rmw_port(ctx, PORT_GEN4_CG_TUNABLE_1, 0, PORT_GEN4_CG_TUNABLE_EN);
+	ops->rmw_port(ctx, PORT_GEN4_CG_TUNABLE_2, 0, PORT_GEN4_CG_TUNABLE_EN);
+	return true;
+}
+
+static void apple_pcie_port_apply_refclk_cg(const struct apple_pcie_cg_ops *ops,
+					    void *ctx, bool retain_clocks,
+					    bool no_refclk_gating,
+					    u32 port_refclk, bool has_phy,
+					    bool tunneled)
+{
+	if (retain_clocks)
 		return;
 
-	if (port->no_refclk_gating) {
-		if (pcie->hw->port_refclk)
-			rmw_set(PORT_REFCLK_CGDIS,
-				port->base + pcie->hw->port_refclk);
-		else if (port->phy)
-			rmw_clear(PHY_LANE_CFG_REFCLKCGEN,
-				  port->phy + PHY_LANE_CFG);
+	if (no_refclk_gating) {
+		if (port_refclk)
+			ops->rmw_port(ctx, port_refclk, 0, PORT_REFCLK_CGDIS);
+		else if (has_phy)
+			ops->rmw_phy(ctx, PHY_LANE_CFG, PHY_LANE_CFG_REFCLKCGEN, 0);
 	} else {
-		if (pcie->hw->port_refclk)
-			rmw_clear(PORT_REFCLK_CGDIS,
-				  port->base + pcie->hw->port_refclk);
-		else if (port->phy)
-			rmw_set(PHY_LANE_CFG_REFCLKCGEN,
-				port->phy + PHY_LANE_CFG);
+		if (port_refclk)
+			ops->rmw_port(ctx, port_refclk, PORT_REFCLK_CGDIS, 0);
+		else if (has_phy)
+			ops->rmw_phy(ctx, PHY_LANE_CFG, 0, PHY_LANE_CFG_REFCLKCGEN);
 	}
 
 	/* PCIe-C APPCLK state is part of the m1n1 handoff. */
-	if (!pcie->hw->tunneled)
-		rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+	if (!tunneled)
+		ops->rmw_port(ctx, PORT_APPCLK, PORT_APPCLK_CGDIS, 0);
+}
+
+static void apple_pcie_port_enable_cg(struct apple_pcie *pcie,
+				      struct apple_pcie_port *port)
+{
+	apple_pcie_port_apply_refclk_cg(&apple_pcie_cg_hw_ops, port,
+					pcie->hw->retain_clocks,
+					port->no_refclk_gating,
+					pcie->hw->port_refclk,
+					port->phy != NULL,
+					pcie->hw->tunneled);
+	if (READ_ONCE(gen4_cg_tunables))
+		apple_pcie_port_apply_gen4_cg_tunables(&apple_pcie_cg_hw_ops,
+						       port, pcie->hw);
 }
 
 /*
@@ -4542,17 +4620,231 @@ static bool apple_pcie_adopted_link_trained_by(struct apple_pcie *pcie,
 }
 
 /*
- * Default LTR Max Snoop / No-Snoop ceiling (scale=4 [1,048,576 ns], value=3
- * => 3,145,728 ns = 3.146 ms, matching drivers/pci/controller/vmd.c).
+ * Default LTR Max Snoop / No-Snoop ceiling (8.389 ms).
  * On DT platforms without ACPI _DSM LTR guidance, iBoot leaves the endpoint
  * LTR Extended Capability registers at 0 ns, which clamps outgoing LTR below
- * the 20 us ASPM L1.2 threshold.
+ * the ASPM L1.2 threshold.
  */
-#define APPLE_PCIE_DEFAULT_LTR		0x1003
+#define APPLE_PCIE_DEFAULT_LTR		0x1008U
+#define APPLE_PCIE_DEFAULT_LTR_REG	((APPLE_PCIE_DEFAULT_LTR << 16) | APPLE_PCIE_DEFAULT_LTR)
+
+/* Default L1SS_CTL1 value (L1.1/L1.2 enables and 87.04 us LTR L1.2 threshold). */
+#define APPLE_PCIE_L1SS_DEFAULT_CTL1	0x4055000FU
+#define APPLE_PCIE_L1SS_LTR_TH_MASK	(PCI_L1SS_CTL1_LTR_L12_TH_VALUE | \
+					 PCI_L1SS_CTL1_LTR_L12_TH_SCALE)
+
+static bool apple_pcie_compute_default_ltr(u32 current_ltr, u32 dt_max_latency,
+					   u32 *out_ltr)
+{
+	if (current_ltr & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK |
+			   PCI_LTR_NOSNOOP_VALUE | PCI_LTR_NOSNOOP_SCALE))
+		return false;
+
+	*out_ltr = dt_max_latency ?: APPLE_PCIE_DEFAULT_LTR_REG;
+	return true;
+}
+
+struct apple_pcie_l1ss_ctl_ops {
+	int (*read_parent)(void *ctx, int reg, u32 *val);
+	int (*write_parent)(void *ctx, int reg, u32 val);
+	int (*read_child)(void *ctx, int reg, u32 *val);
+	int (*write_child)(void *ctx, int reg, u32 val);
+};
+
+/*
+ * Program Apple L1SS LTR_L1.2_THRESHOLD and capability-gated L1SS enables
+ * following PCIe Base Spec r5.0 sec 5.5.4 / 7.8.3.3:
+ *  1. Clear L1.2 enable bits child-first, then parent, before modifying
+ *     LTR_L1.2_THRESHOLD.
+ *  2. Program LTR_L1.2_THRESHOLD in both ports while preserving parent
+ *     Common_Mode_Restore_Time ([15:8]) and unrelated bits.
+ *  3. Program common capability-supported L1SS enables parent-first, then
+ *     child (masking ASPM L1.2 when !ltr_path).
+ */
+static int apple_pcie_l1ss_apply_ctl1(const struct apple_pcie_l1ss_ctl_ops *ops,
+				      void *ctx, u32 desired_ctl1,
+				      bool supports_clkreq, bool ltr_path)
+{
+	u32 pcap = 0, ccap = 0, pctl1 = 0, cctl1 = 0;
+	u32 common_cap, common_en, th_bits;
+	u32 pbase, cbase;
+	int ret;
+
+	if (!supports_clkreq)
+		return -EOPNOTSUPP;
+
+	ret = ops->read_parent(ctx, PCI_L1SS_CAP, &pcap);
+	if (ret)
+		return ret;
+	ret = ops->read_child(ctx, PCI_L1SS_CAP, &ccap);
+	if (ret)
+		return ret;
+
+	if (!(pcap & PCI_L1SS_CAP_L1_PM_SS) || !(ccap & PCI_L1SS_CAP_L1_PM_SS))
+		return -EOPNOTSUPP;
+
+	common_cap = pcap & ccap & PCI_L1SS_CTL1_L1SS_MASK;
+	if (!ltr_path)
+		common_cap &= ~PCI_L1SS_CTL1_ASPM_L1_2;
+
+	common_en = desired_ctl1 & common_cap;
+	th_bits = desired_ctl1 & APPLE_PCIE_L1SS_LTR_TH_MASK;
+
+	ret = ops->read_parent(ctx, PCI_L1SS_CTL1, &pctl1);
+	if (ret)
+		return ret;
+	ret = ops->read_child(ctx, PCI_L1SS_CTL1, &cctl1);
+	if (ret)
+		return ret;
+
+	if ((pctl1 | cctl1) & PCI_L1SS_CTL1_L1_2_MASK) {
+		ret = ops->write_child(ctx, PCI_L1SS_CTL1,
+				       cctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+		if (ret)
+			return ret;
+		ret = ops->write_parent(ctx, PCI_L1SS_CTL1,
+					pctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+		if (ret)
+			return ret;
+		pctl1 &= ~PCI_L1SS_CTL1_L1_2_MASK;
+		cctl1 &= ~PCI_L1SS_CTL1_L1_2_MASK;
+	}
+
+	pbase = (pctl1 & ~(APPLE_PCIE_L1SS_LTR_TH_MASK | PCI_L1SS_CTL1_L1SS_MASK)) |
+		th_bits;
+	cbase = (cctl1 & ~(APPLE_PCIE_L1SS_LTR_TH_MASK | PCI_L1SS_CTL1_L1SS_MASK)) |
+		th_bits;
+
+	ret = ops->write_parent(ctx, PCI_L1SS_CTL1, pbase);
+	if (ret)
+		return ret;
+	ret = ops->write_child(ctx, PCI_L1SS_CTL1, cbase);
+	if (ret)
+		return ret;
+
+	if (common_en) {
+		ret = ops->write_parent(ctx, PCI_L1SS_CTL1, pbase | common_en);
+		if (ret)
+			return ret;
+		ret = ops->write_child(ctx, PCI_L1SS_CTL1, cbase | common_en);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+struct apple_pcie_l1ss_pci_ctx {
+	struct pci_dev *parent;
+	struct pci_dev *child;
+	u32 desired_ctl1;
+	bool supports_clkreq;
+	bool ltr_path;
+};
+
+static int apple_pcie_l1ss_pci_read(struct pci_dev *dev, int reg, u32 *val)
+{
+	int ret;
+
+	ret = pcibios_err_to_errno(pci_read_config_dword(dev, dev->l1ss + reg, val));
+	if (ret)
+		return ret;
+	return PCI_POSSIBLE_ERROR(*val) ? -EIO : 0;
+}
+
+static int apple_pcie_l1ss_pci_write(struct pci_dev *dev, int reg, u32 val)
+{
+	return pcibios_err_to_errno(pci_write_config_dword(dev, dev->l1ss + reg, val));
+}
+
+static int apple_pcie_l1ss_pci_read_parent(void *ctx, int reg, u32 *val)
+{
+	struct apple_pcie_l1ss_pci_ctx *p = ctx;
+
+	return apple_pcie_l1ss_pci_read(p->parent, reg, val);
+}
+
+static int apple_pcie_l1ss_pci_write_parent(void *ctx, int reg, u32 val)
+{
+	struct apple_pcie_l1ss_pci_ctx *p = ctx;
+
+	return apple_pcie_l1ss_pci_write(p->parent, reg, val);
+}
+
+static int apple_pcie_l1ss_pci_read_child(void *ctx, int reg, u32 *val)
+{
+	struct apple_pcie_l1ss_pci_ctx *p = ctx;
+
+	return apple_pcie_l1ss_pci_read(p->child, reg, val);
+}
+
+static int apple_pcie_l1ss_pci_write_child(void *ctx, int reg, u32 val)
+{
+	struct apple_pcie_l1ss_pci_ctx *p = ctx;
+
+	return apple_pcie_l1ss_pci_write(p->child, reg, val);
+}
+
+static const struct apple_pcie_l1ss_ctl_ops apple_pcie_l1ss_pci_ops = {
+	.read_parent	= apple_pcie_l1ss_pci_read_parent,
+	.write_parent	= apple_pcie_l1ss_pci_write_parent,
+	.read_child	= apple_pcie_l1ss_pci_read_child,
+	.write_child	= apple_pcie_l1ss_pci_write_child,
+};
+
+static int apple_pcie_l1ss_apply_hw(void *data)
+{
+	struct apple_pcie_l1ss_pci_ctx *p = data;
+
+	return apple_pcie_l1ss_apply_ctl1(&apple_pcie_l1ss_pci_ops, p,
+					  p->desired_ctl1, p->supports_clkreq,
+					  p->ltr_path);
+}
+
+static void apple_pcie_configure_l1ss_threshold(struct pci_dev *pdev)
+{
+	struct pci_dev *parent;
+	struct apple_pcie_l1ss_pci_ctx ctx;
+	u32 desired_ctl1 = 0;
+	bool dt_present = false;
+	int ret;
+
+	if (pci_is_root_bus(pdev->bus) || pcie_downstream_port(pdev))
+		return;
+	parent = pci_upstream_bridge(pdev);
+	if (!parent || !parent->l1ss || !pdev->l1ss)
+		return;
+
+	if (!device_property_read_u32(&parent->dev, "apple,pci-l1ss-enable",
+				      &desired_ctl1) && desired_ctl1)
+		dt_present = true;
+	else if (READ_ONCE(apple_l1ss_threshold))
+		desired_ctl1 = APPLE_PCIE_L1SS_DEFAULT_CTL1;
+	else
+		return;
+
+	ctx = (struct apple_pcie_l1ss_pci_ctx){
+		.parent = parent,
+		.child = pdev,
+		.desired_ctl1 = desired_ctl1,
+		.supports_clkreq = device_property_present(&parent->dev, "supports-clkreq") ||
+				   device_property_present(&pdev->dev, "supports-clkreq"),
+		.ltr_path = pdev->ltr_path,
+	};
+
+	if (!ctx.supports_clkreq)
+		return;
+
+	ret = pcie_aspm_l1ss_hw_exec(pdev, true, apple_pcie_l1ss_apply_hw, &ctx);
+	if (!ret)
+		pci_info(pdev, "L1SS CTL1 programmed to %#010x (%s)\n",
+			 desired_ctl1, dt_present ? "dt" : "apple_l1ss_threshold");
+}
 
 static int apple_pcie_configure_default_ltr(struct pci_dev *pdev, void *data)
 {
-	u32 ltr_reg;
+	struct pci_dev *rp;
+	u32 ltr_reg, dt_ltr = 0, new_ltr;
 	int pos;
 
 	if (!pdev->ltr_path)
@@ -4565,14 +4857,19 @@ static int apple_pcie_configure_default_ltr(struct pci_dev *pdev, void *data)
 	if (pci_read_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, &ltr_reg) !=
 	    PCIBIOS_SUCCESSFUL)
 		return 0;
-	if (ltr_reg & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK |
-		       PCI_LTR_NOSNOOP_VALUE | PCI_LTR_NOSNOOP_SCALE))
-		return 0;
 
-	ltr_reg = ((u32)APPLE_PCIE_DEFAULT_LTR << 16) | APPLE_PCIE_DEFAULT_LTR;
-	pci_write_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, ltr_reg);
-	pci_info(pdev, "default LTR max snoop/no-snoop set to 3.146 ms (%#010x)\n",
-		 ltr_reg);
+	rp = pcie_find_root_port(pdev);
+	if (rp)
+		device_property_read_u32(&rp->dev, "apple,pci-max-latency", &dt_ltr);
+
+	if (!apple_pcie_compute_default_ltr(ltr_reg, dt_ltr, &new_ltr)) {
+		apple_pcie_configure_l1ss_threshold(pdev);
+		return 0;
+	}
+
+	pci_write_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, new_ltr);
+	pci_info(pdev, "default LTR max snoop/no-snoop set to %#010x\n", new_ltr);
+	apple_pcie_configure_l1ss_threshold(pdev);
 	return 0;
 }
 
@@ -6254,7 +6551,13 @@ static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port)
 	/* The clock gating the port had before the sleep. */
 	val = apple_pcie_port_readl(port, PORT_APPCLK) & ~PORT_APPCLK_CGDIS;
 	apple_pcie_port_writel(port, val | (port->saved_appclk & PORT_APPCLK_CGDIS), PORT_APPCLK);
-	rmw_set(PHY_LANE_CFG_REFCLKCGEN, lane);
+	if (port->no_refclk_gating)
+		rmw_clear(PHY_LANE_CFG_REFCLKCGEN, lane);
+	else
+		rmw_set(PHY_LANE_CFG_REFCLKCGEN, lane);
+	if (READ_ONCE(gen4_cg_tunables))
+		apple_pcie_port_apply_gen4_cg_tunables(&apple_pcie_cg_hw_ops,
+						       port, port->pcie->hw);
 	return readl_poll_timeout(port->base + PORT_LINKSTS, val, !(val & PORT_LINKSTS_BUSY),
 				  100, NEO_RC_POLL_US);
 }
