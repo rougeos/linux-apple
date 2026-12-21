@@ -210,6 +210,7 @@ struct atcphy_hw {
 	bool idle_power_off;
 	bool no_ss_device;
 	bool tunnel_t8132_sources;
+	bool has_s2r_hw_fsm;
 };
 
 enum atcphy_t8132_bank {
@@ -235,6 +236,26 @@ enum atcphy_t8132_cio_tunable {
 	T8132_CIO_LANE1_EQA,
 	T8132_CIO_POST,
 	T8132_CIO_NR,
+};
+
+#define ATCPHY_S2R_USB3_LANE_REGS 20
+
+struct atcphy_s2r_state {
+	bool cio_valid;
+	enum atcphy_mode cio_mode;
+	bool cio_swap;
+	u32 cio_spare0;
+	u32 cio_xbar;
+	u32 cio_mode_reg;
+
+	bool usb3_valid;
+	u8 usb3_lane_mask;
+	enum atcphy_mode usb3_mode;
+	bool usb3_swap;
+	u32 usb3_spare0;
+	u32 usb3_lanes[2][ATCPHY_S2R_USB3_LANE_REGS];
+
+	bool usb2_in_s2r;
 };
 
 struct atcphy_cio_sleep {
@@ -419,6 +440,7 @@ struct apple_atcphy {
 	/* T8132: the board wires this port for DisplayPort alt mode */
 	bool t8132_dp_alt;
 	struct atcphy_cio_sleep cio_sleep;
+	struct atcphy_s2r_state s2r;
 	/*
 	 * Its router's owner takes the CIO sleep for the suspend-to-idle being entered, as for
 	 * a deep sleep: see apple_atcphy_cio_sleep_plan().
