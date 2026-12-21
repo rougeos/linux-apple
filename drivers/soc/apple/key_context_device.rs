@@ -501,6 +501,8 @@ impl PasswordAuthOps for Arc<Context> {
         request: &Self::Request,
     ) -> Result {
         let made = (|| {
+            let uid = self.bag.ok_or(EOPNOTSUPP)?;
+            self.sep.persistent_attempts_check(uid)?;
             // Before the password goes to the enclave: a lock after this
             // drops the Touch ID preparation made below.
             let gen = self.sep.userbag_generation(bag);
@@ -511,8 +513,10 @@ impl PasswordAuthOps for Arc<Context> {
             // Dropped on refusal: the credential deletes its context.
             let credential = crate::key_context::Credential::new(self.sep.clone(), handle);
             if verify != 0 {
+                self.sep.persistent_attempts_record_failure(uid, None);
                 return Err(EACCES);
             }
+            self.sep.persistent_attempts_record_success(uid);
             // The password also renews this user's Touch ID, as a bag
             // unlock does.
             self.sep.userbag_refresh_touch_13(bag, pw, gen);

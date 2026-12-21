@@ -1011,6 +1011,462 @@ impl AccountGates {
     }
 }
 
+/// Host-state store key for persistent failed password/PIN attempt records
+/// (`FEATURE_PERSISTENT_ATTEMPTS`). Uses `kind = 0xf5` (accepted by
+/// shipped and current host stores) with a dedicated UUID namespace so it
+/// never collides with the root SBIO lockout snapshot or FileVault re-arm
+/// records.
+pub(crate) const ATTEMPTS_STORE_KEY: crate::store::Key = crate::store::Key {
+    kind: 0xf5,
+    uuid: *b"AURORA-SEP-ATT01",
+};
+
+const ATTEMPTS_MAGIC: [u8; 8] = *b"AURATT01";
+const ATTEMPTS_VERSION: u32 = 1;
+const ATTEMPTS_HEADER_LEN: usize = 24;
+const ATTEMPTS_ENTRY_LEN: usize = 20;
+pub(crate) const MAX_ATTEMPT_ACCOUNTS: usize = 64;
+pub(crate) const DEFAULT_PASSWORD_ATTEMPT_LIMIT: u32 = 5;
+pub(crate) const MAX_PASSWORD_ATTEMPT_LIMIT: u32 = 100;
+
+/// Returns whether persistent password/PIN failed-attempt accounting may
+/// write durably to the host/xART-backed store.
+///
+/// Respects `xart_guard=1` / `xart_guard=2` and `keystore_only=1`: when
+/// either guard is active, failed-attempt tracking stays strictly in-memory
+/// and performs zero persistent writes.
+pub(crate) const fn persistent_attempts_writable(
+    per_user_keybags: bool,
+    keystore_only: bool,
+    xart_guard_level: Option<u8>,
+    xart_writable: bool,
+    host_store_available: bool,
+) -> bool {
+    per_user_keybags
+        && !keystore_only
+        && xart_guard_level.is_none()
+        && xart_writable
+        && host_store_available
+}
+
+/// Per-account persistent password/PIN retry-counter record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptEntry {
+    pub(crate) uid: u32,
+    pub(crate) failed_attempts: u32,
+    pub(crate) attempt_limit: u32,
+    pub(crate) total_failures: u64,
+}
+
+/// Result of recording a failed password/PIN attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptStatus {
+    pub(crate) failed_attempts: u32,
+    pub(crate) attempt_limit: u32,
+    pub(crate) total_failures: u64,
+    pub(crate) locked_out: bool,
+    pub(crate) persisted: bool,
+}
+
+/// Persistent failed password/PIN attempt accounting across restarts/reloads.
+///
+/// Tracks per-UID consecutive failures against an attempt limit plus a
+/// strictly monotonic lifetime failure count and revision generation.
+/// Persists to the crash-safe copy-on-write [`crate::store::Store`] when
+/// permitted, and fails closed if a stored record is damaged or a required
+/// durable write fails.
+pub(crate) struct PersistentAttempts {
+    entries: KVec<AttemptEntry>,
+    generation: u64,
+    corrupt: bool,
+}
+
+impl PersistentAttempts {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: KVec::new(),
+            generation: 0,
+            corrupt: false,
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn is_corrupt(&self) -> bool {
+        self.corrupt
+    }
+
+    fn entry_for(&self, uid: u32) -> Option<&AttemptEntry> {
+        self.entries.iter().find(|e| e.uid == uid)
+    }
+
+    pub(crate) fn failed_attempts(&self, uid: u32) -> u32 {
+        self.entry_for(uid).map_or(0, |e| e.failed_attempts)
+    }
+
+    pub(crate) fn total_failures(&self, uid: u32) -> u64 {
+        self.entry_for(uid).map_or(0, |e| e.total_failures)
+    }
+
+    pub(crate) fn attempt_limit(&self, uid: u32) -> u32 {
+        self.entry_for(uid)
+            .map_or(DEFAULT_PASSWORD_ATTEMPT_LIMIT, |e| e.attempt_limit)
+    }
+
+    pub(crate) fn is_locked_out(&self, uid: u32) -> bool {
+        if self.corrupt {
+            return true;
+        }
+        self.entry_for(uid)
+            .is_some_and(|e| e.failed_attempts >= e.attempt_limit)
+    }
+
+    /// Admission check before invoking the enclave with a user password.
+    /// Fails closed with `EKEYREJECTED` once the retry limit is reached or
+    /// when durable state is corrupt.
+    pub(crate) fn admit(&self, uid: u32) -> Result<()> {
+        if uid < MIN_UID {
+            return Err(EINVAL);
+        }
+        if self.is_locked_out(uid) {
+            return Err(EKEYREJECTED);
+        }
+        Ok(())
+    }
+
+    fn sanitize_limit(limit: u32) -> u32 {
+        if limit == 0 {
+            DEFAULT_PASSWORD_ATTEMPT_LIMIT
+        } else {
+            limit.min(MAX_PASSWORD_ATTEMPT_LIMIT)
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn encode(&self) -> Result<KVec<u8>> {
+        if self.entries.len() > MAX_ATTEMPT_ACCOUNTS {
+            return Err(ENOSPC);
+        }
+        let total_len = ATTEMPTS_HEADER_LEN + self.entries.len() * ATTEMPTS_ENTRY_LEN;
+        let mut out = KVec::with_capacity(total_len, GFP_KERNEL)?;
+        out.resize(total_len, 0, GFP_KERNEL)?;
+        out[0..8].copy_from_slice(&ATTEMPTS_MAGIC);
+        out[8..12].copy_from_slice(&ATTEMPTS_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        out[20..22].copy_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        for (idx, e) in self.entries.iter().enumerate() {
+            let off = ATTEMPTS_HEADER_LEN + idx * ATTEMPTS_ENTRY_LEN;
+            out[off..off + 4].copy_from_slice(&e.uid.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&e.failed_attempts.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&e.attempt_limit.to_le_bytes());
+            out[off + 12..off + 20].copy_from_slice(&e.total_failures.to_le_bytes());
+        }
+        // Compute CRC-16-CCITT-FALSE over header bytes [0..22] and entry payload [24..].
+        let mut crc_input = KVec::with_capacity(total_len - 2, GFP_KERNEL)?;
+        crc_input.extend_from_slice(&out[0..22], GFP_KERNEL)?;
+        crc_input.extend_from_slice(&out[ATTEMPTS_HEADER_LEN..], GFP_KERNEL)?;
+        let crc = crate::store::crc16_ccitt_false(&crc_input);
+        out[22..24].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < ATTEMPTS_HEADER_LEN {
+            return Err(EIO);
+        }
+        if bytes[0..8] != ATTEMPTS_MAGIC {
+            return Err(EIO);
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != ATTEMPTS_VERSION {
+            return Err(EIO);
+        }
+        let generation = u64::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+        ]);
+        let count = usize::from(u16::from_le_bytes([bytes[20], bytes[21]]));
+        if count > MAX_ATTEMPT_ACCOUNTS {
+            return Err(EIO);
+        }
+        let expected_len = ATTEMPTS_HEADER_LEN + count * ATTEMPTS_ENTRY_LEN;
+        if bytes.len() != expected_len {
+            return Err(EIO);
+        }
+        let stored_crc = u16::from_le_bytes([bytes[22], bytes[23]]);
+        let mut crc_input = KVec::with_capacity(expected_len - 2, GFP_KERNEL)?;
+        crc_input.extend_from_slice(&bytes[0..22], GFP_KERNEL)?;
+        crc_input.extend_from_slice(&bytes[ATTEMPTS_HEADER_LEN..], GFP_KERNEL)?;
+        if crate::store::crc16_ccitt_false(&crc_input) != stored_crc {
+            return Err(EIO);
+        }
+
+        let mut entries = KVec::with_capacity(count, GFP_KERNEL)?;
+        for idx in 0..count {
+            let off = ATTEMPTS_HEADER_LEN + idx * ATTEMPTS_ENTRY_LEN;
+            let uid = u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]);
+            let failed_attempts = u32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            let attempt_limit = u32::from_le_bytes([
+                bytes[off + 8],
+                bytes[off + 9],
+                bytes[off + 10],
+                bytes[off + 11],
+            ]);
+            let total_failures = u64::from_le_bytes([
+                bytes[off + 12],
+                bytes[off + 13],
+                bytes[off + 14],
+                bytes[off + 15],
+                bytes[off + 16],
+                bytes[off + 17],
+                bytes[off + 18],
+                bytes[off + 19],
+            ]);
+            if uid < MIN_UID
+                || attempt_limit == 0
+                || attempt_limit > MAX_PASSWORD_ATTEMPT_LIMIT
+                || total_failures < u64::from(failed_attempts)
+                || entries.iter().any(|e: &AttemptEntry| e.uid == uid)
+            {
+                return Err(EIO);
+            }
+            entries.push(
+                AttemptEntry {
+                    uid,
+                    failed_attempts,
+                    attempt_limit,
+                    total_failures,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+
+        Ok(Self {
+            entries,
+            generation,
+            corrupt: false,
+        })
+    }
+
+    /// Loads persistent failed-attempt state from `store`, failing closed on
+    /// corruption or I/O error so a damaged record never clears a lockout.
+    #[inline(never)]
+    pub(crate) fn load_from_store<S: crate::store::StoreSource>(
+        store: &mut crate::store::Store<S>,
+    ) -> Self {
+        match store.read(&ATTEMPTS_STORE_KEY) {
+            Ok(None) => Self::new(),
+            Ok(Some(raw)) => match Self::decode(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    pr_warn_ratelimited!(
+                        "userbag: persistent failed-attempt record failed validation; failing closed\n"
+                    );
+                    Self {
+                        entries: KVec::new(),
+                        generation: 0,
+                        corrupt: true,
+                    }
+                }
+            },
+            Err(_) => {
+                pr_warn_ratelimited!(
+                    "userbag: could not read persistent failed-attempt record; failing closed\n"
+                );
+                Self {
+                    entries: KVec::new(),
+                    generation: 0,
+                    corrupt: true,
+                }
+            }
+        }
+    }
+
+    fn find_or_insert(&mut self, uid: u32, limit: Option<u32>) -> Result<usize> {
+        if let Some(idx) = self.entries.iter().position(|e| e.uid == uid) {
+            if let Some(lim) = limit {
+                self.entries[idx].attempt_limit = Self::sanitize_limit(lim);
+            }
+            return Ok(idx);
+        }
+        if self.entries.len() >= MAX_ATTEMPT_ACCOUNTS {
+            self.corrupt = true;
+            return Err(ENOSPC);
+        }
+        let lim = limit.map_or(DEFAULT_PASSWORD_ATTEMPT_LIMIT, Self::sanitize_limit);
+        if let Err(e) = self.entries.push(
+            AttemptEntry {
+                uid,
+                failed_attempts: 0,
+                attempt_limit: lim,
+                total_failures: 0,
+            },
+            GFP_KERNEL,
+        ) {
+            self.corrupt = true;
+            return Err(e.into());
+        }
+        Ok(self.entries.len() - 1)
+    }
+
+    fn flush_to_store<S: crate::store::StoreSource>(
+        &mut self,
+        persist: Option<&mut crate::store::Store<S>>,
+    ) -> Result<bool> {
+        let Some(store) = persist else {
+            return Ok(false);
+        };
+        let encoded = match self.encode() {
+            Ok(v) => v,
+            Err(e) => {
+                self.corrupt = true;
+                return Err(e);
+            }
+        };
+        if let Err(e) = store.write(&ATTEMPTS_STORE_KEY, &encoded) {
+            self.corrupt = true;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Records a failed password/PIN attempt for `uid`, monotonically
+    /// advancing both consecutive and lifetime failure counters and persisting
+    /// when `persist` is `Some`.
+    #[inline(never)]
+    pub(crate) fn record_failure<S: crate::store::StoreSource>(
+        &mut self,
+        uid: u32,
+        limit: Option<u32>,
+        persist: Option<&mut crate::store::Store<S>>,
+    ) -> Result<AttemptStatus> {
+        if uid < MIN_UID {
+            return Err(EINVAL);
+        }
+        if self.corrupt {
+            return Err(EKEYREJECTED);
+        }
+        let idx = self.find_or_insert(uid, limit)?;
+        self.entries[idx].failed_attempts = self.entries[idx].failed_attempts.saturating_add(1);
+        self.entries[idx].total_failures = self.entries[idx].total_failures.saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
+        let entry = self.entries[idx];
+        let persisted = self.flush_to_store(persist)?;
+        Ok(AttemptStatus {
+            failed_attempts: entry.failed_attempts,
+            attempt_limit: entry.attempt_limit,
+            total_failures: entry.total_failures,
+            locked_out: entry.failed_attempts >= entry.attempt_limit,
+            persisted,
+        })
+    }
+
+    /// Records a verified password/PIN for `uid`: clears consecutive failed
+    /// attempts while preserving the monotonic `total_failures` counter.
+    #[inline(never)]
+    pub(crate) fn record_success<S: crate::store::StoreSource>(
+        &mut self,
+        uid: u32,
+        persist: Option<&mut crate::store::Store<S>>,
+    ) -> Result<bool> {
+        if uid < MIN_UID {
+            return Err(EINVAL);
+        }
+        if self.corrupt {
+            return Err(EKEYREJECTED);
+        }
+        let Some(idx) = self.entries.iter().position(|e| e.uid == uid) else {
+            return Ok(false);
+        };
+        if self.entries[idx].failed_attempts == 0 {
+            return Ok(false);
+        }
+        self.entries[idx].failed_attempts = 0;
+        self.generation = self.generation.saturating_add(1);
+        self.flush_to_store(persist)
+    }
+
+    /// Merges the enclave's live failed-attempt count monotonically so
+    /// reloading a wrapped bag after reboot (whose enclave counter starts at
+    /// 0) never lowers the persistent counter.
+    #[inline(never)]
+    pub(crate) fn merge_enclave_state<S: crate::store::StoreSource>(
+        &mut self,
+        uid: u32,
+        enclave_failed: u32,
+        enclave_limit: u32,
+        persist: Option<&mut crate::store::Store<S>>,
+    ) -> Result<u32> {
+        if uid < MIN_UID {
+            return Err(EINVAL);
+        }
+        if self.corrupt {
+            return Err(EKEYREJECTED);
+        }
+        let san_limit = if enclave_limit > 0 {
+            Some(Self::sanitize_limit(enclave_limit))
+        } else {
+            None
+        };
+        if enclave_failed == 0 && self.entry_for(uid).is_none() {
+            return Ok(0);
+        }
+        let idx = self.find_or_insert(uid, san_limit)?;
+        let prev = self.entries[idx];
+        let mut changed = false;
+        if enclave_failed > self.entries[idx].failed_attempts {
+            let delta = u64::from(enclave_failed - self.entries[idx].failed_attempts);
+            self.entries[idx].failed_attempts = enclave_failed;
+            self.entries[idx].total_failures = self.entries[idx].total_failures.saturating_add(delta);
+            changed = true;
+        }
+        if let Some(lim) = san_limit {
+            if self.entries[idx].attempt_limit != lim {
+                self.entries[idx].attempt_limit = lim;
+                changed = true;
+            }
+        }
+        let effective = self.entries[idx].failed_attempts;
+        if changed || self.entries[idx] != prev {
+            self.generation = self.generation.saturating_add(1);
+            let _ = self.flush_to_store(persist)?;
+        }
+        Ok(effective)
+    }
+
+    /// Administrative recovery reset for `uid`: resets consecutive failure
+    /// count while preserving monotonic `total_failures` and `generation`.
+    #[inline(never)]
+    pub(crate) fn admin_reset<S: crate::store::StoreSource>(
+        &mut self,
+        uid: u32,
+        persist: Option<&mut crate::store::Store<S>>,
+    ) -> Result<bool> {
+        if uid < MIN_UID {
+            return Err(EINVAL);
+        }
+        self.corrupt = false;
+        if let Some(idx) = self.entries.iter().position(|e| e.uid == uid) {
+            self.entries[idx].failed_attempts = 0;
+            self.generation = self.generation.saturating_add(1);
+            return self.flush_to_store(persist);
+        }
+        Ok(false)
+    }
+}
+
 /// Host-side copy of the macOS rules for one user's bag. Times are
 /// CLOCK_BOOTTIME seconds, so time asleep counts, as it does on macOS.
 ///
@@ -1585,6 +2041,111 @@ impl crate::SepData {
         matches!(self.profile.key_store, crate::profile::KeyStore::Sepos13 { .. })
     }
 
+    /// Effective `xart_guard` level for this platform + module parameter.
+    fn effective_xart_guard_level(&self) -> Option<u8> {
+        crate::xart_guard::level(
+            crate::module_parameters::xart_guard.value(),
+            self.profile.xart_guard,
+        )
+    }
+
+    /// Whether durable persistent failed-attempt accounting is enabled
+    /// and allowed to write. Respects `xart_guard=1`/`2` and `keystore_only=1`.
+    pub(crate) fn persistent_attempts_enabled(&self) -> bool {
+        let host_avail = self.host_store.lock().is_some();
+        persistent_attempts_writable(
+            self.profile.per_user_keybags(),
+            self.keystore_only.load(kernel::sync::atomic::Relaxed),
+            self.effective_xart_guard_level(),
+            self.xart_writable(),
+            host_avail,
+        )
+    }
+
+    /// Checks whether `uid` is permitted to attempt password/PIN verification.
+    pub(crate) fn persistent_attempts_check(&self, uid: u32) -> Result<()> {
+        self.persistent_attempts.lock().admit(uid)
+    }
+
+    /// Records a failed password/PIN verification for `uid`. Persists to the
+    /// host store only when `persistent_attempts_enabled()` is true (never
+    /// under `xart_guard=1` or `keystore_only=1`).
+    #[inline(never)]
+    pub(crate) fn persistent_attempts_record_failure(&self, uid: u32, limit: Option<u32>) {
+        let persist_allowed = self.persistent_attempts_enabled();
+        let mut attempts = self.persistent_attempts.lock();
+        let res = if persist_allowed {
+            let mut host = self.host_store.lock();
+            let store: &mut Option<crate::store::Store> = &mut host;
+            attempts.record_failure(uid, limit, store.as_mut())
+        } else {
+            attempts.record_failure::<crate::store::HostFile>(uid, limit, None)
+        };
+        match res {
+            Ok(st) if st.locked_out => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "userbag: uid {} reached password retry limit ({}/{}, persisted={})\n",
+                    uid,
+                    st.failed_attempts,
+                    st.attempt_limit,
+                    st.persisted
+                );
+            }
+            Err(e) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "userbag: failed to record persistent password attempt for uid {} ({:?})\n",
+                    uid,
+                    e
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Records a verified password/PIN for `uid`, resetting consecutive failed
+    /// attempts while preserving monotonic lifetime counts.
+    #[inline(never)]
+    pub(crate) fn persistent_attempts_record_success(&self, uid: u32) {
+        let persist_allowed = self.persistent_attempts_enabled();
+        let mut attempts = self.persistent_attempts.lock();
+        let res = if persist_allowed {
+            let mut host = self.host_store.lock();
+            let store: &mut Option<crate::store::Store> = &mut host;
+            attempts.record_success(uid, store.as_mut())
+        } else {
+            attempts.record_success::<crate::store::HostFile>(uid, None)
+        };
+        if let Err(e) = res {
+            dev_warn_ratelimited!(
+                self.dev,
+                "userbag: failed to clear persistent password attempts for uid {} ({:?})\n",
+                uid,
+                e
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn persistent_attempts_merge_enclave(&self, uid: u32, enclave_failed: u32, enclave_limit: u32) -> u32 {
+        let persist_allowed = self.persistent_attempts_enabled();
+        let mut attempts = self.persistent_attempts.lock();
+        let res = if persist_allowed {
+            let mut host = self.host_store.lock();
+            let store: &mut Option<crate::store::Store> = &mut host;
+            attempts.merge_enclave_state(uid, enclave_failed, enclave_limit, store.as_mut())
+        } else {
+            attempts.merge_enclave_state::<crate::store::HostFile>(
+                uid,
+                enclave_failed,
+                enclave_limit,
+                None,
+            )
+        };
+        res.unwrap_or_else(|_| attempts.failed_attempts(uid).max(enclave_failed))
+    }
+
     /// Variant 5 unloads a bag once it is designated and addresses it by its
     /// designation from then on. Its entry in `user_bags` holds only the
     /// user's Touch ID preparation and catacomb state; nothing unloads it.
@@ -1651,22 +2212,57 @@ impl crate::SepData {
         user: crate::sks::DesignateUser,
         secret: &[u8],
     ) -> Result<()> {
+        let uid = u32::try_from(-user.special_handle().value())
+            .ok()
+            .and_then(|id| id.checked_sub(USER_BAG_BASE));
+        if let Some(uid) = uid {
+            self.persistent_attempts_check(uid)?;
+        }
         // Taken before the store is asked: a lock that runs after this
         // unlock moves it on, and the preparation below is then dropped.
         let gen = self.user_bags.lock().generation(user.special_handle().value());
         if !self.userbag_sepos13() {
-            self.userbag_transition(user, TransitionState::Unlocked, 0, secret)?;
+            if let Err(e) = self.userbag_transition(user, TransitionState::Unlocked, 0, secret) {
+                if let Some(uid) = uid {
+                    if e == EACCES {
+                        self.persistent_attempts_record_failure(uid, None);
+                    }
+                }
+                return Err(e);
+            }
+            if let Some(uid) = uid {
+                self.persistent_attempts_record_success(uid);
+            }
             self.userbag_refresh_touch_13(user, secret, gen);
             return Ok(());
         }
         {
             let mut bags = self.user_bags.lock();
             let bag = bags.get(user.special_handle().value()).ok_or(ENOENT)?;
-            self.userbag_loaded_lock_state_13(bag, TransitionState::Unlocked, secret)?;
-            self.userbag_transition(user, TransitionState::Unlocked, 0, secret)?;
+            if let Err(e) = self.userbag_loaded_lock_state_13(bag, TransitionState::Unlocked, secret) {
+                drop(bags);
+                if let Some(uid) = uid {
+                    if e == EACCES {
+                        self.persistent_attempts_record_failure(uid, None);
+                    }
+                }
+                return Err(e);
+            }
+            if let Err(e) = self.userbag_transition(user, TransitionState::Unlocked, 0, secret) {
+                drop(bags);
+                if let Some(uid) = uid {
+                    if e == EACCES {
+                        self.persistent_attempts_record_failure(uid, None);
+                    }
+                }
+                return Err(e);
+            }
             // The store has the bag unlocked again: a hold from a lock it
             // never confirmed ends.
             bags.release_hold(user.special_handle().value());
+        }
+        if let Some(uid) = uid {
+            self.persistent_attempts_record_success(uid);
         }
         // The password is accepted; Touch ID for this user is a bonus that
         // never fails the unlock.
@@ -2532,9 +3128,14 @@ impl crate::SepData {
                     return Err(EPROTO);
                 }
                 let held_locked = self.user_bags.lock().held_locked(user.special_handle().value());
+                let effective_failed = self.persistent_attempts_merge_enclave(
+                    reply.uid,
+                    state.failed_attempts,
+                    state.attempt_limit,
+                );
                 reply.bag_state = reported_bag_state(state.lock_phase, held_locked);
                 reply.biometry = 0;
-                reply.failed_matches = state.failed_attempts;
+                reply.failed_matches = effective_failed;
                 reply.since_password_s = u64::MAX;
                 reply.since_unlock_s = u64::MAX;
                 reply.enclave_lock_state = state.state_word;
@@ -3369,5 +3970,159 @@ mod tests {
         assert_ne!(IOC_FDE_SEAL, IOC_FDE_UNSEAL);
         // The largest sealed secret fits: point || ciphertext || tag.
         assert!(65 + FDE_SECRET_MAX + 16 <= FDE_SEALED_MAX);
+    }
+
+    struct MemAttemptStore {
+        bytes: core::cell::RefCell<VVec<u8>>,
+        writes: core::cell::Cell<usize>,
+    }
+
+    impl MemAttemptStore {
+        fn new() -> Self {
+            Self {
+                bytes: core::cell::RefCell::new(VVec::new()),
+                writes: core::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl crate::store::StoreIo for &MemAttemptStore {
+        fn size(&self) -> Result<u64> {
+            Ok(self.bytes.borrow().len() as u64)
+        }
+
+        fn read_exact(&self, off: u64, buf: &mut [u8]) -> Result {
+            let bytes = self.bytes.borrow();
+            let start = off as usize;
+            buf.copy_from_slice(bytes.get(start..start + buf.len()).ok_or(EIO)?);
+            Ok(())
+        }
+
+        fn write_all(&self, off: u64, buf: &[u8]) -> Result {
+            self.writes.set(self.writes.get() + 1);
+            let start = off as usize;
+            let mut bytes = self.bytes.borrow_mut();
+            if bytes.len() < start + buf.len() {
+                bytes.resize(start + buf.len(), 0, GFP_KERNEL)?;
+            }
+            bytes[start..start + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sync(&self) -> Result {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persistent_attempts_survive_simulated_reboot_and_enforce_lockout() -> Result {
+        let backing = MemAttemptStore::new();
+        {
+            let mut store = crate::store::Store::from_file(&backing, true)?;
+            let mut tracker = PersistentAttempts::load_from_store(&mut store);
+            assert_eq!(tracker.generation(), 0);
+            assert!(tracker.admit(1000).is_ok());
+
+            // Three failed password attempts before reboot (limit = 5).
+            for expected in 1..=3u32 {
+                let st = tracker.record_failure(1000, Some(5), Some(&mut store))?;
+                assert_eq!(st.failed_attempts, expected);
+                assert_eq!(st.total_failures, u64::from(expected));
+                assert!(!st.locked_out);
+                assert!(st.persisted);
+            }
+            assert_eq!(tracker.generation(), 3);
+        }
+
+        // Simulated reboot / module reload: reopen host store and reload tracker.
+        {
+            let mut store = crate::store::Store::from_file(&backing, false)?;
+            let mut reloaded = PersistentAttempts::load_from_store(&mut store);
+            assert!(!reloaded.is_corrupt());
+            assert_eq!(reloaded.generation(), 3);
+            assert_eq!(reloaded.failed_attempts(1000), 3);
+            assert_eq!(reloaded.total_failures(1000), 3);
+            assert!(reloaded.admit(1000).is_ok());
+
+            // Enclave starts at 0 after wrapped bag reload; monotonic merge must NOT lower count!
+            let merged = reloaded.merge_enclave_state(1000, 0, 5, Some(&mut store))?;
+            assert_eq!(merged, 3);
+
+            // Attempt 4 still allowed; attempt 5 hits lockout threshold.
+            let st4 = reloaded.record_failure(1000, None, Some(&mut store))?;
+            assert_eq!(st4.failed_attempts, 4);
+            assert!(!st4.locked_out);
+            let st5 = reloaded.record_failure(1000, None, Some(&mut store))?;
+            assert_eq!(st5.failed_attempts, 5);
+            assert_eq!(st5.total_failures, 5);
+            assert!(st5.locked_out);
+            assert!(st5.persisted);
+            assert_eq!(reloaded.admit(1000), Err(EKEYREJECTED));
+        }
+
+        // Second simulated reboot: lockout MUST remain active!
+        {
+            let mut store = crate::store::Store::from_file(&backing, false)?;
+            let mut reloaded2 = PersistentAttempts::load_from_store(&mut store);
+            assert!(reloaded2.is_locked_out(1000));
+            assert_eq!(reloaded2.admit(1000), Err(EKEYREJECTED));
+            assert_eq!(reloaded2.failed_attempts(1000), 5);
+            assert_eq!(reloaded2.total_failures(1000), 5);
+            // Unrelated UID 1001 is unaffected.
+            assert!(reloaded2.admit(1001).is_ok());
+
+            // Admin recovery clears lockout but preserves monotonic total_failures!
+            assert!(reloaded2.admin_reset(1000, Some(&mut store))?);
+            assert!(reloaded2.admit(1000).is_ok());
+            assert_eq!(reloaded2.failed_attempts(1000), 0);
+            assert_eq!(reloaded2.total_failures(1000), 5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_attempts_respects_xart_guard_keystore_only_and_corrupt_fail_closed() -> Result {
+        // Persistence eligibility matrix:
+        // - M1 Sepos13 (xart_guard=None, !keystore_only, xart_writable, host_store) -> writable.
+        assert!(persistent_attempts_writable(true, false, None, true, true));
+        // - xart_guard=1 or xart_guard=2 -> strictly read-only / in-memory-only!
+        assert!(!persistent_attempts_writable(true, false, Some(1), true, true));
+        assert!(!persistent_attempts_writable(true, false, Some(2), true, true));
+        // - keystore_only=1 (initrd) -> strictly read-only / in-memory-only!
+        assert!(!persistent_attempts_writable(true, true, None, true, true));
+        // - xART read-only or host store absent or no per-user bags -> disabled.
+        assert!(!persistent_attempts_writable(true, false, None, false, true));
+        assert!(!persistent_attempts_writable(true, false, None, true, false));
+        assert!(!persistent_attempts_writable(false, false, None, true, true));
+
+        // INFO feature bit gating keeps UAPI v4 compatible.
+        let i_off = crate::key::info_for_policy(true, false);
+        assert_eq!(i_off.features & crate::key::FEATURE_PERSISTENT_ATTEMPTS, 0);
+        let i_on = crate::key::info_for_policy(true, true);
+        assert_ne!(i_on.features & crate::key::FEATURE_PERSISTENT_ATTEMPTS, 0);
+        assert_ne!(i_on.features & crate::key::FEATURE_PASSWORD, 0);
+        let i_nobag = crate::key::info_for_policy(false, true);
+        assert_eq!(i_nobag.features & crate::key::FEATURE_PERSISTENT_ATTEMPTS, 0);
+
+        // In-memory-only mode (simulating xart_guard=1 / keystore_only=1):
+        // performs zero store writes while still enforcing in-memory lockout.
+        let backing = MemAttemptStore::new();
+        let mut store = crate::store::Store::from_file(&backing, true)?;
+        let writes_before = backing.writes.get();
+        let mut guard_tracker = PersistentAttempts::load_from_store(&mut store);
+        for _ in 0..3 {
+            let st = guard_tracker.record_failure::<&MemAttemptStore>(1000, Some(3), None)?;
+            assert!(!st.persisted);
+        }
+        assert_eq!(backing.writes.get(), writes_before);
+        assert_eq!(guard_tracker.admit(1000), Err(EKEYREJECTED));
+
+        // Corrupt on-disk record MUST fail closed rather than clearing lockout!
+        store.write(&ATTEMPTS_STORE_KEY, b"AURATT01\x01\x00\x00\x00corrupt-bad-crc")?;
+        let corrupt = PersistentAttempts::load_from_store(&mut store);
+        assert!(corrupt.is_corrupt());
+        assert_eq!(corrupt.admit(1000), Err(EKEYREJECTED));
+        assert_eq!(corrupt.admit(1001), Err(EKEYREJECTED));
+        Ok(())
     }
 }

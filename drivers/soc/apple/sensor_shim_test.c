@@ -9,9 +9,13 @@ struct sep_fake_hw {
 	/* 's' for a send, '0' and '1' for power writes, in order. */
 	char calls[8];
 	unsigned int ncalls;
-	u8 sent[16];
+	u8 sent[64];
 	size_t sent_len;
+	u8 first_sent[64];
+	size_t first_sent_len;
+	unsigned int send_count;
 	int send_rc;
+	int fail_send_at;
 	int power_rc;
 };
 
@@ -29,10 +33,17 @@ static void sep_fake_note(struct sep_fake_hw *f, char call)
 static int sep_fake_send(const void *tx, size_t len)
 {
 	struct sep_fake_hw *f = sep_fake();
+	unsigned int idx = f->send_count++;
 
 	sep_fake_note(f, 's');
+	if (idx == 0) {
+		f->first_sent_len = min(len, sizeof(f->first_sent));
+		memcpy(f->first_sent, tx, f->first_sent_len);
+	}
 	f->sent_len = min(len, sizeof(f->sent));
 	memcpy(f->sent, tx, f->sent_len);
+	if (f->fail_send_at && (int)(idx + 1) == f->fail_send_at)
+		return f->send_rc ?: -EIO;
 	return f->send_rc;
 }
 
@@ -293,6 +304,72 @@ static void sep_sensor_probe_busy_drops_rejected_lifetime(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, sep_lock_sensor());
 }
 
+/* Opt-in wake_on_touch arms the sensor across sleep and handles wake. */
+static void sep_sensor_wake_on_touch_arms_on_sleep_and_captures_on_wake(struct kunit *test)
+{
+	struct sep_fake_hw *f = test->priv;
+	struct sep_sensor_lifetime sensor = { .powered = true };
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_EQ(test, sep_sensor_sleep_policy_locked(&sensor, &sep_fake_hw, true), 0);
+	KUNIT_ASSERT_EQ(test, f->ncalls, 2U);
+	KUNIT_EXPECT_MEMEQ(test, f->calls, "ss", 2);
+	KUNIT_EXPECT_EQ(test, f->first_sent_len, (size_t)SEP_WAKE_CONFIG_FRAME_LEN);
+	KUNIT_EXPECT_EQ(test, f->first_sent[0], (u8)0x80);
+	KUNIT_EXPECT_EQ(test, f->first_sent[1], (u8)0x43);
+	KUNIT_EXPECT_EQ(test, get_unaligned_be16(&f->first_sent[2]),
+			(u16)SEP_WAKE_CONFIG_FRAME_LEN);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(&f->first_sent[7]),
+			SEP_WAKE_CONFIG_MAGIC);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(&f->first_sent[11]),
+			(u16)SEP_WAKE_CONFIG_PAYLOAD_LEN);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(sep_sensor_cmd_arm_fdet));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, sep_sensor_cmd_arm_fdet,
+			   sizeof(sep_sensor_cmd_arm_fdet));
+	KUNIT_EXPECT_TRUE(test, sensor.powered);
+	KUNIT_EXPECT_TRUE(test, sensor.asleep);
+	KUNIT_EXPECT_TRUE(test, sensor.wake_armed);
+
+	dev_set_drvdata(dev, &sensor);
+	KUNIT_EXPECT_EQ(test, sep_sensor_resume(dev), 0);
+	KUNIT_EXPECT_FALSE(test, sensor.asleep);
+	KUNIT_EXPECT_FALSE(test, sensor.wake_armed);
+	KUNIT_EXPECT_TRUE(test, sensor.wake_pending);
+
+	/* Wake with finger present triggers wake capture. */
+	KUNIT_EXPECT_EQ(test, sep_sensor_wake_disarm_locked(&sensor, &sep_fake_hw, true), 1);
+	KUNIT_EXPECT_FALSE(test, sensor.wake_pending);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(sep_sensor_cmd_wake_capture));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, sep_sensor_cmd_wake_capture,
+			   sizeof(sep_sensor_cmd_wake_capture));
+}
+
+static void sep_sensor_wake_on_touch_disarms_idle_and_falls_back_on_error(struct kunit *test)
+{
+	struct sep_fake_hw *f = test->priv;
+	struct sep_sensor_lifetime sensor = { .powered = true };
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_EQ(test, sep_sensor_sleep_policy_locked(&sensor, &sep_fake_hw, true), 0);
+	dev_set_drvdata(dev, &sensor);
+	KUNIT_EXPECT_EQ(test, sep_sensor_resume(dev), 0);
+	/* Wake with no finger disarms cleanly with CMD_IDLE (0x30). */
+	KUNIT_EXPECT_EQ(test, sep_sensor_wake_disarm_locked(&sensor, &sep_fake_hw, false), 0);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(sep_sensor_cmd_idle));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, sep_sensor_cmd_idle, sizeof(sep_sensor_cmd_idle));
+
+	/* SPI failure while arming falls back safely to sleep and power-off. */
+	memset(f, 0, sizeof(*f));
+	f->fail_send_at = 2;
+	KUNIT_EXPECT_EQ(test, sep_sensor_sleep_policy_locked(&sensor, &sep_fake_hw, true), 0);
+	KUNIT_EXPECT_FALSE(test, sensor.wake_armed);
+	KUNIT_EXPECT_FALSE(test, sensor.powered);
+	KUNIT_EXPECT_EQ(test, f->ncalls, 4U);
+	KUNIT_EXPECT_MEMEQ(test, f->calls, "sss0", 4);
+}
+
 static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_sleep_sends_the_command_then_cuts_power),
 	KUNIT_CASE(sep_sensor_sleep_leaves_an_unpowered_sensor_alone),
@@ -304,6 +381,8 @@ static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_remove_keeps_lifetime_until_unlock),
 	KUNIT_CASE(sep_sensor_unlock_remove_race_stress),
 	KUNIT_CASE(sep_sensor_probe_busy_drops_rejected_lifetime),
+	KUNIT_CASE(sep_sensor_wake_on_touch_arms_on_sleep_and_captures_on_wake),
+	KUNIT_CASE(sep_sensor_wake_on_touch_disarms_idle_and_falls_back_on_error),
 	{}
 };
 
