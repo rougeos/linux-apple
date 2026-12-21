@@ -274,6 +274,13 @@ static int tps6598x_set_data_role(struct tps6598x *tps,
 	if (ret && (connected || ret != -EOPNOTSUPP ||
 		    usb_role_switch_get_role(tps->role_sw) != USB_ROLE_NONE))
 		return ret;
+	if (!connected || role_val == USB_ROLE_NONE) {
+		tps->ufp_forced = false;
+		tps->usb_bringup_active = false;
+	} else {
+		tps->usb_bringup_active = true;
+		tps->usb_bringup_until = jiffies + msecs_to_jiffies(CD321X_USB_BRINGUP_TIMEOUT_MS);
+	}
 	typec_set_data_role(tps->port, role);
 	return 0;
 }
@@ -669,6 +676,8 @@ VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_ro
 	}
 
 	ret = tps6598x_set_data_role(tps, role, true);
+	if (!ret)
+		tps->ufp_forced = (role == TYPEC_DEVICE);
 
 out_unlock:
 	mutex_unlock(&tps->lock);
@@ -1771,6 +1780,8 @@ static void cd321x_update_work(struct work_struct *work)
 		ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 		if (ret)
 			goto retry;
+		tps->ufp_forced = false;
+		tps->usb_bringup_active = false;
 	}
 
 	/* Process partner disconnection or change */
@@ -1910,6 +1921,13 @@ static void cd321x_update_work(struct work_struct *work)
 	ret = usb_role_switch_set_role(tps->role_sw, new_role);
 	if (ret)
 		goto retry;
+	if (new_role == USB_ROLE_NONE) {
+		tps->ufp_forced = false;
+		tps->usb_bringup_active = false;
+	} else if (new_role != old_role || was_disconnected) {
+		tps->usb_bringup_active = true;
+		tps->usb_bringup_until = jiffies + msecs_to_jiffies(CD321X_USB_BRINGUP_TIMEOUT_MS);
+	}
 	tipd_boot_host_started(tps, new_role);
 
 	/*
@@ -2369,6 +2387,10 @@ static int cd321x_prepare(struct tps6598x *tps)
 			ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
 			if (!ret)
 				cd321x->ssps_s3_sent = true;
+			else if (ret == -EAGAIN) {
+				dev_info(tps->dev, "skipping system power state S3 during USB bring-up window\n");
+				ret = 0;
+			}
 			/* Without the rules: the lines and their levels as they were */
 			if (!tipd_sleep_ssps_rules(tps) && ret)
 				dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
@@ -2377,7 +2399,7 @@ static int cd321x_prepare(struct tps6598x *tps)
 			else if (ret)
 				dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
 					 ret, ktime_ms_delta(ktime_get(), start));
-			else
+			else if (cd321x->ssps_s3_sent)
 				dev_info(tps->dev, "system power state S3 in %lld ms\n",
 					 ktime_ms_delta(ktime_get(), start));
 		}
@@ -3271,10 +3293,27 @@ static int tps6598x_psy_get_prop(struct power_supply *psy,
  */
 #define CD321X_SSPS_READ_GAP_US	5000
 
+VISIBLE_IF_KUNIT int cd321x_ssps_sleep_blocker(const struct tps6598x *tps,
+					       u8 target_state, unsigned long now)
+{
+	if (target_state == TPS_SYSTEM_POWER_STATE_S0)
+		return 0;
+	if (tps->ufp_forced)
+		return -EBUSY;
+	if (tps->usb_bringup_active && time_before(now, tps->usb_bringup_until))
+		return -EAGAIN;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_ssps_sleep_blocker);
+
 static int cd321x_switch_power_state(struct tps6598x *tps, u8 target_state)
 {
 	u8 state;
 	int ret;
+
+	ret = cd321x_ssps_sleep_blocker(tps, target_state, jiffies);
+	if (ret)
+		return ret;
 
 	/*
 	 * Under the sleep's rules the command goes to a controller that has just been sent its
