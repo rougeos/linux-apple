@@ -843,11 +843,14 @@ static bool apple_smc_telemetry_only(const struct device_node *np)
 	       !of_property_read_bool(np, "apple,notifications");
 }
 
+extern bool apple_smc_skip_input(struct apple_smc *, bool, int, unsigned int, u64);
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct apple_smc *smc;
 	bool described;
+	bool skip_input;
 	int ret;
 
 	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
@@ -945,7 +948,11 @@ static int apple_smc_probe(struct platform_device *pdev)
 		return ret;
 
 	/* Enable notifications */
-	apple_smc_write_flag(smc, SMC_KEY(NTAP), true);
+	ret = apple_smc_write_flag(smc, SMC_KEY(NTAP), true);
+	skip_input = apple_smc_skip_input(smc, of_device_is_compatible(dev->of_node, "apple,t8142-smc"),
+					 ret, smc->msg_id, READ_ONCE(smc->cmd_ret));
+	if (skip_input)
+		dev_warn(dev, "notification enable failed, omitting macsmc-input\n");
 	ret = devm_add_action_or_reset(dev, apple_smc_disable_notifications, smc);
 	if (ret)
 		return ret;
@@ -968,7 +975,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 					 ARRAY_SIZE(apple_smc_t6050_devs), NULL, 0, NULL);
 	else
 		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
-					 apple_smc_devs, ARRAY_SIZE(apple_smc_devs),
+					 apple_smc_devs + skip_input, ARRAY_SIZE(apple_smc_devs) - skip_input,
 					 NULL, 0, NULL);
 	if (ret)
 		return dev_err_probe(smc->dev, ret, "Failed to register sub-devices");
