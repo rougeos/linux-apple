@@ -88,12 +88,14 @@ impl SepData {
         self.send(msg)
     }
 
-    /// Handle a message from the boot endpoint during the cold-boot handshake.
+    /// Handle a message from the boot endpoint during the cold-boot handshake
+    /// or a SEPROM/SEPOS panic stream (`EP 0xFF`, `opcode = 0xCA`).
     pub(crate) fn on_boot(&self, msg: Message) {
         if self.handoff.is_some() {
             return;
         }
-        let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
+        let f = proto::decode(&msg);
+        let ty = u64::from(f.ty);
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
                 dev_info_ratelimited!(self.dev, "boot: first TZ0 acknowledgement\n");
@@ -119,6 +121,18 @@ impl SepData {
                 self.settle_start_ns.store(shim::monotonic_ns(), Release);
                 self.registered.store(true, Relaxed);
             }
+            proto::MSG_BOOT_PANIC_LOG => {
+                self.on_boot_panic_word(f.data_lo);
+            }
+            proto::MSG_BOOT_ERR_C6 | proto::MSG_BOOT_ERR_C9 => {
+                self.flush_boot_panic_log();
+                dev_err_ratelimited!(
+                    self.dev,
+                    "boot: fatal SEPROM/SEPOS error {:#04x} (msg0 {:#018x})\n",
+                    ty,
+                    msg.msg0
+                );
+            }
             _ => {
                 dev_warn_ratelimited!(
                     self.dev,
@@ -127,6 +141,28 @@ impl SepData {
                     msg.msg0
                 );
             }
+        }
+    }
+
+    #[inline(never)]
+    fn on_boot_panic_word(&self, data_lo: u32) {
+        let mut guard = self.panic_log.lock();
+        let slot: &mut Option<KBox<proto::PanicLogDecoder>> = &mut guard;
+        if let Some(dec) = slot.as_mut() {
+            dec.push_word(data_lo, |line| {
+                dev_err_ratelimited!(self.dev, "sep panic: {}\n", line);
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn flush_boot_panic_log(&self) {
+        let mut guard = self.panic_log.lock();
+        let slot: &mut Option<KBox<proto::PanicLogDecoder>> = &mut guard;
+        if let Some(dec) = slot.as_mut() {
+            dec.flush(|line| {
+                dev_err_ratelimited!(self.dev, "sep panic: {}\n", line);
+            });
         }
     }
 

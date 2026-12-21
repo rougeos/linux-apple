@@ -297,6 +297,8 @@ impl SepData {
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
 
+        let endpoint = self.resolve_tx_endpoint(endpoint);
+
         match run_ool_registration_ops(
             endpoint,
             in_len,
