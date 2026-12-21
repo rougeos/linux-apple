@@ -483,6 +483,7 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
         context.authenticate(request.id, &request.completion)?;
         let made = (|| {
             let bag = keys::bag_user(uid)?;
+            context.sep.persistent_attempts_check(uid)?;
             // Before the password goes to the enclave: a lock after this
             // drops the Touch ID preparation made below.
             let gen = context.sep.userbag_generation(bag);
@@ -493,8 +494,10 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
             // Dropped on refusal: the credential deletes its context.
             let credential = crate::key_context::Credential::new(context.sep.clone(), handle);
             if verify != 0 {
+                context.sep.persistent_attempts_record_failure(uid, None);
                 return Err(EACCES);
             }
+            context.sep.persistent_attempts_record_success(uid);
             // The password also renews this user's Touch ID, as a bag
             // unlock does.
             context.sep.userbag_refresh_touch_13(bag, pw, gen);

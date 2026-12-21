@@ -77,11 +77,11 @@ const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL;
 /// `UNSEAL_PASSWORD` are available (per-user key bags: the variant-5 key
 /// store only).
 pub(crate) const FEATURE_PASSWORD: u32 = 4;
-/// `INFO.features`: a user bag's failed-password count survives a restart
-/// in the enclave. Never set yet: the enclave counts wrong passwords only
-/// while the bag is loaded (the wrapped bag carries no count and the
-/// enclave keeps no anti-replay record for it), so a FIDO PIN retry budget
-/// built on it would not be root-proof. aurora-fido offers no PIN without it.
+/// `INFO.features`: a user bag's failed-password count persists across
+/// restart/reload in the host-state store when persistence is enabled and
+/// permitted (`!keystore_only`, `xart_guard == 0`, writable xART & host
+/// store). When `xart_guard=1` or `keystore_only=1`, accounting stays
+/// read-only/in-memory-only and this bit stays clear.
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
 /// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
 /// are accepted, as `key_device` gates them.
@@ -662,11 +662,22 @@ pub(crate) fn info() -> Info {
     info_for(false)
 }
 
-/// `INFO`; `user_bags` when the key store has per-user bags (variant 5).
+/// `INFO`; `user_bags` when the key store has per-user bags (variant 5 or
+/// M1 Sepos13).
 pub(crate) fn info_for(user_bags: bool) -> Info {
+    info_for_policy(user_bags, false)
+}
+
+/// `INFO` including `FEATURE_PERSISTENT_ATTEMPTS` when durable failed-attempt
+/// accounting is active (requires per-user bags and writable persistence
+/// without `xart_guard` or `keystore_only`).
+pub(crate) fn info_for_policy(user_bags: bool, persistent_attempts: bool) -> Info {
     let mut i = info_base();
     if user_bags {
         i.features |= FEATURE_PASSWORD;
+        if persistent_attempts {
+            i.features |= FEATURE_PERSISTENT_ATTEMPTS;
+        }
     }
     i
 }
@@ -2277,14 +2288,17 @@ impl SepData {
         pw: &[u8],
     ) -> Result<crate::Secret> {
         let bag = bag_user(uid)?;
+        self.persistent_attempts_check(uid)?;
         // Not under `catacomb_writer`: a touch wait holds it for up to a
         // minute, and this path needs no capture.
         let (handle, verify) = self.key_context_for(designated_id(bag), Some((bag.special_handle(), pw)))?;
         let ctx = OwnedContext::new(self, handle);
         let r = if verify != 0 {
+            self.persistent_attempts_record_failure(uid, None);
             dev_info_refusal!(self.dev, "sep-key: uid {}'s password refused by the enclave (status {})\n", uid, verify);
             Err(EACCES)
         } else {
+            self.persistent_attempts_record_success(uid);
             self.key_op_in(Some(uid), op, blob, digest, sealed, Some(ctx.handle())).map(crate::Secret)
         };
         let r = ctx.finish(r);
@@ -2430,7 +2444,10 @@ impl SepData {
         match read_request(cmd, arg)? {
             // Password keys live in per-user bags (see `userbag`).
             KeyRequest::Info => {
-                let mut info = info_for(self.profile.per_user_keybags());
+                let mut info = info_for_policy(
+                    self.profile.per_user_keybags(),
+                    self.persistent_attempts_enabled(),
+                );
                 if crate::key_device::contexts_supported(self) {
                     info.features |= FEATURE_CONTEXTS;
                 }

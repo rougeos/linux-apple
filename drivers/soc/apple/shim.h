@@ -177,6 +177,9 @@ const char *sep_sensor_firmware_name(unsigned int index);
 int sep_sensor_xfer(const void *tx, void *rx, size_t len);
 int sep_sensor_xfer_tx(const void *tx, size_t len);
 int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len);
+void sep_sensor_set_wake_on_touch(int enabled);
+int sep_sensor_wake_armed(void);
+int sep_sensor_consume_wake_capture(int finger_present);
 
 /*
  * Optional data-ready interrupt for interrupt-driven capture. Set up once while

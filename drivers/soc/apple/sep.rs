@@ -896,6 +896,12 @@ struct SepData {
     #[pin]
     account_gates: Mutex<userbag::AccountGates>,
 
+    // Persistent failed password/PIN attempt accounting across restarts/reloads
+    // (FEATURE_PERSISTENT_ATTEMPTS). Stays in-memory-only under
+    // `xart_guard=1` or `keystore_only=1`.
+    #[pin]
+    persistent_attempts: Mutex<userbag::PersistentAttempts>,
+
     // The biometric user a match addresses while a touch-gated call on a
     // user-bag key waits (see `BioSubject`); none means the configured user.
     #[pin]
@@ -1308,6 +1314,7 @@ impl SepData {
 
         let keystore_only = attach::requested();
         let keystore_user_bags = keystore_only && attach::user_bags_requested();
+        sensor::set_wake_on_touch(module_parameters::wake_on_touch.value() != 0);
 
         let nap_policy = pm::NapPolicy {
             enabled: module_parameters::runtime_nap.value() != 0,
@@ -1371,6 +1378,7 @@ impl SepData {
                 cold_match_contexts <- new_mutex!(KVec::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 account_gates <- new_mutex!(userbag::AccountGates::new()),
+                persistent_attempts <- new_mutex!(userbag::PersistentAttempts::new()),
                 bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
@@ -1688,8 +1696,13 @@ impl SepData {
             Some(Err(_)) => bio::IdentityIndex::new(),
             None => bio::IdentityIndex::new(),
         };
+        let persistent_attempts = match host_store.as_mut() {
+            Some(hs) => userbag::PersistentAttempts::load_from_store(hs),
+            None => userbag::PersistentAttempts::new(),
+        };
         *data.host_store.lock() = host_store;
         *data.bio_index.lock() = bio_index;
+        *data.persistent_attempts.lock() = persistent_attempts;
 
         Ok(())
     }
@@ -4029,6 +4042,7 @@ impl SepData {
         let mut cached = self.identity_keybag.lock();
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
+        let persistent_attempts = userbag::PersistentAttempts::load_from_store(&mut host);
         let mut store = self.store.lock();
         // Drop the read-only block handle before reopening the owner writable,
         // preserving enclave-delivered reads so xart_guard's setup window still
@@ -4081,6 +4095,7 @@ impl SepData {
         drop(store);
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
+        *self.persistent_attempts.lock() = persistent_attempts;
         diag::xart_state(writable, guard);
         self.xars_attach();
         self.keystore_only.store(false, Relaxed);
@@ -4965,6 +4980,10 @@ module! {
         wake_timebase_sync: u8 {
             default: 1,
             description: "Emit EP 0xFE opcode 0x01 post-wake timebase resync after SEP resume (default 1)",
+        },
+        wake_on_touch: u8 {
+            default: 0,
+            description: "Enable opt-in biometric sensor wake-on-touch across sleep (default 0)",
         },
     },
 }

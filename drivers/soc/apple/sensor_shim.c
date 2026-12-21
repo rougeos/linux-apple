@@ -51,6 +51,10 @@ struct sep_sensor_lifetime {
 	bool powered;
 	/* Set across a system sleep: bus and power requests are refused. */
 	bool asleep;
+	/* Opt-in wake-on-touch armed across sleep. */
+	bool wake_armed;
+	/* Set on resume when wake_armed was active; consumed on first wake disarm/capture. */
+	bool wake_pending;
 };
 
 /* The power line or rails and the bus, with no settling delays. */
@@ -61,6 +65,60 @@ struct sep_sensor_hw {
 
 /* Puts the sensor in its low-power state; macOS sends it before a sleep. */
 static const u8 sep_sensor_cmd_sleep[] = { 0x80, 0x31, 0x00, 0x07, 0x00, 0x00, 0x00 };
+static const u8 sep_sensor_cmd_arm_fdet[] = { 0x80, 0x48, 0x00, 0x07, 0x00, 0x00, 0x00 };
+static const u8 sep_sensor_cmd_wake_capture[] = { 0x80, 0x43, 0x00, 0x07, 0x00, 0x00, 0x00 };
+static const u8 sep_sensor_cmd_idle[] = { 0x80, 0x30, 0x00, 0x07, 0x00, 0x00, 0x00 };
+
+#define SEP_WAKE_CONFIG_MAGIC		0xE3FF8001U
+#define SEP_WAKE_CONFIG_PAYLOAD_LEN	54U
+#define SEP_WAKE_CONFIG_FRAME_LEN	(7U + SEP_WAKE_CONFIG_PAYLOAD_LEN)
+#define SEP_WAKE_PIN_FLAGS_ARMED	0x07U
+#define SEP_WAKE_SCAN_INTERVAL_US	0x20000U
+#define SEP_WAKE_MAX_SCAN_US		0x13333U
+#define SEP_WAKE_SCAN_RESET_US		0x9999U
+
+static atomic_t sep_wake_on_touch = ATOMIC_INIT(0);
+
+static u16 sep_sensor_crc16_ansi(const u8 *data, size_t len)
+{
+	u16 crc = 0;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		int bit;
+
+		crc ^= data[i];
+		for (bit = 0; bit < 8; bit++) {
+			if (crc & 1)
+				crc = (crc >> 1) ^ 0xA001;
+			else
+				crc >>= 1;
+		}
+	}
+	return crc;
+}
+
+static void sep_sensor_build_wake_on_pin_frame(u8 out[SEP_WAKE_CONFIG_FRAME_LEN])
+{
+	u8 *payload = out + 7;
+	u16 crc;
+
+	memset(out, 0, SEP_WAKE_CONFIG_FRAME_LEN);
+	out[0] = 0x80;
+	out[1] = 0x43;
+	out[2] = (u8)(SEP_WAKE_CONFIG_FRAME_LEN >> 8);
+	out[3] = (u8)(SEP_WAKE_CONFIG_FRAME_LEN & 0xff);
+
+	put_unaligned_le32(SEP_WAKE_CONFIG_MAGIC, payload + 0);
+	put_unaligned_le16((u16)SEP_WAKE_CONFIG_PAYLOAD_LEN, payload + 4);
+	payload[6] = SEP_WAKE_PIN_FLAGS_ARMED;
+	payload[7] = 1;
+	put_unaligned_le32(SEP_WAKE_SCAN_INTERVAL_US, payload + 8);
+	put_unaligned_le32(SEP_WAKE_MAX_SCAN_US, payload + 12);
+	put_unaligned_le32(SEP_WAKE_SCAN_RESET_US, payload + 16);
+	crc = sep_sensor_crc16_ansi(payload, SEP_WAKE_CONFIG_PAYLOAD_LEN - 2);
+	put_unaligned_le16(crc, payload + SEP_WAKE_CONFIG_PAYLOAD_LEN - 2);
+}
 
 static DEFINE_MUTEX(sep_sensor_registry_lock);
 static struct sep_sensor_lifetime *sep_active_sensor;
@@ -310,6 +368,38 @@ static int sep_sensor_write_power(struct sep_sensor_lifetime *sensor,
 	return rc;
 }
 
+/* Enter sleep, optionally arming wake-on-touch and falling back to power-off on error. */
+static int sep_sensor_sleep_policy_locked(struct sep_sensor_lifetime *sensor,
+					  const struct sep_sensor_hw *hw,
+					  bool wake_on_touch)
+{
+	WRITE_ONCE(sensor->asleep, true);
+	WRITE_ONCE(sensor->wake_armed, false);
+	WRITE_ONCE(sensor->wake_pending, false);
+	if (!sensor->powered)
+		return 0;
+
+	if (wake_on_touch) {
+		u8 frame[SEP_WAKE_CONFIG_FRAME_LEN];
+		int rc;
+
+		sep_sensor_build_wake_on_pin_frame(frame);
+		rc = hw->send(frame, sizeof(frame));
+		if (!rc)
+			rc = hw->send(sep_sensor_cmd_arm_fdet,
+				      sizeof(sep_sensor_cmd_arm_fdet));
+		if (!rc) {
+			WRITE_ONCE(sensor->wake_armed, true);
+			return 0;
+		}
+		/* Fallback: cut power cleanly on SPI error. */
+	}
+
+	/* Best effort: only the power-off matters. */
+	hw->send(sep_sensor_cmd_sleep, sizeof(sep_sensor_cmd_sleep));
+	return sep_sensor_write_power(sensor, hw, 0);
+}
+
 /*
  * As macOS does for a sleep: the sleep command, then the power off. The next
  * bring-up's power cycle powers the sensor again, so a resume does not.
@@ -318,12 +408,27 @@ static int sep_sensor_write_power(struct sep_sensor_lifetime *sensor,
 static int sep_sensor_sleep_locked(struct sep_sensor_lifetime *sensor,
 				   const struct sep_sensor_hw *hw)
 {
-	WRITE_ONCE(sensor->asleep, true);
+	return sep_sensor_sleep_policy_locked(sensor, hw, false);
+}
+
+/* Trigger wake capture if a finger is present after armed sleep, or return to idle. */
+static int sep_sensor_wake_disarm_locked(struct sep_sensor_lifetime *sensor,
+					 const struct sep_sensor_hw *hw,
+					 bool finger_present)
+{
+	int rc;
+
+	if (!READ_ONCE(sensor->wake_pending))
+		return 0;
+	WRITE_ONCE(sensor->wake_pending, false);
 	if (!sensor->powered)
 		return 0;
-	/* Best effort: only the power-off matters. */
-	hw->send(sep_sensor_cmd_sleep, sizeof(sep_sensor_cmd_sleep));
-	return sep_sensor_write_power(sensor, hw, 0);
+	if (finger_present) {
+		rc = hw->send(sep_sensor_cmd_wake_capture,
+			      sizeof(sep_sensor_cmd_wake_capture));
+		return rc ? rc : 1;
+	}
+	return hw->send(sep_sensor_cmd_idle, sizeof(sep_sensor_cmd_idle));
 }
 
 static int sep_sensor_awake_locked(struct sep_sensor_lifetime *sensor)
@@ -468,16 +573,20 @@ static void sep_sensor_remove(struct spi_device *spi)
 static int sep_sensor_suspend(struct device *dev)
 {
 	struct sep_sensor_lifetime *sensor = dev_get_drvdata(dev);
-	bool was_on;
+	bool wake_on_touch = atomic_read(&sep_wake_on_touch) != 0;
+	bool was_on, armed;
 	int rc;
 
 	mutex_lock(&sensor->lock);
 	was_on = sensor->powered;
-	rc = sep_sensor_sleep_locked(sensor, &sep_hw);
+	rc = sep_sensor_sleep_policy_locked(sensor, &sep_hw, wake_on_touch);
+	armed = READ_ONCE(sensor->wake_armed);
 	mutex_unlock(&sensor->lock);
 	/* Failing the sleep would keep the machine awake; the next bring-up recovers. */
 	if (rc)
 		dev_warn(dev, "sep sensor: power-off for sleep failed (%d)\n", rc);
+	else if (armed)
+		dev_dbg(dev, "sep sensor: wake-on-touch finger-detect armed for sleep\n");
 	else if (was_on)
 		dev_dbg(dev, "sep sensor: off for sleep\n");
 	return 0;
@@ -488,6 +597,10 @@ static int sep_sensor_resume(struct device *dev)
 {
 	struct sep_sensor_lifetime *sensor = dev_get_drvdata(dev);
 
+	if (READ_ONCE(sensor->wake_armed)) {
+		WRITE_ONCE(sensor->wake_armed, false);
+		WRITE_ONCE(sensor->wake_pending, true);
+	}
 	WRITE_ONCE(sensor->asleep, false);
 	return 0;
 }
@@ -957,6 +1070,36 @@ int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?:
 		 sep_sensor_xfer2_locked(tx, tx_len, rx, rx_len);
+	mutex_unlock(&sensor->lock);
+	return result;
+}
+
+void sep_sensor_set_wake_on_touch(int enabled)
+{
+	atomic_set(&sep_wake_on_touch, enabled ? 1 : 0);
+}
+
+int sep_sensor_wake_armed(void)
+{
+	struct sep_sensor_lifetime *sensor = sep_lock_sensor();
+	int result;
+
+	if (!sensor)
+		return 0;
+	result = READ_ONCE(sensor->wake_armed) || READ_ONCE(sensor->wake_pending);
+	mutex_unlock(&sensor->lock);
+	return result;
+}
+
+int sep_sensor_consume_wake_capture(int finger_present)
+{
+	struct sep_sensor_lifetime *sensor = sep_lock_sensor();
+	int result;
+
+	if (!sensor)
+		return -ENODEV;
+	result = sep_sensor_awake_locked(sensor) ?:
+		 sep_sensor_wake_disarm_locked(sensor, &sep_hw, finger_present != 0);
 	mutex_unlock(&sensor->lock);
 	return result;
 }

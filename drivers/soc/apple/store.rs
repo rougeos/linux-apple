@@ -282,7 +282,7 @@ impl Store {
 
 impl<S: StoreSource> Store<S> {
     #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
-    fn from_file(source: S, created: bool) -> Result<Self> {
+    pub(crate) fn from_file(source: S, created: bool) -> Result<Self> {
         let file = source.open()?;
         Self::load(source, &file, created)
     }

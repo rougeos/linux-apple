@@ -743,6 +743,221 @@ pub(crate) fn op_ool_outbound_addr(endpoint: u8, iova: u64) -> ControlOp {
     )
 }
 
+/// 64-bit wide-DMA control opcodes (`EP_CONTROL`).
+/// Addresses and sizes are transmitted in 4 KiB page units (`>> IOVA_SHIFT`),
+/// splitting the 52-bit page frame across LO (bits `[31:0]`, covering DVA
+/// `[43:12]`) and HI (bits `[51:32]`, covering DVA `[63:44]`).
+pub(crate) const OP_SET_DMA_IN_LO: u8 = 0x1b;
+pub(crate) const OP_SET_DMA_OUT_LO: u8 = 0x1c;
+pub(crate) const OP_SET_DMA_IN_HI: u8 = 0x1d;
+pub(crate) const OP_SET_DMA_OUT_HI: u8 = 0x1e;
+pub(crate) const OP_SET_DMA_IN_SIZE: u8 = 0x1f;
+pub(crate) const OP_SET_DMA_OUT_SIZE: u8 = 0x20;
+
+/// Maximum valid value of the upper page-frame word (`u64::MAX >> (32 + 12)` = `0x000F_FFFF`).
+pub(crate) const DMA_ADDR_HI_MAX: u32 = (u64::MAX >> (32 + IOVA_SHIFT)) as u32;
+/// Maximum byte length representable as a 32-bit count of 4 KiB pages.
+pub(crate) const DMA_SIZE_MAX: u64 = (u32::MAX as u64) << IOVA_SHIFT;
+/// Threshold above which a DVA exceeds the 44-bit `SET_OOL_*_ADDR` window.
+pub(crate) const OOL_MAX_DVA_EXCLUSIVE: u64 = 1u64 << (32 + IOVA_SHIFT);
+
+static_assert!(DMA_ADDR_HI_MAX == 0x000f_ffff);
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DmaDirection {
+    Inbound,
+    Outbound,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DmaOp {
+    AddrLo(u32),
+    AddrHi(u32),
+    SizePages(u32),
+}
+
+/// Validated 64-bit DMA buffer window for `SET_DMA_{IN,OUT}` (`0x1B..0x20`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DmaWindow {
+    pub(crate) endpoint: u8,
+    pub(crate) direction: DmaDirection,
+    pub(crate) dva: u64,
+    pub(crate) size: u64,
+}
+
+#[allow(dead_code)]
+impl DmaWindow {
+    pub(crate) fn new(endpoint: u8, direction: DmaDirection, dva: u64, size: u64) -> Result<Self> {
+        let page_mask = (1u64 << IOVA_SHIFT) - 1;
+        if endpoint >= EP_DISCOVER {
+            return Err(EINVAL);
+        }
+        if dva == 0 || (dva & page_mask) != 0 {
+            return Err(EINVAL);
+        }
+        if size == 0 || (size & page_mask) != 0 || size > DMA_SIZE_MAX {
+            return Err(EINVAL);
+        }
+        if dva.checked_add(size).is_none() {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            endpoint,
+            direction,
+            dva,
+            size,
+        })
+    }
+
+    /// True if any byte of this window lies at or above the 44-bit legacy OOL DVA limit.
+    pub(crate) const fn requires_wide_dma(&self) -> bool {
+        self.dva >= OOL_MAX_DVA_EXCLUSIVE
+            || self.dva.saturating_add(self.size) > OOL_MAX_DVA_EXCLUSIVE
+    }
+
+    pub(crate) const fn addr_lo_pages(&self) -> u32 {
+        (self.dva >> IOVA_SHIFT) as u32
+    }
+
+    pub(crate) const fn addr_hi_pages(&self) -> u32 {
+        (self.dva >> (32 + IOVA_SHIFT)) as u32
+    }
+
+    pub(crate) const fn size_pages(&self) -> u32 {
+        (self.size >> IOVA_SHIFT) as u32
+    }
+
+    pub(crate) fn encode_ops(&self) -> [ControlOp; 3] {
+        match self.direction {
+            DmaDirection::Inbound => [
+                op_dma_in_lo(self.endpoint, self.dva),
+                op_dma_in_hi(self.endpoint, self.dva),
+                op_dma_in_size(self.endpoint, self.size),
+            ],
+            DmaDirection::Outbound => [
+                op_dma_out_lo(self.endpoint, self.dva),
+                op_dma_out_hi(self.endpoint, self.dva),
+                op_dma_out_size(self.endpoint, self.size),
+            ],
+        }
+    }
+
+    pub(crate) fn encode_messages(&self, tags: [u8; 3]) -> [Message; 3] {
+        let ops = self.encode_ops();
+        [
+            encode_control(&ops[0], tags[0]),
+            encode_control(&ops[1], tags[1]),
+            encode_control(&ops[2], tags[2]),
+        ]
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_in_lo(endpoint: u8, dva: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_IN_LO,
+        endpoint,
+        (dva >> IOVA_SHIFT) as u32,
+        c"DMA_IN_LO",
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_in_hi(endpoint: u8, dva: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_IN_HI,
+        endpoint,
+        (dva >> (32 + IOVA_SHIFT)) as u32,
+        c"DMA_IN_HI",
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_in_size(endpoint: u8, size: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_IN_SIZE,
+        endpoint,
+        (size >> IOVA_SHIFT) as u32,
+        c"DMA_IN_SIZE",
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_out_lo(endpoint: u8, dva: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_OUT_LO,
+        endpoint,
+        (dva >> IOVA_SHIFT) as u32,
+        c"DMA_OUT_LO",
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_out_hi(endpoint: u8, dva: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_OUT_HI,
+        endpoint,
+        (dva >> (32 + IOVA_SHIFT)) as u32,
+        c"DMA_OUT_HI",
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn op_dma_out_size(endpoint: u8, size: u64) -> ControlOp {
+    op_ool(
+        OP_SET_DMA_OUT_SIZE,
+        endpoint,
+        (size >> IOVA_SHIFT) as u32,
+        c"DMA_OUT_SIZE",
+    )
+}
+
+/// Decodes a single `SET_DMA_{IN,OUT}` (`0x1B..0x20`) control message.
+#[allow(dead_code)]
+pub(crate) fn decode_dma_control(msg: &Message) -> Option<(u8, DmaDirection, DmaOp)> {
+    if msg.msg1 != 0 {
+        return None;
+    }
+    let f = decode(msg);
+    if f.ep != EP_CONTROL || f.param >= EP_DISCOVER {
+        return None;
+    }
+    let (dir, op) = match f.ty {
+        OP_SET_DMA_IN_LO => (DmaDirection::Inbound, DmaOp::AddrLo(f.data_lo)),
+        OP_SET_DMA_IN_HI => (DmaDirection::Inbound, DmaOp::AddrHi(f.data_lo)),
+        OP_SET_DMA_IN_SIZE => (DmaDirection::Inbound, DmaOp::SizePages(f.data_lo)),
+        OP_SET_DMA_OUT_LO => (DmaDirection::Outbound, DmaOp::AddrLo(f.data_lo)),
+        OP_SET_DMA_OUT_HI => (DmaDirection::Outbound, DmaOp::AddrHi(f.data_lo)),
+        OP_SET_DMA_OUT_SIZE => (DmaDirection::Outbound, DmaOp::SizePages(f.data_lo)),
+        _ => return None,
+    };
+    Some((f.param, dir, op))
+}
+
+/// Decodes and validates a 3-message `[LO, HI, SIZE]` `SET_DMA_{IN,OUT}` sequence.
+#[allow(dead_code)]
+pub(crate) fn decode_dma_window(msgs: &[Message; 3]) -> Result<DmaWindow> {
+    let (ep0, dir0, op0) = decode_dma_control(&msgs[0]).ok_or(EINVAL)?;
+    let (ep1, dir1, op1) = decode_dma_control(&msgs[1]).ok_or(EINVAL)?;
+    let (ep2, dir2, op2) = decode_dma_control(&msgs[2]).ok_or(EINVAL)?;
+    if ep0 != ep1 || ep0 != ep2 || dir0 != dir1 || dir0 != dir2 {
+        return Err(EINVAL);
+    }
+    let (DmaOp::AddrLo(lo), DmaOp::AddrHi(hi), DmaOp::SizePages(pages)) = (op0, op1, op2) else {
+        return Err(EINVAL);
+    };
+    if hi > DMA_ADDR_HI_MAX || pages == 0 {
+        return Err(EINVAL);
+    }
+    let page_frame = u64::from(lo) | (u64::from(hi) << 32);
+    let dva = page_frame << IOVA_SHIFT;
+    let size = u64::from(pages) << IOVA_SHIFT;
+    DmaWindow::new(ep0, dir0, dva, size)
+}
+
 pub(crate) struct FieldCursor<'a> {
     body: &'a [u8],
     at: usize,
@@ -1083,5 +1298,80 @@ mod tests {
         let mut tail_len = 0usize;
         dec.flush(|line| tail_len = line.len());
         assert_eq!(tail_len, 4);
+    }
+
+    #[test]
+    fn set_dma_in_out_64bit_wide_dva_round_trips() -> Result {
+        // Wide > 44-bit DVA (bits [51:44] nonzero) for Inbound (0x1B/0x1D/0x1F).
+        let wide_in = DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x0001_2345_6789_a000, 0x8000)?;
+        assert!(wide_in.requires_wide_dma());
+        assert_eq!(wide_in.addr_lo_pages(), 0x3456_789a);
+        assert_eq!(wide_in.addr_hi_pages(), 0x0000_0012);
+        assert_eq!(wide_in.size_pages(), 8);
+        let in_msgs = wide_in.encode_messages([0x10, 0x11, 0x12]);
+        assert_eq!(decode(&in_msgs[0]).ty, OP_SET_DMA_IN_LO);
+        assert_eq!(decode(&in_msgs[1]).ty, OP_SET_DMA_IN_HI);
+        assert_eq!(decode(&in_msgs[2]).ty, OP_SET_DMA_IN_SIZE);
+        assert_eq!(decode_dma_window(&in_msgs)?, wide_in);
+
+        // Outbound (0x1C/0x1E/0x20) at top of 64-bit aligned space without wraparound.
+        let high_dva = 0xffff_ffff_fff0_0000u64;
+        let wide_out = DmaWindow::new(EP_SBIO, DmaDirection::Outbound, high_dva, 0x10_0000 - 0x1000)?;
+        assert!(wide_out.requires_wide_dma());
+        assert_eq!(wide_out.addr_hi_pages(), DMA_ADDR_HI_MAX);
+        let out_msgs = wide_out.encode_messages([0x20, 0x21, 0x22]);
+        assert_eq!(decode(&out_msgs[0]).ty, OP_SET_DMA_OUT_LO);
+        assert_eq!(decode(&out_msgs[1]).ty, OP_SET_DMA_OUT_HI);
+        assert_eq!(decode(&out_msgs[2]).ty, OP_SET_DMA_OUT_SIZE);
+        assert_eq!(decode_dma_window(&out_msgs)?, wide_out);
+
+        // Sub-44-bit DVA reports requires_wide_dma() == false, and legacy SET_OOL_*
+        // byte-count quirk remains intact.
+        let low = DmaWindow::new(EP_SBIO, DmaDirection::Inbound, 0x0000_0001_0000_0000, 0x4000)?;
+        assert!(!low.requires_wide_dma());
+        let legacy = encode_control(&op_ool_inbound_size(EP_SBIO, 0x8000), 0x33);
+        assert_eq!(decode(&legacy).data_lo, 0x8000);
+        Ok(())
+    }
+
+    #[test]
+    fn set_dma_rejects_unaligned_zero_overflow_and_mismatched_frames() {
+        // Alignment & zero checks.
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0, 0x1000).is_err());
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x1001, 0x1000).is_err());
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x1000, 0).is_err());
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x1000, 0x1800).is_err());
+        // Size overflow (> 32-bit page count) and 64-bit wraparound.
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x1000, DMA_SIZE_MAX + 0x1000).is_err());
+        assert!(DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0xffff_ffff_ffff_f000, 0x2000).is_err());
+        // Fixed/reserved endpoints (0xFD, 0xFE, 0xFF) rejected.
+        assert!(DmaWindow::new(EP_DISCOVER, DmaDirection::Inbound, 0x1000, 0x1000).is_err());
+        assert!(DmaWindow::new(EP_SHMEM, DmaDirection::Outbound, 0x1000, 0x1000).is_err());
+        assert!(DmaWindow::new(EP_BOOT, DmaDirection::Outbound, 0x1000, 0x1000).is_err());
+
+        // Decoder rejects hi > DMA_ADDR_HI_MAX, mixed directions, mixed endpoints, wrong order, msg1 != 0.
+        let valid = DmaWindow::new(EP_SKS, DmaDirection::Inbound, 0x0001_0000_0000_0000, 0x4000).unwrap();
+        let mut msgs = valid.encode_messages([1, 2, 3]);
+        msgs[1] = Message {
+            msg0: (msgs[1].msg0 & 0x0000_0000_ffff_ffff) | (u64::from(DMA_ADDR_HI_MAX + 1) << MSG_DATA_SHIFT),
+            msg1: 0,
+        };
+        assert!(decode_dma_window(&msgs).is_err());
+
+        let mut mixed_dir = valid.encode_messages([1, 2, 3]);
+        mixed_dir[2] = encode_control(&op_dma_out_size(EP_SKS, 0x4000), 3);
+        assert!(decode_dma_window(&mixed_dir).is_err());
+
+        let mut mixed_ep = valid.encode_messages([1, 2, 3]);
+        mixed_ep[1] = encode_control(&op_dma_in_hi(EP_SBIO, 0x0001_0000_0000_0000), 2);
+        assert!(decode_dma_window(&mixed_ep).is_err());
+
+        let mut bad_order = valid.encode_messages([1, 2, 3]);
+        bad_order.swap(0, 1);
+        assert!(decode_dma_window(&bad_order).is_err());
+
+        let mut bad_msg1 = valid.encode_messages([1, 2, 3]);
+        bad_msg1[0].msg1 = 1;
+        assert!(decode_dma_window(&bad_msg1).is_err());
     }
 }
