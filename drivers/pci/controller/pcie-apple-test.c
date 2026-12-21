@@ -555,3 +555,308 @@ static struct kunit_suite apple_pcie_sleep_test_suite = {
 	.test_cases = apple_pcie_sleep_test_cases,
 };
 kunit_test_suite(apple_pcie_sleep_test_suite);
+
+/* --- ASPM L1SS, LTR, Hardware REFCLK Gating & Gen4+ CG Tunables tests --- */
+
+enum apple_pcie_l1ss_op_kind {
+	L1SS_OP_WR_PARENT = 1,
+	L1SS_OP_WR_CHILD,
+};
+
+struct apple_pcie_l1ss_write_rec {
+	enum apple_pcie_l1ss_op_kind kind;
+	int reg;
+	u32 val;
+};
+
+struct apple_pcie_fake_l1ss {
+	u32 pcap;
+	u32 ccap;
+	u32 pctl1;
+	u32 cctl1;
+	unsigned int nwrites;
+	struct apple_pcie_l1ss_write_rec writes[16];
+};
+
+static int apple_fake_l1ss_rd_parent(void *ctx, int reg, u32 *val)
+{
+	struct apple_pcie_fake_l1ss *f = ctx;
+
+	*val = (reg == PCI_L1SS_CAP) ? f->pcap : f->pctl1;
+	return 0;
+}
+
+static int apple_fake_l1ss_wr_parent(void *ctx, int reg, u32 val)
+{
+	struct apple_pcie_fake_l1ss *f = ctx;
+
+	if (reg == PCI_L1SS_CTL1)
+		f->pctl1 = val;
+	if (f->nwrites < ARRAY_SIZE(f->writes))
+		f->writes[f->nwrites++] = (struct apple_pcie_l1ss_write_rec){
+			.kind = L1SS_OP_WR_PARENT, .reg = reg, .val = val
+		};
+	return 0;
+}
+
+static int apple_fake_l1ss_rd_child(void *ctx, int reg, u32 *val)
+{
+	struct apple_pcie_fake_l1ss *f = ctx;
+
+	*val = (reg == PCI_L1SS_CAP) ? f->ccap : f->cctl1;
+	return 0;
+}
+
+static int apple_fake_l1ss_wr_child(void *ctx, int reg, u32 val)
+{
+	struct apple_pcie_fake_l1ss *f = ctx;
+
+	if (reg == PCI_L1SS_CTL1)
+		f->cctl1 = val;
+	if (f->nwrites < ARRAY_SIZE(f->writes))
+		f->writes[f->nwrites++] = (struct apple_pcie_l1ss_write_rec){
+			.kind = L1SS_OP_WR_CHILD, .reg = reg, .val = val
+		};
+	return 0;
+}
+
+static const struct apple_pcie_l1ss_ctl_ops apple_fake_l1ss_ops = {
+	.read_parent	= apple_fake_l1ss_rd_parent,
+	.write_parent	= apple_fake_l1ss_wr_parent,
+	.read_child	= apple_fake_l1ss_rd_child,
+	.write_child	= apple_fake_l1ss_wr_child,
+};
+
+struct apple_pcie_fake_cg {
+	u32 port_refclk_val;
+	u32 port_appclk_val;
+	u32 phy_lane_cfg_val;
+	u32 tun_140;
+	u32 tun_8a8;
+	u32 tun_8ac;
+	unsigned int port_writes;
+	unsigned int phy_writes;
+};
+
+static void apple_fake_cg_rmw_port(void *ctx, u32 offset, u32 clear, u32 set)
+{
+	struct apple_pcie_fake_cg *f = ctx;
+	u32 *slot = NULL;
+
+	if (offset == PORT_REFCLK)
+		slot = &f->port_refclk_val;
+	else if (offset == PORT_APPCLK)
+		slot = &f->port_appclk_val;
+	else if (offset == PORT_GEN4_CG_TUNABLE_0)
+		slot = &f->tun_140;
+	else if (offset == PORT_GEN4_CG_TUNABLE_1)
+		slot = &f->tun_8a8;
+	else if (offset == PORT_GEN4_CG_TUNABLE_2)
+		slot = &f->tun_8ac;
+
+	if (slot)
+		*slot = (*slot & ~clear) | set;
+	f->port_writes++;
+}
+
+static void apple_fake_cg_rmw_phy(void *ctx, u32 offset, u32 clear, u32 set)
+{
+	struct apple_pcie_fake_cg *f = ctx;
+
+	if (offset == PHY_LANE_CFG)
+		f->phy_lane_cfg_val = (f->phy_lane_cfg_val & ~clear) | set;
+	f->phy_writes++;
+}
+
+static const struct apple_pcie_cg_ops apple_fake_cg_ops = {
+	.rmw_port	= apple_fake_cg_rmw_port,
+	.rmw_phy	= apple_fake_cg_rmw_phy,
+};
+
+static void apple_pcie_default_ltr_compute_test(struct kunit *test)
+{
+	u32 out = 0;
+
+	/* Negative control: non-zero firmware LTR must be preserved. */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_compute_default_ltr(0x10031003U, 0, &out));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_compute_default_ltr(0x00000001U, 0x10081008U, &out));
+
+	/* Positive proof: zero LTR uses APPLE_PCIE_DEFAULT_LTR_REG. */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_compute_default_ltr(0, 0, &out));
+	KUNIT_EXPECT_EQ(test, out, 0x10081008U);
+
+	/* DT override takes precedence when current LTR is 0. */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_compute_default_ltr(0, 0x10041004U, &out));
+	KUNIT_EXPECT_EQ(test, out, 0x10041004U);
+}
+
+static void apple_pcie_l1ss_ctl1_clkreq_and_ltr_gate_test(struct kunit *test)
+{
+	struct apple_pcie_fake_l1ss *f;
+	int ret;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	f->pcap = PCI_L1SS_CAP_L1_PM_SS | PCI_L1SS_CTL1_L1SS_MASK;
+	f->ccap = PCI_L1SS_CAP_L1_PM_SS | PCI_L1SS_CTL1_L1SS_MASK;
+
+	/* Negative control: no supports-clkreq => -EOPNOTSUPP, zero writes. */
+	ret = apple_pcie_l1ss_apply_ctl1(&apple_fake_l1ss_ops, f,
+					 APPLE_PCIE_L1SS_DEFAULT_CTL1,
+					 false, true);
+	KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, f->nwrites, 0U);
+
+	/* Negative control: child lacks L1_PM_SS capability => -EOPNOTSUPP. */
+	f->ccap = 0;
+	ret = apple_pcie_l1ss_apply_ctl1(&apple_fake_l1ss_ops, f,
+					 APPLE_PCIE_L1SS_DEFAULT_CTL1,
+					 true, true);
+	KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, f->nwrites, 0U);
+
+	/* Without LTR path, ASPM L1.2 MUST be masked off (PCIe Spec 5.5.4). */
+	f->ccap = PCI_L1SS_CAP_L1_PM_SS | PCI_L1SS_CTL1_L1SS_MASK;
+	ret = apple_pcie_l1ss_apply_ctl1(&apple_fake_l1ss_ops, f,
+					 APPLE_PCIE_L1SS_DEFAULT_CTL1,
+					 true, false);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, f->pctl1 & PCI_L1SS_CTL1_ASPM_L1_2, 0U);
+	KUNIT_EXPECT_EQ(test, f->cctl1 & PCI_L1SS_CTL1_ASPM_L1_2, 0U);
+	KUNIT_EXPECT_EQ(test, f->pctl1 & PCI_L1SS_CTL1_ASPM_L1_1,
+			PCI_L1SS_CTL1_ASPM_L1_1);
+	KUNIT_EXPECT_EQ(test, f->cctl1 & PCI_L1SS_CTL1_ASPM_L1_1,
+			PCI_L1SS_CTL1_ASPM_L1_1);
+}
+
+static void apple_pcie_l1ss_ctl1_87us_threshold_order_test(struct kunit *test)
+{
+	struct apple_pcie_fake_l1ss *f;
+	int ret;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	f->pcap = PCI_L1SS_CAP_L1_PM_SS | PCI_L1SS_CTL1_L1SS_MASK;
+	f->ccap = PCI_L1SS_CAP_L1_PM_SS | PCI_L1SS_CTL1_L1SS_MASK;
+	/* Start with L1.2 already enabled and parent CM_RESTORE_TIME = 0x28. */
+	f->pctl1 = FIELD_PREP(PCI_L1SS_CTL1_CM_RESTORE_TIME, 0x28) |
+		   PCI_L1SS_CTL1_ASPM_L1_2 | PCI_L1SS_CTL1_PCIPM_L1_2;
+	f->cctl1 = PCI_L1SS_CTL1_ASPM_L1_2 | PCI_L1SS_CTL1_PCIPM_L1_2;
+
+	ret = apple_pcie_l1ss_apply_ctl1(&apple_fake_l1ss_ops, f,
+					 APPLE_PCIE_L1SS_DEFAULT_CTL1,
+					 true, true);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	/* 6 writes: clr child L1.2 -> clr parent L1.2 -> wr parent th -> wr child th -> en parent -> en child */
+	KUNIT_ASSERT_EQ(test, f->nwrites, 6U);
+	KUNIT_EXPECT_EQ(test, f->writes[0].kind, L1SS_OP_WR_CHILD);
+	KUNIT_EXPECT_EQ(test, f->writes[0].val & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, f->writes[1].kind, L1SS_OP_WR_PARENT);
+	KUNIT_EXPECT_EQ(test, f->writes[1].val & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, f->writes[2].kind, L1SS_OP_WR_PARENT);
+	KUNIT_EXPECT_EQ(test, f->writes[2].val, 0x40552800U);
+	KUNIT_EXPECT_EQ(test, f->writes[3].kind, L1SS_OP_WR_CHILD);
+	KUNIT_EXPECT_EQ(test, f->writes[3].val, 0x40550000U);
+	KUNIT_EXPECT_EQ(test, f->writes[4].kind, L1SS_OP_WR_PARENT);
+	KUNIT_EXPECT_EQ(test, f->writes[4].val, 0x4055280FU);
+	KUNIT_EXPECT_EQ(test, f->writes[5].kind, L1SS_OP_WR_CHILD);
+	KUNIT_EXPECT_EQ(test, f->writes[5].val, 0x4055000FU);
+	KUNIT_EXPECT_EQ(test, f->pctl1, 0x4055280FU);
+	KUNIT_EXPECT_EQ(test, f->cctl1, 0x4055000FU);
+}
+
+static void apple_pcie_refclk_cg_gen3_and_gen4_test(struct kunit *test)
+{
+	struct apple_pcie_fake_cg *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	/* Gen3 (T8103 M1): clears PORT_REFCLK_CGDIS & PORT_APPCLK_CGDIS. */
+	f->port_refclk_val = PORT_REFCLK_EN | PORT_REFCLK_CGDIS;
+	f->port_appclk_val = PORT_APPCLK_EN | PORT_APPCLK_CGDIS;
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, false, false,
+					PORT_REFCLK, true, false);
+	KUNIT_EXPECT_EQ(test, f->port_refclk_val, PORT_REFCLK_EN);
+	KUNIT_EXPECT_EQ(test, f->port_appclk_val, PORT_APPCLK_EN);
+	KUNIT_EXPECT_EQ(test, f->phy_writes, 0U);
+
+	/* Gen3 with apple,no-refclk-gating: sets PORT_REFCLK_CGDIS. */
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, false, true,
+					PORT_REFCLK, true, false);
+	KUNIT_EXPECT_EQ(test, f->port_refclk_val, PORT_REFCLK_EN | PORT_REFCLK_CGDIS);
+
+	/* Gen4+ (T602x-T8152): enables PHY_LANE_CFG[31:30] (bit 31 REFCLK gate). */
+	f->phy_lane_cfg_val = PHY_LANE_CFG_REFCLKEN;
+	f->port_appclk_val = PORT_APPCLK_EN | PORT_APPCLK_CGDIS;
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, false, false,
+					0, true, false);
+	KUNIT_EXPECT_EQ(test, f->phy_lane_cfg_val,
+			PHY_LANE_CFG_REFCLKEN | PHY_LANE_CFG_REFCLKCGEN);
+	KUNIT_EXPECT_EQ(test, f->port_appclk_val, PORT_APPCLK_EN);
+
+	/* Gen4+ with apple,no-refclk-gating: clears PHY_LANE_CFG_REFCLKCGEN. */
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, false, true,
+					0, true, false);
+	KUNIT_EXPECT_EQ(test, f->phy_lane_cfg_val, PHY_LANE_CFG_REFCLKEN);
+
+	/* retain_clocks (T8140/T6050): zero writes. */
+	f->port_writes = 0;
+	f->phy_writes = 0;
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, true, false,
+					0, true, false);
+	KUNIT_EXPECT_EQ(test, f->port_writes, 0U);
+	KUNIT_EXPECT_EQ(test, f->phy_writes, 0U);
+
+	/* Tunneled (PCIe-C): leaves PORT_APPCLK untouched. */
+	f->port_appclk_val = PORT_APPCLK_EN | PORT_APPCLK_CGDIS;
+	apple_pcie_port_apply_refclk_cg(&apple_fake_cg_ops, f, false, false,
+					0, false, true);
+	KUNIT_EXPECT_EQ(test, f->port_appclk_val, PORT_APPCLK_EN | PORT_APPCLK_CGDIS);
+}
+
+static void apple_pcie_gen4_cg_tunables_guard_test(struct kunit *test)
+{
+	struct apple_pcie_fake_cg *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	/* Negative controls: T8103 (0x8A8/0x8AC collide with RID2SID!), tunneled, retain_clocks. */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t8103_hw));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t8103_pciec_hw));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t8142_pciec_hw));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t8140_hw));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t6050_hw));
+	KUNIT_EXPECT_EQ(test, f->port_writes, 0U);
+
+	/* Positive proof: Gen4+ conventional controllers set bit 0 on 0x140/0x8A8/0x8AC. */
+	f->tun_140 = 0xABCD0000U;
+	f->tun_8a8 = 0x12340000U;
+	f->tun_8ac = 0x56780000U;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_port_apply_gen4_cg_tunables(&apple_fake_cg_ops, f, &t8132_hw));
+	KUNIT_EXPECT_EQ(test, f->tun_140, 0xABCD0001U);
+	KUNIT_EXPECT_EQ(test, f->tun_8a8, 0x12340001U);
+	KUNIT_EXPECT_EQ(test, f->tun_8ac, 0x56780001U);
+	KUNIT_EXPECT_TRUE(test, apple_pcie_port_can_apply_gen4_cg_tunables(&t602x_hw));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_port_can_apply_gen4_cg_tunables(&t6030_hw));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_port_can_apply_gen4_cg_tunables(&t6041_hw));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_port_can_apply_gen4_cg_tunables(&t8152_hw));
+}
+
+static struct kunit_case apple_pcie_aspm_refclk_test_cases[] = {
+	KUNIT_CASE(apple_pcie_default_ltr_compute_test),
+	KUNIT_CASE(apple_pcie_l1ss_ctl1_clkreq_and_ltr_gate_test),
+	KUNIT_CASE(apple_pcie_l1ss_ctl1_87us_threshold_order_test),
+	KUNIT_CASE(apple_pcie_refclk_cg_gen3_and_gen4_test),
+	KUNIT_CASE(apple_pcie_gen4_cg_tunables_guard_test),
+	{}
+};
+
+static struct kunit_suite apple_pcie_aspm_refclk_test_suite = {
+	.name = "apple-pcie-aspm-refclk",
+	.test_cases = apple_pcie_aspm_refclk_test_cases,
+};
+kunit_test_suite(apple_pcie_aspm_refclk_test_suite);
