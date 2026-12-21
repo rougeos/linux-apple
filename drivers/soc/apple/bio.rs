@@ -731,38 +731,41 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 /// (without a label: the account's records are fprintd's, by identity).
 /// fprintd deletes any of its prints a list lacks, so a list without the
 /// accounts' identities would delete prints a match still answers.
-fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> List {
-    let mut out = List {
-        count: 0,
-        reserved: 0,
-        id: [Identity::ZERO; MAX_IDENTITIES],
-    };
+fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> Result<KBox<List>> {
+    // `List` is 4,616 bytes; keep it off the kernel stack.
+    let raw = KBox::<List>::new_uninit(GFP_KERNEL | kernel::alloc::flags::__GFP_ZERO)?;
+    // SAFETY: `List` is `#[repr(C)]` containing only `u32` and byte arrays
+    // (`[Identity; MAX_IDENTITIES]`), so all-zero bytes are a valid `List`.
+    let mut out = unsafe { raw.assume_init() };
     for entry in index.entries.iter() {
-        if out.count as usize >= MAX_IDENTITIES {
+        let idx = out.count as usize;
+        if idx >= MAX_IDENTITIES {
             break;
         }
-        out.id[out.count as usize] = *entry;
+        out.id[idx] = *entry;
         out.count += 1;
     }
     for uuid in accounts {
-        if out.count as usize >= MAX_IDENTITIES {
+        let idx = out.count as usize;
+        if idx >= MAX_IDENTITIES {
             break;
         }
-        if *uuid == [0; UUID_LEN] || out.id[..out.count as usize].iter().any(|id| id.uuid == *uuid) {
+        if *uuid == [0; UUID_LEN] || out.id[..idx].iter().any(|id| id.uuid == *uuid) {
             continue;
         }
-        out.id[out.count as usize] = Identity { uuid: *uuid, label: [0; LABEL_LEN] };
+        out.id[idx] = Identity { uuid: *uuid, label: [0; LABEL_LEN] };
         out.count += 1;
     }
-    out
+    Ok(out)
 }
 
+#[inline(never)]
 fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    let out = listed(ctx.index, ctx.account_identities);
+    let out = listed(ctx.index, ctx.account_identities)?;
 
     UserSlice::new(user, core::mem::size_of::<List>())
         .writer()
-        .write(&out)?;
+        .write(&*out)?;
     ok()
 }
 
@@ -800,14 +803,14 @@ mod list_accounts_tests {
         let shared = Identity { uuid: [1; UUID_LEN], label: [b'x'; LABEL_LEN] };
         assert!(index.insert(shared).is_ok());
         let accounts = [[2; UUID_LEN], [1; UUID_LEN], [0; UUID_LEN], [2; UUID_LEN], [3; UUID_LEN]];
-        let out = listed(&index, &accounts);
+        let out = listed(&index, &accounts).unwrap();
         assert_eq!(out.count, 3);
         assert_eq!(out.id[0].uuid, [1; UUID_LEN]);
         assert_eq!(out.id[0].label, [b'x'; LABEL_LEN]);
         assert_eq!(out.id[1].uuid, [2; UUID_LEN]);
         assert_eq!(out.id[1].label, [0; LABEL_LEN]);
         assert_eq!(out.id[2].uuid, [3; UUID_LEN]);
-        assert_eq!(listed(&index, &[]).count, 1);
+        assert_eq!(listed(&index, &[]).unwrap().count, 1);
     }
 }
 
