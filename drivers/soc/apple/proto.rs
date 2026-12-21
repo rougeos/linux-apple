@@ -7,11 +7,294 @@ use kernel::soc::apple::mailbox::Message;
 pub(crate) const EP_CONTROL: u8 = 0x00;
 pub(crate) const EP_DISCOVER: u8 = 0xFD;
 pub(crate) const EP_SHMEM: u8 = 0xFE;
+pub(crate) const EP_TIMEBASE: u8 = EP_SHMEM;
 pub(crate) const EP_BOOT: u8 = 0xFF;
 pub(crate) const EP_XARM: u8 = 0x13;
 pub(crate) const EP_SBIO: u8 = 0x08;
 pub(crate) const EP_SCRD: u8 = 0x0a;
 pub(crate) const EP_SKS: u8 = 0x12;
+
+/// Post-wake timebase synchronization opcode on fixed endpoint `0xFE`.
+pub(crate) const OP_TIMEBASE_SYNC: u8 = 0x01;
+
+/// Dynamic endpoint 4CC names (big-endian ASCII words on `EP 0xFD` `opcode 0x00`).
+pub(crate) const NAME_CNTL: u32 = u32::from_be_bytes(*b"cntl");
+pub(crate) const NAME_XARM: u32 = u32::from_be_bytes(*b"xarm");
+pub(crate) const NAME_XARS: u32 = u32::from_be_bytes(*b"xars");
+pub(crate) const NAME_SBIO: u32 = u32::from_be_bytes(*b"sbio");
+pub(crate) const NAME_SKS: u32 = u32::from_be_bytes(*b"sks ");
+pub(crate) const NAME_SCRD: u32 = u32::from_be_bytes(*b"scrd");
+pub(crate) const NAME_STAC: u32 = u32::from_be_bytes(*b"stac");
+pub(crate) const NAME_HDCP: u32 = u32::from_be_bytes(*b"hdcp");
+pub(crate) const NAME_PNON: u32 = u32::from_be_bytes(*b"pnon");
+pub(crate) const NAME_SSE: u32 = u32::from_be_bytes(*b"sse ");
+pub(crate) const NAME_HIBE: u32 = u32::from_be_bytes(*b"hibe");
+pub(crate) const NAME_SKDL: u32 = u32::from_be_bytes(*b"skdl");
+pub(crate) const NAME_SREP: u32 = u32::from_be_bytes(*b"srep");
+
+/// Driver-handled dynamic SEP endpoint roles mapped from `EP 0xFD` 4CC names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndpointRole {
+    Control,
+    Xarm,
+    Xars,
+    Sbio,
+    Sks,
+    Scrd,
+    Stac,
+    Hdcp,
+    Pnon,
+    Sse,
+    Hibe,
+    Skdl,
+    Srep,
+}
+
+impl EndpointRole {
+    pub(crate) const fn from_name(name: u32) -> Option<Self> {
+        match name {
+            NAME_CNTL => Some(Self::Control),
+            NAME_XARM => Some(Self::Xarm),
+            NAME_XARS => Some(Self::Xars),
+            NAME_SBIO => Some(Self::Sbio),
+            NAME_SKS => Some(Self::Sks),
+            NAME_SCRD => Some(Self::Scrd),
+            NAME_STAC => Some(Self::Stac),
+            NAME_HDCP => Some(Self::Hdcp),
+            NAME_PNON => Some(Self::Pnon),
+            NAME_SSE => Some(Self::Sse),
+            NAME_HIBE => Some(Self::Hibe),
+            NAME_SKDL => Some(Self::Skdl),
+            NAME_SREP => Some(Self::Srep),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn default_id(self) -> u8 {
+        match self {
+            Self::Control => EP_CONTROL,
+            Self::Xarm => EP_XARM,
+            Self::Xars => 0x10,
+            Self::Sbio => EP_SBIO,
+            Self::Sks => EP_SKS,
+            Self::Scrd => EP_SCRD,
+            Self::Stac => 0x18,
+            Self::Hdcp => 0x0e,
+            Self::Pnon => 0x15,
+            Self::Sse => 0x0c,
+            Self::Hibe => 0x14,
+            Self::Skdl => 0x17,
+            Self::Srep => 0x1b,
+        }
+    }
+
+    pub(crate) const fn from_default_id(id: u8) -> Option<Self> {
+        match id {
+            EP_CONTROL => Some(Self::Control),
+            EP_XARM => Some(Self::Xarm),
+            0x10 => Some(Self::Xars),
+            EP_SBIO => Some(Self::Sbio),
+            EP_SKS => Some(Self::Sks),
+            EP_SCRD => Some(Self::Scrd),
+            0x18 => Some(Self::Stac),
+            0x0e => Some(Self::Hdcp),
+            0x15 => Some(Self::Pnon),
+            0x0c => Some(Self::Sse),
+            0x14 => Some(Self::Hibe),
+            0x17 => Some(Self::Skdl),
+            0x1b => Some(Self::Srep),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const MAX_ENDPOINTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EndpointEntry {
+    pub(crate) id: u8,
+    pub(crate) name: Option<u32>,
+    pub(crate) role: Option<EndpointRole>,
+    pub(crate) configured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoverResult {
+    Registered,
+    Duplicate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoverError {
+    ReservedOrInvalid,
+    IdConflict {
+        id: u8,
+        existing_name: u32,
+        new_name: u32,
+    },
+    NameConflict {
+        name: u32,
+        existing_id: u8,
+        new_id: u8,
+    },
+    TableFull,
+}
+
+/// Strict 1:1 dynamic endpoint directory populated by `EP 0xFD` discovery.
+///
+/// Rejects conflicting `(id, 4CC)` re-advertisements and resolves RX/TX routing
+/// dynamically without falling back to a reassigned static ID.
+pub(crate) struct EndpointTable {
+    pub(crate) eps: KVec<EndpointEntry>,
+    conflicts: u32,
+}
+
+impl EndpointTable {
+    pub(crate) fn new() -> Self {
+        EndpointTable {
+            eps: KVec::new(),
+            conflicts: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn conflicts(&self) -> u32 {
+        self.conflicts
+    }
+
+    pub(crate) fn register_descriptor(
+        &mut self,
+        id: u8,
+        name: u32,
+    ) -> core::result::Result<DiscoverResult, DiscoverError> {
+        if id >= EP_DISCOVER || name == 0 {
+            self.conflicts = self.conflicts.saturating_add(1);
+            return Err(DiscoverError::ReservedOrInvalid);
+        }
+
+        if let Some(existing_idx) = self.eps.iter().position(|e| e.id == id) {
+            if let Some(existing_name) = self.eps[existing_idx].name {
+                if existing_name == name {
+                    return Ok(DiscoverResult::Duplicate);
+                }
+                self.conflicts = self.conflicts.saturating_add(1);
+                return Err(DiscoverError::IdConflict {
+                    id,
+                    existing_name,
+                    new_name: name,
+                });
+            }
+            if let Some(other) = self.eps.iter().find(|e| e.name == Some(name) && e.id != id) {
+                self.conflicts = self.conflicts.saturating_add(1);
+                return Err(DiscoverError::NameConflict {
+                    name,
+                    existing_id: other.id,
+                    new_id: id,
+                });
+            }
+            self.eps[existing_idx].name = Some(name);
+            self.eps[existing_idx].role = EndpointRole::from_name(name);
+            return Ok(DiscoverResult::Registered);
+        }
+
+        if let Some(other) = self.eps.iter().find(|e| e.name == Some(name)) {
+            self.conflicts = self.conflicts.saturating_add(1);
+            return Err(DiscoverError::NameConflict {
+                name,
+                existing_id: other.id,
+                new_id: id,
+            });
+        }
+
+        if self.eps.len() >= MAX_ENDPOINTS {
+            return Err(DiscoverError::TableFull);
+        }
+        self.eps
+            .push(
+                EndpointEntry {
+                    id,
+                    name: Some(name),
+                    role: EndpointRole::from_name(name),
+                    configured: false,
+                },
+                GFP_KERNEL,
+            )
+            .map_err(|_| DiscoverError::TableFull)?;
+        Ok(DiscoverResult::Registered)
+    }
+
+    pub(crate) fn register_config(
+        &mut self,
+        id: u8,
+    ) -> core::result::Result<Option<EndpointRole>, DiscoverError> {
+        if id >= EP_DISCOVER {
+            self.conflicts = self.conflicts.saturating_add(1);
+            return Err(DiscoverError::ReservedOrInvalid);
+        }
+        if let Some(entry) = self.eps.iter_mut().find(|e| e.id == id) {
+            entry.configured = true;
+            return Ok(entry.role);
+        }
+        if self.eps.len() >= MAX_ENDPOINTS {
+            return Err(DiscoverError::TableFull);
+        }
+        self.eps
+            .push(
+                EndpointEntry {
+                    id,
+                    name: None,
+                    role: None,
+                    configured: true,
+                },
+                GFP_KERNEL,
+            )
+            .map_err(|_| DiscoverError::TableFull)?;
+        Ok(None)
+    }
+
+    /// Resolves an incoming dynamic mailbox endpoint ID to its driver role.
+    /// If `id` was bound to a 4CC name via `EP 0xFD`, that binding is
+    /// authoritative (never falling back to an unrelated static ID). Otherwise,
+    /// falls back to the static default ID only if that role has not been
+    /// dynamically assigned to a different ID.
+    pub(crate) fn resolve_rx(&self, id: u8) -> Option<EndpointRole> {
+        if id >= EP_DISCOVER {
+            return None;
+        }
+        if let Some(entry) = self.eps.iter().find(|e| e.id == id) {
+            if entry.name.is_some() {
+                return entry.role;
+            }
+        }
+        let default_role = EndpointRole::from_default_id(id)?;
+        if self
+            .eps
+            .iter()
+            .any(|e| e.role == Some(default_role) && e.id != id)
+        {
+            return None;
+        }
+        Some(default_role)
+    }
+
+    /// Returns the dynamically discovered ID for `role`, or its static default
+    /// before discovery completes.
+    pub(crate) fn id_for_role(&self, role: EndpointRole) -> u8 {
+        self.eps
+            .iter()
+            .find(|e| e.role == Some(role))
+            .map_or(role.default_id(), |e| e.id)
+    }
+
+    pub(crate) fn has_id(&self, id: u8) -> bool {
+        self.eps.iter().any(|e| e.id == id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_role(&self, role: EndpointRole) -> bool {
+        self.eps.iter().any(|e| e.role == Some(role))
+    }
+}
 
 /// The exact 8 dynamic SEP endpoints excluded from per-endpoint power
 /// management: `cntl`, `log `, `arts`, `artr`, `xarm`,
@@ -54,6 +337,86 @@ pub(crate) const MSG_SET_SHMEM: u64 = 0x18;
 pub(crate) const MSG_BOOT_TZ0_ACK1: u64 = 0x69;
 pub(crate) const MSG_BOOT_TZ0_ACK2: u64 = 0xd2;
 pub(crate) const MSG_BOOT_IMG4_ACK: u64 = 0x6a;
+/// SEPROM / SEPOS fatal boot errors and streamed panic log opcode (`EP 0xFF`).
+pub(crate) const MSG_BOOT_ERR_C6: u64 = 0xc6;
+pub(crate) const MSG_BOOT_ERR_C9: u64 = 0xc9;
+pub(crate) const MSG_BOOT_PANIC_LOG: u64 = 0xca;
+
+pub(crate) const PANIC_LINE_MAX: usize = 128;
+
+/// Bounded line decoder for `EP 0xFF` `opcode = 0xCA` SEPROM/SEPOS panic words.
+///
+/// Accumulates 4-byte little-endian ASCII chunks into a fixed 128-byte line
+/// buffer, sanitizing non-printable bytes to `.`, skipping NUL/CR padding, and
+/// invoking caller callbacks whenever a newline or line-length bound is reached.
+pub(crate) struct PanicLogDecoder {
+    buf: [u8; PANIC_LINE_MAX],
+    len: usize,
+    words: u32,
+    lines_flushed: u32,
+}
+
+impl PanicLogDecoder {
+    pub(crate) const fn new() -> Self {
+        PanicLogDecoder {
+            buf: [0u8; PANIC_LINE_MAX],
+            len: 0,
+            words: 0,
+            lines_flushed: 0,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Result<KBox<Self>> {
+        Ok(KBox::new(Self::new(), GFP_KERNEL)?)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn words(&self) -> u32 {
+        self.words
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn lines_flushed(&self) -> u32 {
+        self.lines_flushed
+    }
+
+    /// Feeds one `0xCA` mailbox word (`data_lo`, 4 LE ASCII bytes) and emits any
+    /// completed lines via `emit`.
+    pub(crate) fn push_word<F: FnMut(&str)>(&mut self, data_lo: u32, mut emit: F) {
+        self.words = self.words.saturating_add(1);
+        for byte in data_lo.to_le_bytes() {
+            match byte {
+                0 | b'\r' => {}
+                b'\n' => self.flush(&mut emit),
+                b => {
+                    let clean = if b.is_ascii_graphic() || b == b' ' || b == b'\t' {
+                        b
+                    } else {
+                        b'.'
+                    };
+                    self.buf[self.len] = clean;
+                    self.len += 1;
+                    if self.len == PANIC_LINE_MAX {
+                        self.flush(&mut emit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes any buffered partial panic line via `emit`.
+    pub(crate) fn flush<F: FnMut(&str)>(&mut self, mut emit: F) {
+        if self.len == 0 {
+            return;
+        }
+        if let Ok(line) = core::str::from_utf8(&self.buf[..self.len]) {
+            emit(line);
+        }
+        self.len = 0;
+        self.lines_flushed = self.lines_flushed.saturating_add(1);
+    }
+}
 
 // 4 KiB units even though CPU pages are 16 KiB
 pub(crate) const IOVA_SHIFT: u32 = 12;
@@ -128,8 +491,20 @@ pub(crate) const SLEEP_REPLY_MASK: u64 = (1 << MSG_PARAM_SHIFT) - 1;
 // The answer in the trace, 0x0000_0000_0001_0800.
 static_assert!(0x0000_0000_0001_0800 & SLEEP_REPLY_MASK == SLEEP_REPLY);
 
-/// How long the enclave gets to answer the sleep request.
-pub(crate) const SLEEP_TIMEOUT_MS: u32 = 5000;
+/// 15 s sleep ack timeout.
+pub(crate) const SLEEP_TIMEOUT_MS: u32 = 15_000;
+
+/// Encodes a post-wake timebase synchronization message on fixed `EP 0xFE` (`opcode = 0x01`).
+pub(crate) const fn encode_timebase_sync(data: u32) -> Message {
+    Message {
+        msg0: (EP_TIMEBASE as u64)
+            | ((OP_TIMEBASE_SYNC as u64) << MSG_TYPE_SHIFT)
+            | ((data as u64) << MSG_DATA_SHIFT),
+        msg1: 0,
+    }
+}
+
+static_assert!(encode_timebase_sync(0).msg0 == 0x0000_0000_0001_00fe);
 
 /// The first message macOS sends a gated enclave after a sleep. The contents
 /// vary from sleep to sleep, so it is taken to be a doorbell. This is one of them.
@@ -564,5 +939,149 @@ mod tests {
         for name in pm {
             assert!(!is_non_pm_endpoint_name(u32::from_be_bytes(name)));
         }
+    }
+
+    #[test]
+    fn sleep_timeout_and_wake_timebase_sync_constants() {
+        assert_eq!(SLEEP_TIMEOUT_MS, 15_000);
+        assert_eq!(op_sleep().timeout_ms(), 15_000);
+        assert_eq!(op_hibernate().timeout_ms(), 15_000);
+
+        let tb = encode_timebase_sync(0);
+        assert_eq!(tb.msg0, 0x0000_0000_0001_00fe);
+        assert_eq!(tb.msg1, 0);
+        let f = decode(&tb);
+        assert_eq!(f.ep, EP_TIMEBASE);
+        assert_eq!(f.tag, 0);
+        assert_eq!(f.ty, OP_TIMEBASE_SYNC);
+        assert_eq!(f.param, 0);
+        assert_eq!(f.data_lo, 0);
+
+        let tb_data = encode_timebase_sync(0x1234_5678);
+        let fd = decode(&tb_data);
+        assert_eq!(fd.ep, EP_TIMEBASE);
+        assert_eq!(fd.ty, OP_TIMEBASE_SYNC);
+        assert_eq!(fd.data_lo, 0x1234_5678);
+    }
+
+    #[test]
+    fn dynamic_endpoint_table_routes_renumbered_ids_and_rejects_conflicts() {
+        let mut table = EndpointTable::new();
+
+        // Before discovery, default static IDs resolve cleanly.
+        assert_eq!(table.resolve_rx(EP_SBIO), Some(EndpointRole::Sbio));
+        assert_eq!(table.id_for_role(EndpointRole::Sbio), EP_SBIO);
+
+        // Renumber `sbio` dynamically from 0x08 -> 0x20 and bind old 0x08 to `hilo`.
+        assert_eq!(
+            table.register_descriptor(0x20, NAME_SBIO),
+            Ok(DiscoverResult::Registered)
+        );
+        assert_eq!(table.resolve_rx(0x20), Some(EndpointRole::Sbio));
+        assert_eq!(table.id_for_role(EndpointRole::Sbio), 0x20);
+        // Old default ID 0x08 must no longer misroute to Sbio once Sbio moved!
+        assert_eq!(table.resolve_rx(EP_SBIO), None);
+
+        assert_eq!(
+            table.register_descriptor(EP_SBIO, u32::from_be_bytes(*b"hilo")),
+            Ok(DiscoverResult::Registered)
+        );
+        assert_eq!(table.resolve_rx(EP_SBIO), None);
+
+        // Idempotent duplicate advertisement is accepted cleanly.
+        assert_eq!(
+            table.register_descriptor(0x20, NAME_SBIO),
+            Ok(DiscoverResult::Duplicate)
+        );
+        assert_eq!(table.conflicts(), 0);
+
+        // Conflicting ID reuse (0x20 -> `sks `) MUST be rejected without overwriting.
+        assert_eq!(
+            table.register_descriptor(0x20, NAME_SKS),
+            Err(DiscoverError::IdConflict {
+                id: 0x20,
+                existing_name: NAME_SBIO,
+                new_name: NAME_SKS,
+            })
+        );
+        assert_eq!(table.resolve_rx(0x20), Some(EndpointRole::Sbio));
+
+        // Conflicting 4CC name re-binding (`sbio` -> 0x21) MUST be rejected.
+        assert_eq!(
+            table.register_descriptor(0x21, NAME_SBIO),
+            Err(DiscoverError::NameConflict {
+                name: NAME_SBIO,
+                existing_id: 0x20,
+                new_id: 0x21,
+            })
+        );
+        assert_eq!(table.resolve_rx(0x21), None);
+
+        // Reserved fixed endpoints (0xFD, 0xFE, 0xFF) and zero name MUST be rejected.
+        assert_eq!(
+            table.register_descriptor(EP_DISCOVER, NAME_SKS),
+            Err(DiscoverError::ReservedOrInvalid)
+        );
+        assert_eq!(
+            table.register_descriptor(0x22, 0),
+            Err(DiscoverError::ReservedOrInvalid)
+        );
+        assert_eq!(table.conflicts(), 4);
+    }
+
+    #[test]
+    fn panic_log_decoder_streams_lines_sanitizes_and_bounds() {
+        let mut dec = PanicLogDecoder::new();
+        let mut line_count = 0u32;
+        let mut first = [0u8; 32];
+        let mut first_len = 0usize;
+        let mut second = [0u8; 32];
+        let mut second_len = 0usize;
+
+        // "SEPOS panic\n\x1bOK" packed in 4-byte LE words with NUL tail padding.
+        let words = [
+            u32::from_le_bytes(*b"SEPO"),
+            u32::from_le_bytes(*b"S pa"),
+            u32::from_le_bytes(*b"nic\r"),
+            u32::from_le_bytes(*b"\n\x1bOK"),
+            u32::from_le_bytes(*b"!\0\0\0"),
+        ];
+        for w in words {
+            dec.push_word(w, |line| {
+                if line_count == 0 {
+                    first_len = line.len();
+                    first[..first_len].copy_from_slice(line.as_bytes());
+                }
+                line_count += 1;
+            });
+        }
+        assert_eq!(line_count, 1);
+        assert_eq!(&first[..first_len], b"SEPOS panic");
+
+        dec.flush(|line| {
+            second_len = line.len();
+            second[..second_len].copy_from_slice(line.as_bytes());
+            line_count += 1;
+        });
+        assert_eq!(line_count, 2);
+        assert_eq!(&second[..second_len], b".OK!");
+        assert_eq!(dec.words(), 5);
+        assert_eq!(dec.lines_flushed(), 2);
+
+        // Overlong line (> PANIC_LINE_MAX) splits cleanly at 128 bytes.
+        let mut splits = 0u32;
+        let mut split_len = 0usize;
+        let fill = u32::from_le_bytes(*b"AAAA");
+        for _ in 0..33 {
+            dec.push_word(fill, |line| {
+                splits += 1;
+                split_len = line.len();
+            });
+        }
+        assert_eq!(splits, 1);
+        assert_eq!(split_len, PANIC_LINE_MAX);
+        let mut tail_len = 0usize;
+        dec.flush(|line| tail_len = line.len());
+        assert_eq!(tail_len, 4);
     }
 }

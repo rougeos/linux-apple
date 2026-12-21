@@ -145,6 +145,9 @@ static_assert!(STATUS_IDENTIFIER + 2 <= STATUS_LEN);
 
 const CMD_LEN: usize = 7;
 const CMD_GET_STATUS: [u8; CMD_LEN] = [0x80, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// Fast sensor reset command tried before a full power-rail cycle.
+pub(crate) const CMD_SOFT_RESET: [u8; CMD_LEN] = [0x80, 0x14, 0x00, 0x07, 0x00, 0x00, 0x00];
+pub(crate) const SOFT_RESET_SETTLE_MS: u32 = 3;
 const CMD_IDLE: [u8; CMD_LEN] = [0x80, 0x30, 0x00, 0x07, 0x00, 0x00, 0x00];
 const CMD_START_CAPTURE: [u8; CMD_LEN] = [0x80, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00];
 // Stops imaging but keeps the finger detector running: the sensor falls to
@@ -309,6 +312,72 @@ fn command(cmd: &[u8; CMD_LEN]) -> Result<()> {
 
 pub(crate) fn idle() -> Result<()> {
     command(&CMD_IDLE)
+}
+
+/// Sends a fast soft-reset command to the biometric sensor.
+#[allow(dead_code)]
+pub(crate) fn soft_reset() -> Result<()> {
+    command(&CMD_SOFT_RESET)
+}
+
+/// Outcome of a fast-first ESD / fault recovery pass on the biometric sensor.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryOutcome {
+    /// Sensor responded to soft reset and returned to `STATE_IDLE`.
+    SoftResetIdle,
+    /// Sensor responded to soft reset and needs patch/calibration reload.
+    SoftResetNeedsPatch,
+    /// Soft reset did not restore a valid state; fell back to full rail power-cycle.
+    PowerCycled,
+    /// Both soft reset and full power-cycle failed.
+    Failed,
+}
+
+/// Attempts fast soft-reset recovery first, falling back to full rail
+/// power-cycling if the sensor stays silent or unrecovered.
+#[allow(dead_code)]
+pub(crate) fn recover_esd_with<FSend, FStatus, FPower>(
+    mut send_soft_reset: FSend,
+    mut read_status: FStatus,
+    mut do_power_cycle: FPower,
+) -> RecoveryOutcome
+where
+    FSend: FnMut(&[u8; CMD_LEN]) -> Result<()>,
+    FStatus: FnMut() -> Result<Status>,
+    FPower: FnMut() -> bool,
+{
+    if send_soft_reset(&CMD_SOFT_RESET).is_ok() {
+        if let Ok(st) = read_status() {
+            if !st.is_silent() {
+                if st.state == STATE_IDLE {
+                    return RecoveryOutcome::SoftResetIdle;
+                }
+                if st.state == STATE_NEEDS_PATCH {
+                    return RecoveryOutcome::SoftResetNeedsPatch;
+                }
+            }
+        }
+    }
+    if do_power_cycle() {
+        RecoveryOutcome::PowerCycled
+    } else {
+        RecoveryOutcome::Failed
+    }
+}
+
+/// Hardware wrapper for fast-first sensor ESD recovery.
+#[allow(dead_code)]
+pub(crate) fn recover_esd() -> RecoveryOutcome {
+    recover_esd_with(
+        |cmd| {
+            command(cmd)?;
+            fsleep(Delta::from_millis(i64::from(SOFT_RESET_SETTLE_MS)));
+            Ok(())
+        },
+        status,
+        power_cycle,
+    )
 }
 
 pub(crate) fn start_capture() -> Result<()> {
@@ -1002,5 +1071,61 @@ mod status_tests {
                 assert_eq!(Status::parse(&bytes).finger_off(), off);
             }
         }
+    }
+
+    #[test]
+    fn soft_reset_framing_and_fast_esd_recovery_before_power_cycle() {
+        assert_eq!(CMD_SOFT_RESET, [0x80, 0x14, 0x00, 0x07, 0x00, 0x00, 0x00]);
+
+        // Case 1: soft reset succeeds and sensor reports IDLE -> no power-cycle needed.
+        let mut saw_cmd = [0u8; CMD_LEN];
+        let mut power_cycles = 0u32;
+        let out = recover_esd_with(
+            |cmd| {
+                saw_cmd = *cmd;
+                Ok(())
+            },
+            || Ok(Status::parse(&IDLE_LIFTED)),
+            || {
+                power_cycles += 1;
+                true
+            },
+        );
+        assert_eq!(saw_cmd, CMD_SOFT_RESET);
+        assert_eq!(out, RecoveryOutcome::SoftResetIdle);
+        assert_eq!(power_cycles, 0);
+
+        // Case 2: soft reset succeeds and sensor reports STATE_NEEDS_PATCH -> no power-cycle.
+        let out = recover_esd_with(
+            |_| Ok(()),
+            || Ok(Status::parse(&rx(STATE_NEEDS_PATCH, 0, 0x0c, [0; 4]))),
+            || {
+                power_cycles += 1;
+                true
+            },
+        );
+        assert_eq!(out, RecoveryOutcome::SoftResetNeedsPatch);
+        assert_eq!(power_cycles, 0);
+
+        // Case 3: soft reset SPI fault -> falls back to full power-cycle.
+        let out = recover_esd_with(
+            |_| Err(EIO),
+            || Ok(Status::parse(&IDLE_LIFTED)),
+            || {
+                power_cycles += 1;
+                true
+            },
+        );
+        assert_eq!(out, RecoveryOutcome::PowerCycled);
+        assert_eq!(power_cycles, 1);
+
+        // Case 4: soft reset returns silent status and power-cycle also fails -> Failed.
+        let silent = [0u8; STATUS_XFER_LEN];
+        let out = recover_esd_with(
+            |_| Ok(()),
+            || Ok(Status::parse(&silent)),
+            || false,
+        );
+        assert_eq!(out, RecoveryOutcome::Failed);
     }
 }
