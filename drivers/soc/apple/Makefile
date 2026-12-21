@@ -63,6 +63,7 @@ obj-$(CONFIG_APPLE_AOP_VOICETRIGGER) += aop_voicetrigger.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
 obj-$(CONFIG_APPLE_SEP_HDCP_INTERFACE) += hdcp_shim.o
+obj-$(CONFIG_APPLE_SEP_STAC_INTERFACE) += stac_shim.o
 obj-$(CONFIG_APPLE_TOUCHID_BUSY) += touchid_busy.o
 
 obj-$(CONFIG_APPLE_SEP) += apple-sep.o
