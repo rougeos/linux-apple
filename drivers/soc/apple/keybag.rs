@@ -405,6 +405,27 @@ pub(crate) fn replace_wrapped(
     )
 }
 
+/// Replaces both the wrapped keybag blob and its secret after a confirmed
+/// `OP_SKS_CHANGE_SECRET` (`0x07`) rotation (`SEP_KEY_CLEAR`). Keeps the
+/// existing bag UUID and provenance so the enclave's xART slot is updated in
+/// place without ever orphaning a keybag.
+pub(crate) fn replace_secret_and_wrapped(
+    slot: Slot,
+    fresh: &[u8],
+    uuid: &[u8; UUID_LEN],
+    provenance: UuidProvenance,
+    new_secret: &[u8],
+) -> Result<()> {
+    if fresh.is_empty()
+        || fresh.len() > MAX_WRAPPED
+        || new_secret.is_empty()
+        || new_secret.len() > MAX_WRAPPED
+    {
+        return Err(EINVAL);
+    }
+    write_record(slot, provenance.state(), fresh, uuid, new_secret)
+}
+
 fn write_record(
     slot: Slot,
     state: u32,
@@ -510,6 +531,54 @@ mod tests {
         let mut version = good;
         version[OFF_VERSION] = 1;
         assert_eq!(decode_intent(&version), Err(ENOTSYNC));
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_secret_header_changes_checksum_and_length() -> Result<()> {
+        let uuid = [0x42u8; UUID_LEN];
+        let wrapped_old = [0x11u8; 64];
+        let wrapped_new = [0x22u8; 64];
+        let secret_old = [0xAAu8; 32];
+        let secret_new = [0xBBu8; 32];
+        let h_old = header(
+            UuidProvenance::AsGenerated.state(),
+            &wrapped_old,
+            &uuid,
+            &secret_old,
+        )?;
+        let h_new = header(
+            UuidProvenance::AsGenerated.state(),
+            &wrapped_new,
+            &uuid,
+            &secret_new,
+        )?;
+        assert_ne!(h_old[OFF_CRC..OFF_CRC + 2], h_new[OFF_CRC..OFF_CRC + 2]);
+        assert_eq!(
+            &h_new[OFF_SECRET_LEN..OFF_SECRET_LEN + 4],
+            &(secret_new.len() as u32).to_le_bytes()
+        );
+        // Empty secret or empty wrapped blob is rejected before touching disk.
+        assert_eq!(
+            replace_secret_and_wrapped(
+                Slot::Identity,
+                &[],
+                &uuid,
+                UuidProvenance::AsGenerated,
+                &secret_new
+            ),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            replace_secret_and_wrapped(
+                Slot::Identity,
+                &wrapped_new,
+                &uuid,
+                UuidProvenance::AsGenerated,
+                &[]
+            ),
+            Err(EINVAL)
+        );
         Ok(())
     }
 }

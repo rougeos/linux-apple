@@ -78,7 +78,16 @@ pub(crate) const FEATURE_ATTEST: u32 = 0x40;
 /// `INFO.features`: `SYSKEY_PUB` (`oskgp`) and `SYSKEY_CERT` (`oskc2`) are
 /// available (read-only committed/factory system-key queries).
 pub(crate) const FEATURE_SYSKEY_INFO: u32 = 0x80;
-const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO;
+/// `INFO.features`: `SEP_KEY_DERIVE` (in-enclave P-256 ECDH `ock`) is available.
+pub(crate) const FEATURE_DERIVE: u32 = 0x4000_0000;
+/// `INFO.features`: `SEP_KEY_CLEAR` (identity keybag secret & ref-key rotation) is available.
+pub(crate) const FEATURE_CLEAR: u32 = 0x8000_0000;
+const FEATURES: u32 = FEATURE_CANCEL
+    | FEATURE_SEAL
+    | FEATURE_DERIVE
+    | FEATURE_CLEAR
+    | FEATURE_ATTEST
+    | FEATURE_SYSKEY_INFO;
 /// `INFO.features` (version 4): `CREATE_USER`, `SIGN_PASSWORD` and
 /// `UNSEAL_PASSWORD` are available (per-user key bags: the variant-5 key
 /// store only).
@@ -127,6 +136,11 @@ pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
 pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
+pub(crate) const DERIVE_SHARED_LEN: usize = 32;
+pub(crate) const DERIVE_MACHINE_KEY: u32 = 0x1;
+pub(crate) const CLEAR_ROTATE_KEYBAG: u32 = 0x1;
+pub(crate) const CLEAR_ROTATE_REFKEY: u32 = 0x2;
+pub(crate) const CLEAR_ALL: u32 = CLEAR_ROTATE_KEYBAG | CLEAR_ROTATE_REFKEY;
 
 /// `CREATE` flag: signing needs a Touch ID match of a currently enrolled
 /// finger, enforced by the enclave.
@@ -363,6 +377,27 @@ pub(crate) struct SyskeyCert {
     pub(crate) cert: [u8; SYSKEY_CERT_MAX],
 }
 
+/// `SEP_KEY_DERIVE`: in-enclave P-256 ECDH (`op 0x22 "ock"`).
+/// `shared` is wiped on drop so derived key material never lingers in kernel RAM.
+#[repr(C)]
+pub(crate) struct Derive {
+    pub(crate) flags: u32,
+    pub(crate) handle_len: u32,
+    pub(crate) peer_point: [u8; PUB_LEN],
+    pub(crate) reserved: [u8; 3],
+    pub(crate) shared: [u8; DERIVE_SHARED_LEN],
+    pub(crate) handle: [u8; HANDLE_MAX],
+}
+
+/// `SEP_KEY_CLEAR`: rotates identity keybag secret (`OP_SKS_CHANGE_SECRET`)
+/// and/or mints a fresh machine ref-key without wiping shared xART.
+#[repr(C)]
+pub(crate) struct Clear {
+    pub(crate) flags: u32,
+    pub(crate) generation: u32,
+    pub(crate) reserved: [u32; 2],
+}
+
 /// Test only (module parameter `key_selftest`, root): sign with a
 /// biometric key under a deliberately unsuitable context.
 #[repr(C)]
@@ -495,6 +530,8 @@ static_assert!(core::mem::size_of::<UnsealPassword>() == 2384 + 8 + PASSWORD_MAX
 static_assert!(core::mem::size_of::<Attest>() == 32 + HANDLE_MAX + ATTEST_SALT_MAX + ATTEST_DATA_MAX + ATTEST_MAX);
 static_assert!(core::mem::size_of::<SyskeyPub>() == 24 + SYSKEY_PUB_MAX);
 static_assert!(core::mem::size_of::<SyskeyCert>() == 32 + ATTEST_SALT_MAX + SYSKEY_CERT_MAX);
+static_assert!(core::mem::size_of::<Derive>() == 2156);
+static_assert!(core::mem::size_of::<Clear>() == 16);
 
 // SAFETY: `repr(C)` with no padding (the asserts above), so each value is a
 // faithful byte image and every bit pattern is a valid value.
@@ -543,6 +580,13 @@ unsafe impl kernel::transmute::FromBytes for SyskeyPub {}
 unsafe impl kernel::transmute::AsBytes for SyskeyCert {}
 // SAFETY: as above.
 unsafe impl kernel::transmute::FromBytes for SyskeyCert {}
+unsafe impl kernel::transmute::AsBytes for Derive {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for Derive {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for Clear {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for Clear {}
 
 pub(crate) const IOC_INFO: u32 = _IOR::<Info>(MAGIC, 0x20);
 pub(crate) const IOC_CREATE: u32 = _IOWR::<Create>(MAGIC, 0x21);
@@ -558,6 +602,72 @@ pub(crate) const IOC_UNSEAL_PASSWORD: u32 = _IOWR::<UnsealPassword>(MAGIC, 0x2a)
 pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x2b);
 pub(crate) const IOC_SYSKEY_PUB: u32 = _IOWR::<SyskeyPub>(MAGIC, 0x2c);
 pub(crate) const IOC_SYSKEY_CERT: u32 = _IOWR::<SyskeyCert>(MAGIC, 0x2d);
+pub(crate) const IOC_DERIVE: u32 = _IOWR::<Derive>(MAGIC, 0x70);
+pub(crate) const IOC_CLEAR: u32 = _IOWR::<Clear>(MAGIC, 0x71);
+
+// Compile-time check that no two ioctl numbers or feature bits collide.
+const _: () = {
+    const ALL_IOCS: &[u32] = &[
+        IOC_INFO,
+        IOC_CREATE,
+        IOC_SIGN,
+        IOC_PUBLIC,
+        IOC_SELFTEST,
+        IOC_CANCEL,
+        IOC_SEAL,
+        IOC_UNSEAL,
+        IOC_CREATE_USER,
+        IOC_SIGN_PASSWORD,
+        IOC_UNSEAL_PASSWORD,
+        IOC_ATTEST,
+        IOC_SYSKEY_PUB,
+        IOC_SYSKEY_CERT,
+        IOC_DERIVE,
+        IOC_CLEAR,
+    ];
+    let mut i = 0;
+    while i < ALL_IOCS.len() {
+        let mut j = i + 1;
+        while j < ALL_IOCS.len() {
+            assert!(ALL_IOCS[i] != ALL_IOCS[j]);
+            assert!((ALL_IOCS[i] & 0xff) != (ALL_IOCS[j] & 0xff));
+            j += 1;
+        }
+        i += 1;
+    }
+    const ALL_FEATURES: &[u32] = &[
+        FEATURE_CANCEL,
+        FEATURE_SEAL,
+        FEATURE_PASSWORD,
+        FEATURE_PERSISTENT_ATTEMPTS,
+        FEATURE_CONTEXTS,
+        FEATURE_ATTEST,
+        FEATURE_SYSKEY_INFO,
+        FEATURE_DERIVE,
+        FEATURE_CLEAR,
+    ];
+    let mut seen: u32 = 0;
+    let mut k = 0;
+    while k < ALL_FEATURES.len() {
+        let bit = ALL_FEATURES[k];
+        assert!(bit.is_power_of_two());
+        assert!((seen & bit) == 0);
+        seen |= bit;
+        k += 1;
+    }
+};
+
+impl Derive {
+    fn wipe_shared(&mut self) {
+        crate::image::wipe(&mut self.shared);
+    }
+}
+
+impl Drop for Derive {
+    fn drop(&mut self) {
+        self.wipe_shared();
+    }
+}
 
 /// A sealed secret's plaintext never outlives the request that carries it:
 /// `SEAL` brings it in, `UNSEAL` takes it out.
@@ -626,6 +736,8 @@ pub(crate) enum KeyRequest {
     Attest(KBox<Attest>),
     SyskeyPub(KBox<SyskeyPub>),
     SyskeyCert(KBox<SyskeyCert>),
+    Derive(KBox<Derive>),
+    Clear(KBox<Clear>),
 }
 
 /// The enclave record in a request's handle, refused unless it is a ref-key
@@ -767,6 +879,45 @@ pub(crate) fn check_syskey_cert(req: &SyskeyCert) -> Result<(u32, u32, &[u8])> {
     Ok((req.system_key_type, req.system_key_gen, &req.salt[..salt_len]))
 }
 
+/// Validates a `SEP_KEY_DERIVE` request before reaching the enclave:
+/// - `reserved` must be zero and `flags` may only set `DERIVE_MACHINE_KEY`.
+/// - `peer_point` must be a valid uncompressed point on NIST P-256.
+/// - With `DERIVE_MACHINE_KEY`, `handle_len` must be 0 (uses kernel-managed
+///   `aurora-sep-refkey.bin`).
+/// - Without `DERIVE_MACHINE_KEY`, `handle` must be a valid `SEPK` v1 plain
+///   (`Policy::None`, flags == 0) identity-bag handle so biometric and
+///   user-bag ACL keys cannot be passed here.
+pub(crate) fn check_derive(req: &Derive) -> Result<Option<&[u8]>> {
+    if req.reserved != [0; 3] || (req.flags & !DERIVE_MACHINE_KEY) != 0 {
+        return Err(EINVAL);
+    }
+    crate::refkey_seal::validate_p256_point(&req.peer_point)?;
+    if (req.flags & DERIVE_MACHINE_KEY) != 0 {
+        if req.handle_len != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(None);
+    }
+    let h = checked_record(&req.handle, req.handle_len)?;
+    if h.uid.is_some() || h.flags != 0 {
+        return Err(EINVAL);
+    }
+    Ok(Some(h.blob))
+}
+
+/// Validates a `SEP_KEY_CLEAR` request and returns `(rotate_keybag, rotate_refkey)`.
+/// `flags == 0` selects `CLEAR_ALL` (`(true, true)`).
+pub(crate) fn check_clear(req: &Clear) -> Result<(bool, bool)> {
+    if req.reserved != [0; 2] || (req.flags & !CLEAR_ALL) != 0 {
+        return Err(EINVAL);
+    }
+    let effective = if req.flags == 0 { CLEAR_ALL } else { req.flags };
+    Ok((
+        (effective & CLEAR_ROTATE_KEYBAG) != 0,
+        (effective & CLEAR_ROTATE_REFKEY) != 0,
+    ))
+}
+
 /// Copies in and checks the request `cmd` at `arg`. This is the whole of
 /// what `/dev/sep-key` does with user memory before it acts.
 pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
@@ -831,6 +982,16 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
             let req = read_user_boxed::<SyskeyCert>(user)?;
             check_syskey_cert(&req)?;
             KeyRequest::SyskeyCert(req)
+        }
+        IOC_DERIVE => {
+            let req = read_user_boxed::<Derive>(user)?;
+            check_derive(&req)?;
+            KeyRequest::Derive(req)
+        }
+        IOC_CLEAR => {
+            let req = read_user_boxed::<Clear>(user)?;
+            check_clear(&req)?;
+            KeyRequest::Clear(req)
         }
         _ => return Err(ENOTTY),
     })
@@ -1504,7 +1665,7 @@ mod tests {
         assert_eq!(i.version, 4);
         assert_eq!(info_for(true).features, i.features | FEATURE_PASSWORD);
         assert_eq!(info_for(true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
-        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
+        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_DERIVE | FEATURE_CLEAR | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
         assert_eq!(IOC_CANCEL, 0xb125);
         assert_eq!(IOC_SEAL >> 16 & 0x3fff, 2384);
         assert_eq!(IOC_UNSEAL & 0xff, 0x27);
@@ -2818,6 +2979,26 @@ impl SepData {
                 put_syskey_cert(&cert_blob, &mut req)?;
                 write_user(user, &*req)
             }
+            KeyRequest::Derive(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let shared = match check_derive(&req)? {
+                    None => self.refkey_derive_machine(&req.peer_point)?,
+                    Some(blob) => {
+                        let mut owned = KVec::new();
+                        owned.extend_from_slice(blob, GFP_KERNEL)?;
+                        self.refkey_derive_handle(&owned, &req.peer_point)?
+                    }
+                };
+                req.shared = shared;
+                // `req` wipes `shared` when it drops.
+                write_user(user, &*req)
+            }
+            KeyRequest::Clear(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let (rotate_keybag, rotate_refkey) = check_clear(&req)?;
+                req.generation = self.refkey_clear_machine(rotate_keybag, rotate_refkey)?;
+                write_user(user, &*req)
+            }
         }
     }
 }
@@ -3448,5 +3629,105 @@ mod fuzz_tests {
         q.secret = [0x77; SECRET_MAX];
         q.wipe_secret();
         assert!(q.secret.iter().all(|&b| b == 0));
+    }
+
+    fn p256_generator() -> [u8; PUB_LEN] {
+        let mut p = [0u8; PUB_LEN];
+        p[0] = 0x04;
+        p[1..33].copy_from_slice(&[
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
+            0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+            0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
+            0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+        ]);
+        p[33..].copy_from_slice(&[
+            0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
+            0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+            0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+            0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ]);
+        p
+    }
+
+    #[test]
+    fn derive_and_clear_validation_and_malformed_blob_rejection() {
+        // Valid machine-key DERIVE request.
+        let mut d = zeroed::<Derive>();
+        d.flags = DERIVE_MACHINE_KEY;
+        d.peer_point = p256_generator();
+        assert!(matches!(check_derive(&d), Ok(None)));
+
+        // MACHINE_KEY with non-zero handle_len is rejected.
+        d.handle_len = 1;
+        assert_eq!(check_derive(&d).err(), Some(EINVAL));
+
+        // Valid plain handle DERIVE request.
+        d.flags = 0;
+        (d.handle, d.handle_len) = handle(0);
+        assert!(matches!(check_derive(&d), Ok(Some(_))));
+
+        // Biometric handle is refused by DERIVE (must not bypass ACL).
+        (d.handle, d.handle_len) = handle(HANDLE_BIOMETRY);
+        assert_eq!(check_derive(&d).err(), Some(EINVAL));
+
+        // User-bag v2 handle is refused by DERIVE.
+        d.handle_len = encode_user_handle(&record(), 1000, true, &mut d.handle).unwrap() as u32;
+        assert_eq!(check_derive(&d).err(), Some(EINVAL));
+
+        // Malformed/truncated/planted garbage handle blob is refused cleanly.
+        d.handle = [0xde; HANDLE_MAX];
+        d.handle_len = 96;
+        assert_eq!(check_derive(&d).err(), Some(EINVAL));
+
+        // Off-curve peer point, bad prefix, reserved non-zero, and unknown flags refused.
+        let mut d2 = zeroed::<Derive>();
+        d2.flags = DERIVE_MACHINE_KEY;
+        d2.peer_point = p256_generator();
+        d2.peer_point[64] ^= 1;
+        assert_eq!(check_derive(&d2).err(), Some(EINVAL));
+
+        d2.peer_point = p256_generator();
+        d2.reserved = [0, 1, 0];
+        assert_eq!(check_derive(&d2).err(), Some(EINVAL));
+
+        d2.reserved = [0; 3];
+        d2.flags = 0x2;
+        assert_eq!(check_derive(&d2).err(), Some(EINVAL));
+
+        // Derive::wipe_shared zeroes derived shared secret.
+        d2.shared = [0xaa; DERIVE_SHARED_LEN];
+        d2.wipe_shared();
+        assert!(d2.shared.iter().all(|&b| b == 0));
+
+        // Random fuzzing of Derive and Clear never panics.
+        let mut rng = Rng(0xfeed_face_cafe_babe);
+        for _ in 0..500 {
+            let mut fd = zeroed::<Derive>();
+            rng.fill((*fd).as_bytes_mut());
+            let _ = check_derive(&fd);
+            let mut fc = zeroed::<Clear>();
+            rng.fill((*fc).as_bytes_mut());
+            let _ = check_clear(&fc);
+        }
+
+        // Valid and invalid SEP_KEY_CLEAR flags.
+        let mut c = zeroed::<Clear>();
+        assert_eq!(check_clear(&c), Ok((true, true)));
+        c.flags = CLEAR_ROTATE_KEYBAG;
+        assert_eq!(check_clear(&c), Ok((true, false)));
+        c.flags = CLEAR_ROTATE_REFKEY;
+        assert_eq!(check_clear(&c), Ok((false, true)));
+        c.flags = CLEAR_ALL;
+        assert_eq!(check_clear(&c), Ok((true, true)));
+        c.flags = 0x4;
+        assert_eq!(check_clear(&c), Err(EINVAL));
+        c.flags = 0;
+        c.reserved = [1, 0];
+        assert_eq!(check_clear(&c), Err(EINVAL));
+
+        // INFO advertises FEATURE_DERIVE and FEATURE_CLEAR.
+        let info = info();
+        assert_ne!(info.features & FEATURE_DERIVE, 0);
+        assert_ne!(info.features & FEATURE_CLEAR, 0);
     }
 }

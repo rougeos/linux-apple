@@ -192,6 +192,64 @@ static void sep_store_requires_a_block_device(struct kunit *test)
 						     &sep_store_test_bus));
 }
 
+static void sep_store_state_dir_validation_and_resolution(struct kunit *test)
+{
+	char norm[SEP_STATE_DIR_MAX];
+	char resolved[SEP_STATE_PATH_MAX];
+
+	/* Empty or NULL defaults to /var/lib. */
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir(NULL, norm, sizeof(norm)), 0);
+	KUNIT_EXPECT_STREQ(test, norm, "/var/lib");
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("", norm, sizeof(norm)), 0);
+	KUNIT_EXPECT_STREQ(test, norm, "/var/lib");
+
+	/* Custom state_dir path with trailing slashes is normalized. */
+	KUNIT_EXPECT_EQ(test,
+			sep_store_validate_state_dir("/run/test-sep-state///",
+						     norm, sizeof(norm)), 0);
+	KUNIT_EXPECT_STREQ(test, norm, "/run/test-sep-state");
+
+	/* Legacy /var/lib/<file> paths redirect into state_dir; /dev/ stays untouched. */
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state/",
+					       "/var/lib/aurora-sep-keybag.bin",
+					       resolved, sizeof(resolved)), 0);
+	KUNIT_EXPECT_STREQ(test, resolved,
+			   "/run/test-sep-state/aurora-sep-keybag.bin");
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state",
+					       "/var/lib/aurora-sep-refkey.bin",
+					       resolved, sizeof(resolved)), 0);
+	KUNIT_EXPECT_STREQ(test, resolved,
+			   "/run/test-sep-state/aurora-sep-refkey.bin");
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state",
+					       "/dev/nvme0n1p1",
+					       resolved, sizeof(resolved)), 0);
+	KUNIT_EXPECT_STREQ(test, resolved, "/dev/nvme0n1p1");
+
+	/* Malformed, relative, root, traversal, and whitespace paths fail closed. */
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("var/lib/sep", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("/", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("///", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("/var/lib/../etc", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("/var/lib/..", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("/var/lib/sep bad", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_store_validate_state_dir("/var/lib/sep\nx=1", norm, sizeof(norm)), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state",
+					       "/var/lib/../etc/passwd",
+					       resolved, sizeof(resolved)), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state",
+					       "/var/lib/sub/file.bin",
+					       resolved, sizeof(resolved)), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			sep_store_resolve_path("/run/test-sep-state",
+					       "/var/lib/aurora-sep-keybag.bin",
+					       resolved, 16), -ENAMETOOLONG);
+}
+
 static struct kunit_case sep_store_internal_cases[] = {
 	KUNIT_CASE(sep_store_accepts_the_embedded_nvme),
 	KUNIT_CASE(sep_store_refuses_an_unregistered_ans_driver),
@@ -204,6 +262,7 @@ static struct kunit_case sep_store_internal_cases[] = {
 	KUNIT_CASE(sep_store_requires_the_partition_label),
 	KUNIT_CASE(sep_store_requires_a_partition),
 	KUNIT_CASE(sep_store_requires_a_block_device),
+	KUNIT_CASE(sep_store_state_dir_validation_and_resolution),
 	{}
 };
 
