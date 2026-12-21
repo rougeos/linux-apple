@@ -16,6 +16,7 @@ use kernel::{
 };
 
 use crate::{
+    refkey,
     userbag,
     bio, diag, module_parameters, pnon, proto, ready, ready::Bringup as _, shim, stac, store,
     trusted, xart_guard, xart_store, SepData, PHASE_ATTACH, PHASE_EXCHANGE, PHASE_READY,
@@ -287,6 +288,7 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let persistent_attempts = userbag::PersistentAttempts::load_from_store(&mut host);
+        let machine_secret_epoch = refkey::MachineSecretEpoch::load_from_store(&mut host);
         let mut store = self.store.lock();
         // Drop the read-only block handle before reopening the owner writable,
         // preserving enclave-delivered reads so xart_guard's setup window still
@@ -340,6 +342,7 @@ impl SepData {
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
         *self.persistent_attempts.lock() = persistent_attempts;
+        *self.machine_secret_epoch.lock() = machine_secret_epoch;
         diag::xart_state(writable, guard);
         self.xars_attach();
         self.keystore_only.store(false, Relaxed);

@@ -6,6 +6,8 @@
 use kernel::prelude::*;
 
 extern "C" {
+    fn sep_store_init_state_dir() -> c_int;
+    fn sep_store_state_dir() -> *const c_char;
     fn sep_store_open(path: *const c_char) -> *mut c_void;
     fn sep_store_open_host(path: *const c_char, created: *mut bool) -> *mut c_void;
     fn sep_store_open_trunc(path: *const c_char) -> *mut c_void;
@@ -20,6 +22,18 @@ extern "C" {
     fn sep_store_sync(handle: *mut c_void) -> c_int;
     fn sep_store_sync_parent(handle: *mut c_void) -> c_int;
     fn sep_random_bytes(buf: *mut c_void, len: usize) -> c_int;
+}
+
+pub(crate) fn init_state_dir() -> Result<()> {
+    // SAFETY: validates and caches the module's `state_dir` parameter.
+    let ret = unsafe { sep_store_init_state_dir() };
+    kernel::error::to_result(ret)
+}
+
+pub(crate) fn state_dir() -> &'static CStr {
+    // SAFETY: `sep_store_state_dir()` returns a pointer to the static
+    // NUL-terminated buffer `sep_state_dir_active` in `store_shim.c`.
+    unsafe { CStr::from_char_ptr(sep_store_state_dir()) }
 }
 
 pub(crate) fn random_bytes(buf: &mut [u8]) -> Result<()> {
