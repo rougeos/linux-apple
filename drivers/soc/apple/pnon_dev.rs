@@ -30,8 +30,9 @@
 
 use super::*;
 use crate::pnon::{
-    commit_frame_ok, header_only_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL,
-    OP_READ_BOOTED_POLICY, OP_READ_OIC, OP_RESET_LOCAL, REQUEST_SIGNATURE, TXN_REQUEST_LEN,
+    commit_frame_ok, header_only_ok, user_op_for, Outcome, HEADER_LEN, OP_BEGIN_LOCAL,
+    OP_COMMIT_LOCAL, OP_READ_BOOTED_POLICY, OP_READ_OIC, OP_RESET_LOCAL, REQUEST_SIGNATURE,
+    TXN_REQUEST_LEN,
 };
 use crate::scrd::SCRD_ACM_HANDLE_LEN;
 use kernel::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
@@ -243,7 +244,7 @@ impl SepData {
     }
 
     fn pnon_user_call_inner(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
-        let op = user_op(req).ok_or(EPERM)?;
+        let op = user_op_for(req, self.pnon_send_len()).ok_or(EPERM)?;
         let owner = *self.pnon_owner.lock();
         gate(op, req, self.pnon_state(owner.is_some()))?;
         if needs_owner(op) {
@@ -421,7 +422,7 @@ impl SepData {
             body.put_blob(unlock)?;
             body.put_blob(volume)?;
             body.put_blob(&ctx)?;
-            let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
+            let img = image::build_request(self.sks_ipc_version(), self.sks_timestamp_us(), &body)?;
             let len = self.sks_image_len(&img)?;
             let msg = crate::sks::encode_sks_unwrap_vek(self.sks_next_seq(), len).ok_or(EINVAL)?;
             Ok(SksRequest {
@@ -469,14 +470,15 @@ impl SepData {
             .read_slice(&mut a)?;
         let (req_at, reply_at) = (le64(&a, 0) as usize, le64(&a, 8) as usize);
         let (req_len, reply_cap) = (le32(&a, 16) as usize, le32(&a, 20) as usize);
-        if !(HEADER_LEN..=crate::pnon::OOL_SIZE_PNON).contains(&req_len) {
-            return Err(EINVAL);
-        }
-        // Checked before sending: once the enclave has acted, its answer must
-        // reach the caller.
+        // Checked against the active layout before sending: once the enclave
+        // has acted, its answer must reach the caller.
+        let send_max = self.pnon_send_len();
         let receive = self.pnon_receive_len();
-        if receive == 0 {
+        if send_max == 0 || receive == 0 {
             return Err(ENODEV);
+        }
+        if !(HEADER_LEN..=send_max).contains(&req_len) {
+            return Err(EINVAL);
         }
         if reply_cap < receive {
             return Err(ENOBUFS);
@@ -584,7 +586,7 @@ unsafe extern "C" fn pnon_ready_trampoline(_ctx: *mut c_void) -> c_int {
 #[::kernel::macros::kunit_tests(apple_sep_pnon_dev)]
 mod tests {
     use super::*;
-    use crate::pnon::{rewrites_policy_record, USER_OPS};
+    use crate::pnon::{rewrites_policy_record, user_op, USER_OPS};
 
     fn request(op: u32, len: usize) -> KVec<u8> {
         let mut r = KVec::from_elem(0u8, len, GFP_KERNEL).unwrap();
