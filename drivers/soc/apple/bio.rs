@@ -758,6 +758,7 @@ fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> Result<KBox<Lis
     Ok(boxed)
 }
 
+#[inline(never)]
 fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     let out = listed(ctx.index, ctx.account_identities)?;
 
