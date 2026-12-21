@@ -371,6 +371,16 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
  * Put the co-processor into idle mode
  */
 int apple_rtkit_idle(struct apple_rtkit *rtk);
+/*
+ * RTKit idle-msg (EP 0 management message type 0xC, POWER_IDLE) handshake:
+ * default wait timeout in milliseconds (20 s) when DT "timeout" is absent.
+ */
+#define APPLE_RTKIT_IDLE_MSG_DEFAULT_TIMEOUT_MS	20000
+
+bool apple_rtkit_idle_msg_enabled(struct apple_rtkit *rtk);
+unsigned int apple_rtkit_idle_msg_timeout_ms(struct apple_rtkit *rtk);
+void apple_rtkit_set_idle_msg(struct apple_rtkit *rtk, bool enabled,
+			      unsigned int timeout_ms);
 /* Request IOP power gating on supporting firmware and wait for its acknowledgment. */
 int apple_rtkit_pwrgate(struct apple_rtkit *rtk);
 
