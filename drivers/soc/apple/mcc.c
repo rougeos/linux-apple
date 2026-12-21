@@ -27,6 +27,11 @@
 #include <kunit/static_stub.h>
 #endif
 
+static bool t8142_dynamic_pg;
+module_param(t8142_dynamic_pg, bool, 0444);
+MODULE_PARM_DESC(t8142_dynamic_pg,
+		 "Enable T8142 (M5) DCS and AMCC broadcast dynamic power/clock gating (default: 0)");
+
 #define MCC_ALLOC_DISABLE	0x82c
 #define MCC_CACHE_WAYS		0x2800
 #define MCC_CACHE_WAYS_ENABLED	GENMASK(4, 0)
@@ -59,6 +64,26 @@
 #define MCC_MAX_DCS_CH		8
 #define T8132_DCS_CTL_PWR_GATE	BIT(12)
 
+/*
+ * T8142 (M5) DCS and AMCC broadcast dynamic power/clock gating registers.
+ * Programmed at init and re-applied on S2R resume when opted in via
+ * apple_mcc.t8142_dynamic_pg=1.
+ */
+#define T8142_DCS_NCHAN			8
+#define T8142_DCS_CHAN_MASK_DEFAULT	GENMASK(7, 0)
+#define T8142_DCS_BASE_OFFSET		0x1000000ULL
+#define T8142_DCS_STRIDE		0x200000ULL
+#define T8142_DCS_PG_OFF		0x0024
+#define T8142_DCS_PG_CG_BIT		BIT(8)
+#define T8142_DCS_PG_PG_BIT		BIT(12)
+#define T8142_DCS_PG_MASK		(T8142_DCS_PG_PG_BIT | T8142_DCS_PG_CG_BIT)
+
+#define T8142_AMCC_BCAST_OFFSET		0x100000ULL
+#define T8142_AMCC_PG_OFF		0x0000
+#define T8142_AMCC_PG_CG_BIT		BIT(28)
+#define T8142_AMCC_PG_PG_BIT		BIT(29)
+#define T8142_AMCC_PG_MASK		(T8142_AMCC_PG_PG_BIT | T8142_AMCC_PG_CG_BIT)
+
 /* T6050: eight AMCCs of four planes on each die, 64 planes on two dies. */
 #define MCC_MAX_PLANES		64
 #define MCC_FLUSH_TIMEOUT_US	100000
@@ -79,6 +104,8 @@ struct apple_mcc_hw {
 	bool dcs_pg;
 	/* T8132: flush and power off the retained SLC planes across suspend-to-idle. */
 	bool s2idle_slc_off;
+	/* T8142: opt-in DCS[0..7]+0x0024 and AMCC broadcast +0x0000 dynamic PG/CG. */
+	bool t8142_dynamic_pg;
 };
 
 static const struct apple_mcc_hw apple_mcc_t8103_hw = { .dcs_lp = true };
@@ -115,6 +142,10 @@ static const struct apple_mcc_hw apple_mcc_t8132_hw = {
 static const struct apple_mcc_hw apple_mcc_t8140_hw = { };
 /* T8142 and T6041 have no skip-mcc-off-to-s2r: the ways go off for a deep sleep. */
 static const struct apple_mcc_hw apple_mcc_ways_off_hw = { .ways_off = true };
+static const struct apple_mcc_hw apple_mcc_t8142_hw = {
+	.ways_off = true,
+	.t8142_dynamic_pg = true,
+};
 
 struct apple_mcc {
 	struct device *dev;
@@ -145,6 +176,15 @@ struct apple_mcc {
 	/* Turned off for a sleep, to be turned back on after it. */
 	bool sleep_disabled;
 	bool s2idle_disabled;
+	/* T8142 opt-in DCS & AMCC broadcast dynamic power/clock gating. */
+	bool t8142_dynamic_pg;
+	bool t8142_pg_active;
+	u32 t8142_dcs_mask;
+	u32 t8142_amcc_mask;
+	void __iomem *t8142_bcast;
+	void __iomem *t8142_dcs[T8142_DCS_NCHAN];
+	u32 t8142_amcc_boot;
+	u32 t8142_dcs_boot[T8142_DCS_NCHAN];
 	struct apple_mcc_boot_dma_consumer boot_dma;
 };
 
@@ -172,6 +212,156 @@ static void apple_mcc_dcs_ctl_writel(struct apple_mcc *mcc, unsigned int ch,
 	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dcs_ctl_writel, mcc, ch, value);
 #endif
 	writel(value, mcc->dcs_ctl[ch]);
+}
+
+static u32 apple_mcc_t8142_dcs_readl(struct apple_mcc *mcc, unsigned int ch)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_t8142_dcs_readl, mcc, ch);
+#endif
+	return readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+}
+
+static void apple_mcc_t8142_dcs_writel(struct apple_mcc *mcc, unsigned int ch,
+				       u32 value)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_t8142_dcs_writel, mcc, ch, value);
+#endif
+	writel(value, mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+}
+
+static u32 apple_mcc_t8142_amcc_readl(struct apple_mcc *mcc, unsigned int plane)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_t8142_amcc_readl, mcc, plane);
+#endif
+	return readl(mcc->planes[plane] + T8142_AMCC_PG_OFF);
+}
+
+static void apple_mcc_t8142_bcast_writel(struct apple_mcc *mcc, u32 value)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_t8142_bcast_writel, mcc, value);
+#endif
+	writel(value, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+}
+
+static int apple_mcc_t8142_first_plane(const struct apple_mcc *mcc)
+{
+	unsigned int limit = min(mcc->nr_planes, 32U);
+	unsigned long mask = mcc->t8142_amcc_mask;
+	unsigned int plane;
+
+	if (!limit)
+		return -ENODEV;
+	if (!mask)
+		mask = GENMASK(limit - 1, 0);
+	for_each_set_bit(plane, &mask, limit) {
+		if (mcc->planes[plane])
+			return plane;
+	}
+	return -ENODEV;
+}
+
+static bool apple_mcc_t8142_set_dcs_pg(struct apple_mcc *mcc, bool enable,
+				       bool save)
+{
+	u32 target = enable ? T8142_DCS_PG_MASK : T8142_DCS_PG_CG_BIT;
+	bool touched = false;
+	unsigned int ch;
+
+	if (!mcc->t8142_dynamic_pg || !READ_ONCE(t8142_dynamic_pg))
+		return false;
+
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		u32 val, next;
+
+		if (!(mcc->t8142_dcs_mask & BIT(ch)) || !mcc->t8142_dcs[ch])
+			continue;
+		val = apple_mcc_t8142_dcs_readl(mcc, ch);
+		if (save)
+			mcc->t8142_dcs_boot[ch] = val;
+		next = (val & ~T8142_DCS_PG_MASK) | target;
+		apple_mcc_t8142_dcs_writel(mcc, ch, next);
+		touched = true;
+	}
+
+	return touched;
+}
+
+static bool apple_mcc_t8142_set_amcc_pg(struct apple_mcc *mcc, bool enable,
+					bool save)
+{
+	u32 target = enable ? T8142_AMCC_PG_MASK : T8142_AMCC_PG_CG_BIT;
+	u32 val, next;
+	int first;
+
+	if (!mcc->t8142_dynamic_pg || !READ_ONCE(t8142_dynamic_pg) ||
+	    !mcc->t8142_bcast)
+		return false;
+
+	first = apple_mcc_t8142_first_plane(mcc);
+	if (first < 0)
+		return false;
+
+	val = apple_mcc_t8142_amcc_readl(mcc, first);
+	if (save)
+		mcc->t8142_amcc_boot = val;
+	next = (val & ~T8142_AMCC_PG_MASK) | target;
+	apple_mcc_t8142_bcast_writel(mcc, next);
+	return true;
+}
+
+static void apple_mcc_t8142_dynamic_pg_enable(struct apple_mcc *mcc, bool save)
+{
+	bool dcs_ok, amcc_ok;
+
+	if (!mcc->t8142_dynamic_pg || !READ_ONCE(t8142_dynamic_pg))
+		return;
+
+	dcs_ok = apple_mcc_t8142_set_dcs_pg(mcc, true, save);
+	amcc_ok = apple_mcc_t8142_set_amcc_pg(mcc, true, save);
+	if (dcs_ok || amcc_ok) {
+		/* Ensure DCS and AMCC broadcast PG/CG writes complete before returning. */
+		wmb();
+		mcc->t8142_pg_active = true;
+	}
+}
+
+static void apple_mcc_t8142_dynamic_pg_restore(struct apple_mcc *mcc)
+{
+	unsigned int ch;
+	int first;
+
+	if (!mcc->t8142_pg_active)
+		return;
+
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		u32 cur, next;
+
+		if (!(mcc->t8142_dcs_mask & BIT(ch)) || !mcc->t8142_dcs[ch])
+			continue;
+		cur = apple_mcc_t8142_dcs_readl(mcc, ch);
+		next = (cur & ~T8142_DCS_PG_MASK) |
+		       (mcc->t8142_dcs_boot[ch] & T8142_DCS_PG_MASK);
+		if (next != cur)
+			apple_mcc_t8142_dcs_writel(mcc, ch, next);
+	}
+
+	first = apple_mcc_t8142_first_plane(mcc);
+	if (first >= 0 && mcc->t8142_bcast) {
+		u32 cur = apple_mcc_t8142_amcc_readl(mcc, first);
+		u32 next = (cur & ~T8142_AMCC_PG_MASK) |
+			   (mcc->t8142_amcc_boot & T8142_AMCC_PG_MASK);
+
+		if (next != cur)
+			apple_mcc_t8142_bcast_writel(mcc, next);
+	}
+
+	/* Ensure restored T8142 PG/CG bits complete before teardown. */
+	wmb();
+	mcc->t8142_pg_active = false;
 }
 
 static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save)
@@ -502,6 +692,7 @@ static void apple_mcc_quiesce(struct apple_mcc *mcc)
 /* Turn allocation off for good: removal, or a boot DMA node detached. */
 static void apple_mcc_turn_off(struct apple_mcc *mcc)
 {
+	apple_mcc_t8142_dynamic_pg_restore(mcc);
 	apple_mcc_dcs_pg_restore(mcc);
 	mcc->dcs_pg_sleep_restored = false;
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
@@ -630,6 +821,76 @@ static int apple_mcc_map_dcs_ctl(struct device *dev,
 	return 0;
 }
 
+static int apple_mcc_map_t8142_pg(struct platform_device *pdev,
+				  struct apple_mcc *mcc)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *plane0_res;
+	u32 dcs_mask = T8142_DCS_CHAN_MASK_DEFAULT;
+	u32 amcc_mask = GENMASK(min(mcc->nr_planes, 32U) - 1, 0);
+	bool mapped_dcs_child = false;
+	unsigned int ch;
+
+	if (!mcc->t8142_dynamic_pg || !READ_ONCE(t8142_dynamic_pg))
+		return 0;
+
+	of_property_read_u32(dev->of_node, "apple,dcs-channel-mask", &dcs_mask);
+	dcs_mask &= T8142_DCS_CHAN_MASK_DEFAULT;
+	mcc->t8142_dcs_mask = dcs_mask;
+
+	of_property_read_u32(dev->of_node, "apple,amcc-plane-mask", &amcc_mask);
+	amcc_mask &= GENMASK(min(mcc->nr_planes, 32U) - 1, 0);
+	mcc->t8142_amcc_mask = amcc_mask;
+
+	plane0_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!plane0_res)
+		return dev_err_probe(dev, -EINVAL, "missing plane 0 resource for T8142 PG\n");
+
+	mcc->t8142_bcast = devm_ioremap(dev,
+					plane0_res->start + T8142_AMCC_BCAST_OFFSET,
+					0x100);
+	if (!mcc->t8142_bcast)
+		return -ENOMEM;
+
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		struct resource res;
+		unsigned int idx;
+
+		if (!of_node_name_eq(child, "dcs"))
+			continue;
+
+		mapped_dcs_child = true;
+		for (idx = 0; idx < T8142_DCS_NCHAN &&
+		     !of_address_to_resource(child, idx, &res); idx++) {
+			if (!(dcs_mask & BIT(idx)))
+				continue;
+			if (resource_size(&res) < T8142_DCS_PG_OFF + sizeof(u32))
+				return dev_err_probe(dev, -EINVAL,
+						     "T8142 DCS channel %u aperture too small\n",
+						     idx);
+			mcc->t8142_dcs[idx] = devm_ioremap_resource(dev, &res);
+			if (IS_ERR(mcc->t8142_dcs[idx]))
+				return PTR_ERR(mcc->t8142_dcs[idx]);
+		}
+	}
+
+	if (!mapped_dcs_child) {
+		for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+			resource_size_t addr;
+
+			if (!(dcs_mask & BIT(ch)))
+				continue;
+			addr = plane0_res->start + T8142_DCS_BASE_OFFSET +
+			       (resource_size_t)ch * T8142_DCS_STRIDE;
+			mcc->t8142_dcs[ch] = devm_ioremap(dev, addr, 0x100);
+			if (!mcc->t8142_dcs[ch])
+				return -ENOMEM;
+		}
+	}
+
+	return 0;
+}
+
 static int apple_mcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -657,6 +918,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	mcc->slc_status_on = hw->slc_status_on;
 	mcc->s2idle_slc_off = hw->s2idle_slc_off;
 	mcc->ways_off = hw->ways_off;
+	mcc->t8142_dynamic_pg = hw->t8142_dynamic_pg;
 	while (platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes)) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes);
 
@@ -672,7 +934,10 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	if (!mcc->nr_planes)
 		return dev_err_probe(dev, -EINVAL, "no planes\n");
 
-	ret = apple_mcc_map_dcs_ctl(dev, hw, mcc);
+	if (hw->t8142_dynamic_pg)
+		ret = apple_mcc_map_t8142_pg(pdev, mcc);
+	else
+		ret = apple_mcc_map_dcs_ctl(dev, hw, mcc);
 	if (ret)
 		return ret;
 
@@ -699,6 +964,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	if (!ret) {
 		mcc->enabled = true;
 		apple_mcc_dcs_pg_enable(mcc, true);
+		apple_mcc_t8142_dynamic_pg_enable(mcc, true);
 		apple_mcc_boot_dma_register_locked(&mcc->boot_dma);
 	}
 	apple_mcc_boot_dma_unlock();
@@ -714,6 +980,9 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	if (mcc->nr_dcs_ctl)
 		dev_info(dev, "DCS dynamic power gating enabled on %u channels\n",
 			 mcc->nr_dcs_ctl);
+	if (mcc->t8142_pg_active)
+		dev_info(dev, "T8142 dynamic PG/CG enabled (DCS mask %#x, AMCC mask %#x)\n",
+			 mcc->t8142_dcs_mask, mcc->t8142_amcc_mask);
 	return 0;
 }
 
@@ -741,9 +1010,18 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 		return;
 	}
 	apple_mcc_boot_dma_lock();
+	apple_mcc_t8142_dynamic_pg_restore(mcc);
 	apple_mcc_dcs_pg_restore(mcc);
 	apple_mcc_quiesce(mcc);
 	apple_mcc_boot_dma_unlock();
+}
+
+static bool apple_mcc_suspend_via_firmware(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_suspend_via_firmware);
+#endif
+	return pm_suspend_via_firmware();
 }
 
 /*
@@ -754,7 +1032,7 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 static int apple_mcc_suspend_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
-	bool via_fw = pm_suspend_via_firmware();
+	bool via_fw = apple_mcc_suspend_via_firmware();
 	bool s2idle_slc;
 	int ret;
 
@@ -807,7 +1085,7 @@ static int apple_mcc_resume_locked(struct device *dev)
 
 	mcc->s2idle_disabled = false;
 	if (mcc->dcs_lp) {
-		if (pm_suspend_via_firmware())
+		if (apple_mcc_suspend_via_firmware())
 			apple_mcc_t8103_enable_lp(mcc, false);
 		return 0;
 	}
@@ -828,6 +1106,8 @@ restore_dcs:
 		mcc->dcs_pg_sleep_restored = false;
 		apple_mcc_dcs_pg_enable(mcc, false);
 	}
+	if (mcc->t8142_pg_active && apple_mcc_suspend_via_firmware())
+		apple_mcc_t8142_dynamic_pg_enable(mcc, false);
 
 	return 0;
 }
@@ -893,6 +1173,8 @@ static int apple_mcc_restore_noirq(struct device *dev)
 	}
 	if (mcc->dcs_pg_active)
 		apple_mcc_dcs_pg_enable(mcc, false);
+	if (mcc->t8142_pg_active)
+		apple_mcc_t8142_dynamic_pg_enable(mcc, false);
 	apple_mcc_boot_dma_unlock();
 	return 0;
 }
@@ -917,7 +1199,7 @@ static const struct of_device_id apple_mcc_of_match[] = {
 	{ .compatible = "apple,t6030-mcc", .data = &apple_mcc_t6030_hw },
 	{ .compatible = "apple,t6031-mcc", .data = &apple_mcc_t6031_hw },
 	{ .compatible = "apple,t8132-mcc", .data = &apple_mcc_t8132_hw },
-	{ .compatible = "apple,t8142-mcc", .data = &apple_mcc_ways_off_hw },
+	{ .compatible = "apple,t8142-mcc", .data = &apple_mcc_t8142_hw },
 	{ .compatible = "apple,t8152-mcc", .data = &apple_mcc_ways_off_hw },
 	{ .compatible = "apple,t6041-mcc", .data = &apple_mcc_ways_off_hw },
 	{ .compatible = "apple,t8140-mcc", .data = &apple_mcc_t8140_hw },
