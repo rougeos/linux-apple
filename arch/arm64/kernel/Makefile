@@ -68,8 +68,10 @@ ifdef CONFIG_HOTPLUG_CPU
 obj-$(CONFIG_HIBERNATION)		+= smp_spin_table_pen.o
 endif
 obj-$(CONFIG_ELF_CORE)			+= elfcore.o
-obj-$(CONFIG_KEXEC_CORE)		+= machine_kexec.o relocate_kernel.o	\
-					   cpu-reset.o
+obj-$(CONFIG_KEXEC_CORE)		+= machine_kexec.o relocate_kernel.o
+ifneq ($(or $(CONFIG_KEXEC_CORE),$(CONFIG_HOTPLUG_CPU)),)
+obj-y					+= cpu-reset.o
+endif
 obj-$(CONFIG_KEXEC_FILE)		+= machine_kexec_file.o kexec_image.o
 obj-$(CONFIG_ARM64_RELOC_TEST)		+= arm64-reloc-test.o
 arm64-reloc-test-y := reloc_test_core.o reloc_test_syms.o

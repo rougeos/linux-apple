@@ -95,11 +95,13 @@ static inline void crash_post_resume(void) {}
 
 struct kimage;
 
-#if defined(CONFIG_KEXEC_CORE)
+#if defined(CONFIG_KEXEC_CORE) || defined(CONFIG_HOTPLUG_CPU)
 void cpu_soft_restart(unsigned long el2_switch, unsigned long entry,
 		      unsigned long arg0, unsigned long arg1,
 		      unsigned long arg2);
+#endif
 
+#if defined(CONFIG_KEXEC_CORE)
 void arm64_relocate_new_kernel(struct kimage *kimage);
 
 int machine_kexec_post_load(struct kimage *image);
