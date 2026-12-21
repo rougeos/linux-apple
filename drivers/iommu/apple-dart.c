@@ -34,6 +34,7 @@
 #include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
@@ -972,6 +973,8 @@ struct apple_dart_master_cfg {
 	/* Intersection of DART capabilitles */
 	u32 supports_bypass : 1;
 	u32 locked : 1;
+	u8 rpm_linked_mask;
+	u8 rpm_held_mask;
 
 	/*
 	 * DMA aperture start and end to be overridden by "iommus"' phandle
@@ -982,6 +985,8 @@ struct apple_dart_master_cfg {
 
 	struct apple_dart_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 };
+static_assert(MAX_DARTS_PER_DEVICE <=
+	      BITS_PER_TYPE(((struct apple_dart_master_cfg *)0)->rpm_held_mask));
 
 /*
  * Helper macro to iterate over apple_dart_master_cfg.stream_maps and
@@ -4887,7 +4892,7 @@ static bool apple_dart_consumer_manages_rpm(struct device *dev)
 		of_device_is_compatible(dev->of_node, "apple,t8140-prores"));
 }
 
-static u32 apple_dart_consumer_link_flags(struct device *dev,
+static __maybe_unused u32 apple_dart_consumer_link_flags(struct device *dev,
 					  const struct apple_dart *dart)
 {
 	u32 flags = DL_FLAG_PM_RUNTIME;
@@ -4909,6 +4914,127 @@ static u32 apple_dart_consumer_link_flags(struct device *dev,
 
 	return flags;
 }
+
+static bool apple_dart_link_needs_rpm_active(struct device *dev,
+					     struct apple_dart *dart)
+{
+	if (dart->isp_host || apple_dart_consumer_manages_rpm(dev))
+		return false;
+
+	/*
+	 * Locked, borrowed, retained, or live-handoff DARTs may already be
+	 * serving firmware DMA before any Linux consumer driver binds.
+	 */
+	if (dart->locked || dart->retained_mtp || dart->live_mtp ||
+	    dart->managed_sids || dart->preserve_display ||
+	    apple_dart_has_borrowed(dart))
+		return true;
+
+	/*
+	 * Keep the link synchronized with consumers that are already runtime-
+	 * active (e.g. PCI devices marked RPM_ACTIVE in pci_pm_init() before
+	 * IOMMU probe). Do not use pm_runtime_active() here because it returns
+	 * true whenever pm_runtime is disabled (disable_depth > 0), which is
+	 * true for every unbound platform device (status == RPM_SUSPENDED).
+	 * If an active consumer later runtime-suspends, the PM core drops the
+	 * link's rpm_active reference automatically.
+	 */
+	if (!pm_runtime_status_suspended(dev))
+		return true;
+
+	/*
+	 * Driverless synthetic DMA child devices (e.g. DCP piodma/fbdma) are
+	 * created via of_dma_configure() by an already-bound parent and never
+	 * bind a separate driver of their own. Exclude ordinary DT devices
+	 * with a "compatible" property or children of simple-pm-bus (e.g.
+	 * unbound /soc blocks like AVD, AVE, ISP, ANE, JPEG, and scaler) so
+	 * they do not pin their DART and PMGR domains active indefinitely.
+	 */
+	if (dev->parent && dev->parent->driver && !dev->driver &&
+	    (!dev->of_node || !of_property_present(dev->of_node, "compatible")) &&
+	    strcmp(dev->parent->driver->name, "simple-pm-bus") != 0)
+		return true;
+
+	return false;
+}
+
+static void apple_dart_master_rpm_get(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	for_each_stream_map(i, cfg, stream_map) {
+		if (stream_map->dart->isp_host)
+			continue;
+		if ((cfg->rpm_linked_mask | cfg->rpm_held_mask) & BIT(i))
+			continue;
+		if (pm_runtime_resume_and_get(stream_map->dart->dev) >= 0)
+			cfg->rpm_held_mask |= BIT(i);
+	}
+}
+
+static void apple_dart_master_rpm_put(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	for_each_stream_map(i, cfg, stream_map) {
+		if (!(cfg->rpm_held_mask & BIT(i)))
+			continue;
+		cfg->rpm_held_mask &= ~BIT(i);
+		pm_runtime_put(stream_map->dart->dev);
+	}
+}
+
+static struct apple_dart_master_cfg *apple_dart_dev_master_cfg(struct device *dev)
+{
+	if (!dev->iommu || !dev->iommu->iommu_dev ||
+	    dev->iommu->iommu_dev->ops != &apple_dart_iommu_ops)
+		return NULL;
+	return dev_iommu_priv_get(dev);
+}
+
+static int apple_dart_bus_notify(struct notifier_block *nb,
+				 unsigned long action, void *data)
+{
+	struct device *dev = data;
+	struct apple_dart_master_cfg *cfg = apple_dart_dev_master_cfg(dev);
+
+	if (!cfg)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case BUS_NOTIFY_BIND_DRIVER:
+		/*
+		 * Keep supplier DARTs awake across consumer probe even if the
+		 * device link was added during dma_configure() (after the PM
+		 * core's pre-probe pm_runtime_get_suppliers()).
+		 */
+		apple_dart_master_rpm_get(cfg);
+		break;
+	case BUS_NOTIFY_BOUND_DRIVER:
+		/*
+		 * If the bound driver enabled runtime PM, DL_FLAG_PM_RUNTIME
+		 * owns supplier power from here on; otherwise retain the
+		 * active hold for the lifetime of the binding.
+		 */
+		if (pm_runtime_enabled(dev))
+			apple_dart_master_rpm_put(cfg);
+		break;
+	case BUS_NOTIFY_DRIVER_NOT_BOUND:
+	case BUS_NOTIFY_UNBOUND_DRIVER:
+		apple_dart_master_rpm_put(cfg);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_dart_bus_nb = {
+	.notifier_call = apple_dart_bus_notify,
+};
 
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
@@ -4935,27 +5061,40 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 	}
 
 	/*
-	 * ISP host DARTs rely on their runtime-PM-enabled consumer rather than
-	 * DL_FLAG_RPM_ACTIVE at IOMMU probe so a failed link cannot pin
-	 * ps_isp_sys. Use persistent managed DL_FLAG_PM_RUNTIME links (without
-	 * DL_FLAG_STATELESS or DL_FLAG_AUTOREMOVE_*) so the driver core
-	 * enforces consumer-before-supplier unbind ordering across all ISP
-	 * DARTs and keeps the link dormant if a secondary DART unbinds; driver
-	 * core owns managed link lifetime on registered consumers (calling
-	 * device_link_del()/device_link_remove() WARNs in device_link_put_kref),
-	 * so return -ENODEV on link failure and let driver core purge links on
-	 * device unregistration while apple-isp defers probe if its IOMMU
-	 * domain is missing.
+	 * Do not force DL_FLAG_RPM_ACTIVE for unbound consumers at IOMMU probe:
+	 * an unbound or probe-failed consumer (e.g. AVD, AVE, ISP, ANE, JPEG,
+	 * scaler without firmware or driver) never runtime-suspends, so an
+	 * eager DL_FLAG_RPM_ACTIVE reference would pin the DART and its PMGR
+	 * power domain on forever (also blocking apple-pmgr-misc idle scaling).
+	 * Bound drivers that do not enable runtime PM are kept active via
+	 * apple_dart_bus_notify().
+	 *
+	 * ISP host DARTs use persistent managed DL_FLAG_PM_RUNTIME links
+	 * (without DL_FLAG_STATELESS or DL_FLAG_AUTOREMOVE_*) so the driver
+	 * core enforces consumer-before-supplier unbind ordering across all
+	 * ISP DARTs and keeps the link dormant if a secondary DART unbinds.
 	 */
 	for_each_stream_map(i, cfg, stream_map) {
-		u32 flags = apple_dart_consumer_link_flags(dev, stream_map->dart);
+		u32 flags = DL_FLAG_PM_RUNTIME;
+		bool rpm_active = apple_dart_link_needs_rpm_active(dev, stream_map->dart);
 
-		if (!device_link_add(dev, stream_map->dart->dev, flags) &&
-		    stream_map->dart->isp_host) {
-			ret = -ENODEV;
-			goto err_free_cfg;
+		if (!stream_map->dart->isp_host)
+			flags |= DL_FLAG_AUTOREMOVE_SUPPLIER;
+		if (rpm_active)
+			flags |= DL_FLAG_RPM_ACTIVE;
+		if (!device_link_add(dev, stream_map->dart->dev, flags)) {
+			if (stream_map->dart->isp_host) {
+				ret = -ENODEV;
+				goto err_free_cfg;
+			}
+			continue;
 		}
+		if (rpm_active)
+			cfg->rpm_linked_mask |= BIT(i);
 	}
+
+	if (device_is_bound(dev) && !pm_runtime_enabled(dev))
+		apple_dart_master_rpm_get(cfg);
 
 	return &cfg->stream_maps[0].dart->iommu;
 
@@ -5001,6 +5140,7 @@ static void apple_dart_release_device(struct device *dev)
 		apple_dart_sleep_writer_put(stream_map->dart, gate);
 	}
 
+	apple_dart_master_rpm_put(cfg);
 	apple_dart_free_master(cfg);
 }
 
@@ -11984,17 +12124,30 @@ static struct platform_driver apple_dart_driver = {
 	.shutdown = apple_dart_shutdown,
 };
 
-static int __init apple_dart_driver_init(void)
+static int __init apple_dart_init(void)
 {
-	return platform_driver_register(&apple_dart_driver);
-}
-fs_initcall(apple_dart_driver_init);
+	int ret;
 
-static void __exit apple_dart_driver_exit(void)
+	ret = bus_register_notifier(&platform_bus_type, &apple_dart_bus_nb);
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&apple_dart_driver);
+	if (ret) {
+		bus_unregister_notifier(&platform_bus_type, &apple_dart_bus_nb);
+		return ret;
+	}
+
+	return 0;
+}
+fs_initcall(apple_dart_init);
+
+static void __exit apple_dart_exit(void)
 {
 	platform_driver_unregister(&apple_dart_driver);
+	bus_unregister_notifier(&platform_bus_type, &apple_dart_bus_nb);
 }
-module_exit(apple_dart_driver_exit);
+module_exit(apple_dart_exit);
 
 #if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
 static void apple_dart_fw_leaf_test(struct kunit *test)
