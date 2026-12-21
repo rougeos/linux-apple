@@ -200,8 +200,8 @@ impl SepData {
         match answered {
             Ok(()) => {
                 self.sleep_at_suspend.store(false, Relaxed);
+                self.finish_s2r_resume(real);
                 self.set_sleep_gate(pm::SleepGate::Open);
-                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
