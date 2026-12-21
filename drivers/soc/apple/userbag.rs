@@ -631,6 +631,34 @@ fn decode_change_secret_reply(body: &[u8]) -> bool {
     body == [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
+/// Encodes `OP_SKS_CHANGE_SECRET` (`0x07`) for `key_store` (Variant 5 v3 or
+/// M1/M2 Sepos13 v1). Used by both per-user bags and `SEP_KEY_CLEAR` identity
+/// keybag secret rotation.
+pub(crate) fn encode_change_secret_for(
+    key_store: crate::profile::KeyStore,
+    user_handle: i32,
+    old: &[u8],
+    new: &[u8],
+) -> Result<crate::image::Body> {
+    match key_store {
+        crate::profile::KeyStore::Sepos13 { .. } => {
+            encode_change_secret_13(user_handle, old, new)
+        }
+        crate::profile::KeyStore::Variant5 => encode_change_secret(user_handle, old, new),
+    }
+}
+
+/// Validates an `OP_SKS_CHANGE_SECRET` (`0x07`) reply body for `key_store`.
+pub(crate) fn decode_change_secret_reply_for(
+    key_store: crate::profile::KeyStore,
+    body: &[u8],
+) -> bool {
+    match key_store {
+        crate::profile::KeyStore::Sepos13 { .. } => decode_change_secret_reply_13(body),
+        crate::profile::KeyStore::Variant5 => decode_change_secret_reply(body),
+    }
+}
+
 fn encode_lock_state_change(
     user_handle: i32,
     state: LockStateChange,

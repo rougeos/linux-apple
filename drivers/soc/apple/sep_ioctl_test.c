@@ -33,10 +33,16 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define SK_CANCEL _IOC(_IOC_NONE, SK_MAGIC, 0x25, 0)
 #define SK_SEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x26, 2384)
 #define SK_UNSEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x27, 2384)
+#define SK_DERIVE _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2b, 2156)
+#define SK_CLEAR _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2c, 16)
 
 #define SK_HANDLE_MAX 2048
 #define SK_SECRET_MAX 64
 #define SK_SEALED_MAX 256
+#define DERIVE_FLAGS 0
+#define DERIVE_HANDLE_LEN 4
+#define DERIVE_PEER_POINT 8
+#define DERIVE_HANDLE 108
 
 /* Offsets inside the requests (repr(C), no padding). */
 #define SIGN_HANDLE_LEN 4
@@ -135,13 +141,33 @@ static void *sep_request(struct kunit *test, unsigned int cmd, u8 hflags)
 		memset(r + SEAL_SEALED + 1, 7, 64 + 16 + 8);
 		put_unaligned_le32(1 + 64 + 16 + 8, r + SEAL_SEALED_LEN);
 		break;
+	case SK_DERIVE: {
+		static const u8 p256_g[65] = {
+			0x04,
+			0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
+			0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+			0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
+			0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+			0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
+			0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+			0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+			0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+		};
+		put_unaligned_le32(1, r + DERIVE_FLAGS); /* SEP_KEY_DERIVE_MACHINE_KEY */
+		put_unaligned_le32(0, r + DERIVE_HANDLE_LEN);
+		memcpy(r + DERIVE_PEER_POINT, p256_g, sizeof(p256_g));
+		break;
+	}
+	case SK_CLEAR:
+		/* flags = 0 (CLEAR_ALL), reserved = 0 */
+		break;
 	}
 	return r;
 }
 
 static const unsigned int sep_key_cmds[] = {
 	SK_INFO, SK_CREATE, SK_SIGN, SK_PUBLIC, SK_SELFTEST, SK_CANCEL,
-	SK_SEAL, SK_UNSEAL,
+	SK_SEAL, SK_UNSEAL, SK_DERIVE, SK_CLEAR,
 };
 
 static bool sep_key_reads(unsigned int cmd)
@@ -193,10 +219,16 @@ static void sep_key_bad_pointers_fault_cleanly(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, TASK_SIZE - 8), want);
 		if (!sep_key_reads(cmd))
 			continue;
-		/* Truncated: the last 1, 7 or 64 bytes fall off the mapping. */
-		put(test, &m, end - m.base - size + 64, r, size - 64);
-		KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, end - size + 64), want);
-		KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, end - size + 7), want);
+		/* Truncated: the last 1, 7 or (when size > 64) 64 bytes fall off the mapping. */
+		if (size > 64) {
+			put(test, &m, end - m.base - size + 64, r, size - 64);
+			KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, end - size + 64), want);
+		}
+		if (size > 7) {
+			put(test, &m, end - m.base - size + 7, r, size - 7);
+			KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, end - size + 7), want);
+		}
+		put(test, &m, end - m.base - size + 1, r, size - 1);
 		KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(cmd, end - size + 1), want);
 		/* Exactly fits: accepted. */
 		put(test, &m, end - m.base - size, r, size);

@@ -544,7 +544,7 @@ impl SepData {
         self.sks_seal(&op, &body)
     }
 
-    fn sks_req_copy_keybag(&self, handle: crate::sks::KeyBagHandle) -> Result<SksRequest> {
+    pub(crate) fn sks_req_copy_keybag(&self, handle: crate::sks::KeyBagHandle) -> Result<SksRequest> {
         let op = crate::sks::sks_copy_keybag();
         let mut body = image::Body::new();
         body.put_u32(0)?;
@@ -902,7 +902,7 @@ impl SepData {
         self.sks_remember_enrolment_material(designation.user().special_handle(), secret);
     }
 
-    fn sks_remember_enrolment_material(&self, special: crate::sks::SpecialHandle, secret: &[u8]) {
+    pub(crate) fn sks_remember_enrolment_material(&self, special: crate::sks::SpecialHandle, secret: &[u8]) {
         let mut copy = KVec::new();
         if copy.extend_from_slice(secret, GFP_KERNEL).is_err() {
             return;

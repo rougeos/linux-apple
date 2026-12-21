@@ -351,6 +351,8 @@ struct sep_bio_rearm {
 #define SEP_KEY_FEATURE_PASSWORD 0x4
 #define SEP_KEY_FEATURE_PERSISTENT_ATTEMPTS 0x8
 #define SEP_KEY_FEATURE_CONTEXTS 0x20 /* authorization contexts, below */
+#define SEP_KEY_FEATURE_DERIVE   0x40 /* SEP_KEY_DERIVE (in-enclave P-256 ECDH ock) */
+#define SEP_KEY_FEATURE_CLEAR    0x80 /* SEP_KEY_CLEAR (identity keybag secret & refkey rotation) */
 #define SEP_KEY_PASSWORD_MAX 256
 #define SEP_KEY_SECRET_MAX 64
 #define SEP_KEY_SEALED_MAX 256
@@ -444,6 +446,47 @@ struct sep_key_unseal_password {
 #define SEP_KEY_CREATE_USER     _IOWR(SEP_BIO_IOC_MAGIC, 0x28, struct sep_key_create_user)
 #define SEP_KEY_SIGN_PASSWORD   _IOWR(SEP_BIO_IOC_MAGIC, 0x29, struct sep_key_sign_password)
 #define SEP_KEY_UNSEAL_PASSWORD _IOWR(SEP_BIO_IOC_MAGIC, 0x2a, struct sep_key_unseal_password)
+
+/*
+ * Hardware-bound key derivation (SEP_KEY_FEATURE_DERIVE) and factory-reset
+ * rotation (SEP_KEY_FEATURE_CLEAR), root only on /dev/sep-key.
+ *
+ * SEP_KEY_DERIVE asks the SEP to perform P-256 ECDH (op 0x22 "ock") between
+ * a validated uncompressed peer point (0x04 || X || Y) and either the kernel-
+ * managed machine ref-key (flags = SEP_KEY_DERIVE_MACHINE_KEY, handle_len = 0)
+ * or a plain Policy::None identity-bag handle (flags = 0, handle_len > 0),
+ * returning the 32-byte shared X coordinate without ever exposing the private
+ * scalar to the AP.
+ *
+ * SEP_KEY_CLEAR rotates Linux's identity keybag secret inside the SEP
+ * (OP_SKS_CHANGE_SECRET, 0x07) and/or mints a fresh machine ref-key without
+ * wiping macOS's shared xART store or orphaning keybags, invalidating pre-clear
+ * blobs even if replayed.
+ */
+#define SEP_KEY_DERIVE_SHARED_LEN   32
+#define SEP_KEY_DERIVE_MACHINE_KEY  0x1u
+
+struct sep_key_derive {
+	__u32 flags;                             /* in: 0 or SEP_KEY_DERIVE_MACHINE_KEY */
+	__u32 handle_len;                        /* in: 0 with MACHINE_KEY, else 1..=SEP_KEY_HANDLE_MAX */
+	__u8  peer_point[SEP_KEY_PUB_LEN];       /* in: uncompressed P-256 point 0x04 || X || Y */
+	__u8  reserved[3];                       /* in: 0 */
+	__u8  shared[SEP_KEY_DERIVE_SHARED_LEN]; /* out: 32-byte ECDH shared X (wiped on drop) */
+	__u8  handle[SEP_KEY_HANDLE_MAX];        /* in: SEPK v1 plain handle when flags == 0 */
+};
+
+#define SEP_KEY_CLEAR_ROTATE_KEYBAG 0x1u
+#define SEP_KEY_CLEAR_ROTATE_REFKEY 0x2u
+#define SEP_KEY_CLEAR_ALL           (SEP_KEY_CLEAR_ROTATE_KEYBAG | SEP_KEY_CLEAR_ROTATE_REFKEY)
+
+struct sep_key_clear {
+	__u32 flags;       /* in: 0 (means SEP_KEY_CLEAR_ALL) or SEP_KEY_CLEAR_* */
+	__u32 generation;  /* out: monotonic clear generation counter */
+	__u32 reserved[2]; /* in: 0 */
+};
+
+#define SEP_KEY_DERIVE _IOWR(SEP_BIO_IOC_MAGIC, 0x2b, struct sep_key_derive)
+#define SEP_KEY_CLEAR  _IOWR(SEP_BIO_IOC_MAGIC, 0x2c, struct sep_key_clear)
 
 /*
  * Authorization contexts (SEP_KEY_FEATURE_CONTEXTS, offered on every key

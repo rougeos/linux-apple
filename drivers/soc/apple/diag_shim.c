@@ -72,6 +72,7 @@
 static struct {
 	/* Set at probe, before the group is added. */
 	char profile[32];
+	char state_dir[256];
 	bool cold;
 	bool sepos13;
 	bool xart;
@@ -245,12 +246,33 @@ static ssize_t policy_show(struct device *dev, struct device_attribute *attr,
 	return sysfs_emit(buf,
 		"xart_writes=%u provision_keybag=1 xart_guard=%u "
 		"trusted_keys=%u filevault_api=%u xarm_trace=%u "
-		"refkey_v2=%u identity_override=%u identity_source=%s\n",
+		"refkey_v2=%u identity_override=%u identity_source=%s "
+		"state_dir=%s\n",
 		sep_diag.xart, sep_diag.xart_guard,
 		sep_diag.trusted_keys, sep_diag.filevault_api, sep_diag.xarm_trace,
-		sep_diag.refkey_v2, sep_diag.identity_override, identity);
+		sep_diag.refkey_v2, sep_diag.identity_override, identity,
+		sep_diag.state_dir[0] ? sep_diag.state_dir : "/var/lib");
 }
 static DEVICE_ATTR_RO(policy);
+
+static ssize_t state_dir_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	return sysfs_emit(buf, "%s\n",
+			  sep_diag.state_dir[0] ? sep_diag.state_dir : "/var/lib");
+}
+static DEVICE_ATTR_RO(state_dir);
+
+void sep_diag_set_state_dir(const char *dir, size_t len)
+{
+	if (!dir || len == 0) {
+		strscpy(sep_diag.state_dir, "/var/lib", sizeof(sep_diag.state_dir));
+		return;
+	}
+	len = min(len, sizeof(sep_diag.state_dir) - 1);
+	memcpy(sep_diag.state_dir, dir, len);
+	sep_diag.state_dir[len] = '\0';
+}
 
 void sep_diag_set_policy(bool trusted_keys, bool filevault_api,
 			 bool xarm_trace, bool refkey_v2, bool identity_override)
@@ -821,6 +843,7 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_protocol.attr,
 	&dev_attr_xart.attr,
 	&dev_attr_policy.attr,
+	&dev_attr_state_dir.attr,
 	&dev_attr_attach.attr,
 	&dev_attr_endpoints.attr,
 	&dev_attr_keystore.attr,
