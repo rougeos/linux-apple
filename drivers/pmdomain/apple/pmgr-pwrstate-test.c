@@ -2373,6 +2373,281 @@ static void pmgr_ps_resync_clears_explicit_zero_min_state_test(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+struct pmgr_t8142_vdd_cio_test_ctx {
+	u32 reg_val[4];
+	unsigned int reg_reads[4];
+	int fail_port;
+	unsigned int smc_writes;
+	u32 last_pmvc;
+	bool last_noirq;
+	struct apple_smc *dummy_smc;
+};
+
+static int pmgr_t8142_vdd_cio_port_idx(unsigned int reg)
+{
+	switch (reg) {
+	case APPLE_PMGR_T8142_ATC0_USB_AON:
+		return 0;
+	case APPLE_PMGR_T8142_ATC1_USB_AON:
+		return 1;
+	case APPLE_PMGR_T8142_ATC2_USB_AON:
+		return 2;
+	case APPLE_PMGR_T8142_ATC3_USB_AON:
+		return 3;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int pmgr_t8142_vdd_cio_reg_read(void *priv, unsigned int reg,
+				       unsigned int *val)
+{
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = priv;
+	int idx = pmgr_t8142_vdd_cio_port_idx(reg);
+
+	if (idx < 0)
+		return idx;
+	ctx->reg_reads[idx]++;
+	if (idx == ctx->fail_port)
+		return -EIO;
+	*val = ctx->reg_val[idx];
+	return 0;
+}
+
+static int pmgr_t8142_vdd_cio_reg_write(void *priv, unsigned int reg,
+					unsigned int val)
+{
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = priv;
+	int idx = pmgr_t8142_vdd_cio_port_idx(reg);
+
+	if (idx < 0)
+		return idx;
+	ctx->reg_val[idx] = val;
+	return 0;
+}
+
+static const struct regmap_config pmgr_t8142_vdd_cio_regmap_cfg = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.max_register = APPLE_PMGR_T8142_ATC3_USB_AON,
+	.reg_read = pmgr_t8142_vdd_cio_reg_read,
+	.reg_write = pmgr_t8142_vdd_cio_reg_write,
+	.fast_io = true,
+};
+
+static int pmgr_t8142_test_smc_write_pmvc(struct apple_smc *smc,
+					  u32 val, bool noirq)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = test->priv;
+
+	if (!smc)
+		return -ENODEV;
+	ctx->smc_writes++;
+	ctx->last_pmvc = val;
+	ctx->last_noirq = noirq;
+	return 0;
+}
+
+static struct apple_smc *pmgr_t8142_test_find_smc(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = test->priv;
+
+	return ctx->dummy_smc;
+}
+
+static struct pmgr_t8142_vdd_cio_test_ctx *
+pmgr_t8142_vdd_cio_setup(struct kunit *test, struct regmap **regmap_out)
+{
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx;
+	struct device *dev;
+	struct regmap *map;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->fail_port = -1;
+	ctx->dummy_smc = kunit_kzalloc(test, sizeof(*ctx->dummy_smc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dummy_smc);
+
+	dev = kunit_device_register(test, "apple-pmgr-t8142-vdd-cio-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	map = devm_regmap_init(dev, NULL, ctx, &pmgr_t8142_vdd_cio_regmap_cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, map);
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_pmgr_t8142_smc_write_pmvc,
+				   pmgr_t8142_test_smc_write_pmvc);
+	kunit_activate_static_stub(test, apple_pmgr_t8142_find_smc,
+				   pmgr_t8142_test_find_smc);
+	*regmap_out = map;
+	return ctx;
+}
+
+/*
+ * T8142 VDD_CIO rail PG writes 'pmVC' = 0x0000_0100 ONLY when all four
+ * ATC{0..3}_USB_AON MANUAL_PS ([3:0]) fields are 0 (ignoring upper status/flag
+ * bits), and writes 0x0000_0101 whenever any single port 0..3 is non-zero.
+ */
+static void pmgr_ps_t8142_vdd_cio_all_off_and_per_port_active_test(struct kunit *test)
+{
+	struct regmap *map;
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = pmgr_t8142_vdd_cio_setup(test, &map);
+	bool saved_param = t8142_vdd_cio_pg;
+	u32 vote = 0;
+	unsigned int port;
+
+	/* Opt-in gate default 0: performs zero regmap reads and zero SMC writes. */
+	t8142_vdd_cio_pg = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+							    false, false, &vote), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 0U);
+	for (port = 0; port < 4; port++)
+		KUNIT_EXPECT_EQ(test, ctx->reg_reads[port], 0U);
+
+	/* All 4 ports MANUAL_PS == 0 with non-zero upper bits -> votes OFF (0x0100). */
+	t8142_vdd_cio_pg = true;
+	ctx->reg_val[0] = APPLE_PMGR_WAS_PWRGATED | APPLE_PMGR_AUTO_ENABLE;
+	ctx->reg_val[1] = APPLE_PMGR_WAS_CLKGATED | FIELD_PREP(APPLE_PMGR_PS_ACTUAL, 4);
+	ctx->reg_val[2] = FIELD_PREP(APPLE_PMGR_PS_MIN, 4);
+	ctx->reg_val[3] = 0x100003f0U; /* all upper bits non-zero, [3:0] == 0 */
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+							    false, false, &vote), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_OFF);
+	KUNIT_EXPECT_EQ(test, vote, APPLE_PMGR_T8142_VDD_CIO_OFF);
+	KUNIT_EXPECT_FALSE(test, ctx->last_noirq);
+	for (port = 0; port < 4; port++)
+		KUNIT_EXPECT_EQ(test, ctx->reg_reads[port], 1U);
+
+	/* Each of ports 0..3 individually active -> votes ON (0x0101). */
+	for (port = 0; port < 4; port++) {
+		unsigned int i;
+		u32 active_ps = (port == 1) ? APPLE_PMGR_PS_CLKGATE :
+				(port == 2) ? 0x1U : APPLE_PMGR_PS_ACTIVE;
+
+		for (i = 0; i < 4; i++)
+			ctx->reg_val[i] = (i == port) ? active_ps : 0U;
+
+		vote = 0;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+								    false, false, &vote), 0);
+		KUNIT_EXPECT_EQ(test, ctx->smc_writes, 2U + port);
+		KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_ON);
+		KUNIT_EXPECT_EQ(test, vote, APPLE_PMGR_T8142_VDD_CIO_ON);
+	}
+
+	/* All 4 ports back to 0 -> votes OFF (0x0100) again. */
+	for (port = 0; port < 4; port++)
+		ctx->reg_val[port] = 0U;
+	vote = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+							    false, true, &vote), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_OFF);
+	KUNIT_EXPECT_EQ(test, vote, APPLE_PMGR_T8142_VDD_CIO_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->last_noirq);
+
+	t8142_vdd_cio_pg = saved_param;
+}
+
+/*
+ * vdd-cio-rail-always-on override must always vote ON (0x0000_0101) even when
+ * all four ATC{0..3}_USB_AON registers have MANUAL_PS == 0.
+ */
+static void pmgr_ps_t8142_vdd_cio_always_on_override_test(struct kunit *test)
+{
+	struct regmap *map;
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = pmgr_t8142_vdd_cio_setup(test, &map);
+	bool saved_param = t8142_vdd_cio_pg;
+	u32 vote = 0;
+
+	t8142_vdd_cio_pg = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+							    true, false, &vote), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_ON);
+	KUNIT_EXPECT_EQ(test, vote, APPLE_PMGR_T8142_VDD_CIO_ON);
+
+	t8142_vdd_cio_pg = saved_param;
+}
+
+/*
+ * A regmap read failure on any ATC{0..3}_USB_AON register fails closed without
+ * emitting an SMC 'pmVC' OFF vote.
+ */
+static void pmgr_ps_t8142_vdd_cio_read_error_failsafe_test(struct kunit *test)
+{
+	struct regmap *map;
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = pmgr_t8142_vdd_cio_setup(test, &map);
+	bool saved_param = t8142_vdd_cio_pg;
+	u32 vote = 0xdeadbeefU;
+
+	t8142_vdd_cio_pg = true;
+	ctx->fail_port = 2;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_t8142_vdd_cio_sync(map, ctx->dummy_smc,
+							    false, false, &vote), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 0U);
+	KUNIT_EXPECT_EQ(test, vote, 0xdeadbeefU);
+
+	t8142_vdd_cio_pg = saved_param;
+}
+
+/*
+ * T8142 ATC0_USB_AON anchor invokes VDD_CIO 'pmVC' sync on suspend_noirq after
+ * releasing genpd.slock, while non-anchor domains perform zero SMC writes.
+ */
+static void pmgr_ps_t8142_vdd_cio_sleep_noirq_hook_test(struct kunit *test)
+{
+	struct regmap *map;
+	struct pmgr_t8142_vdd_cio_test_ctx *ctx = pmgr_t8142_vdd_cio_setup(test, &map);
+	bool saved_param = t8142_vdd_cio_pg;
+	struct apple_pmgr_ps *ps;
+
+	ps = kunit_kzalloc(test, sizeof(*ps), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	ps->dev = kunit_device_register(test, "apple-pmgr-t8142-anchor");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->dev);
+	dev_set_drvdata(ps->dev, ps);
+	spin_lock_init(&ps->genpd.slock);
+	ps->regmap = map;
+	ps->offset = APPLE_PMGR_T8142_ATC0_USB_AON;
+	ps->genpd.status = GENPD_STATE_OFF;
+
+	t8142_vdd_cio_pg = true;
+
+	/* Non-anchor domain performs zero SMC writes. */
+	ps->t8142_vdd_cio_anchor = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 0U);
+
+	/* Anchor domain with all 4 ports off writes 'pmVC' = 0x0000_0100 (noirq). */
+	ps->t8142_vdd_cio_anchor = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->last_noirq);
+
+	/* Anchor domain with port 1 active writes 'pmVC' = 0x0000_0101 (noirq). */
+	ctx->reg_val[1] = APPLE_PMGR_PS_ACTIVE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_ON);
+	KUNIT_EXPECT_TRUE(test, ctx->last_noirq);
+
+	/* Anchor domain with always-on override keeps ON even when all ports are 0. */
+	ctx->reg_val[1] = 0U;
+	ps->vdd_cio_always_on = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc_writes, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pmvc, APPLE_PMGR_T8142_VDD_CIO_ON);
+	KUNIT_EXPECT_TRUE(test, ctx->last_noirq);
+
+	t8142_vdd_cio_pg = saved_param;
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -2425,6 +2700,10 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_census_no_mmio_test),
 	KUNIT_CASE(pmgr_ps_census_j413_isp_test),
 	KUNIT_CASE(pmgr_ps_census_null_consumer_test),
+	KUNIT_CASE(pmgr_ps_t8142_vdd_cio_all_off_and_per_port_active_test),
+	KUNIT_CASE(pmgr_ps_t8142_vdd_cio_always_on_override_test),
+	KUNIT_CASE(pmgr_ps_t8142_vdd_cio_read_error_failsafe_test),
+	KUNIT_CASE(pmgr_ps_t8142_vdd_cio_sleep_noirq_hook_test),
 	{}
 };
 
