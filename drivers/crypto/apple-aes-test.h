@@ -6,8 +6,13 @@
 #include <crypto/internal/engine.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/cpumask.h>
 #include <linux/hrtimer.h>
+#include <linux/irqflags.h>
+#include <linux/kthread.h>
 #include <linux/pm_domain.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
 #include <linux/string.h>
 
 #define APPLE_AES_TEST_MMIO_SIZE	0x400
@@ -39,6 +44,57 @@ struct apple_aes_test_irq_sim {
 	irqreturn_t irqret;
 	u32 irq_enable_after;
 };
+
+struct apple_aes_test_irq_thread {
+	struct apple_sio_aes *aes;
+	struct completion ready;
+	bool fired;
+	irqreturn_t irqret;
+	u32 irq_enable_after;
+};
+
+static int apple_aes_test_irq_kthread(void *data)
+{
+	struct apple_aes_test_irq_thread *sim = data;
+	struct apple_sio_aes *aes = sim->aes;
+	ktime_t deadline = ktime_add_ms(ktime_get(), 500);
+
+	complete(&sim->ready);
+
+	while (!kthread_should_stop() && ktime_before(ktime_get(), deadline)) {
+		unsigned long flags;
+
+		if (!readl(aes->base + AES_REG_IRQ_ENABLE)) {
+			cpu_relax();
+			continue;
+		}
+
+		local_irq_save(flags);
+		writel(AES_IRQ_UNKNOWN_CMD, aes->base + AES_REG_IRQ_STATUS);
+		sim->irqret = apple_sio_aes_irq(0, aes);
+		sim->irq_enable_after = readl(aes->base + AES_REG_IRQ_ENABLE);
+		sim->fired = true;
+
+		/*
+		 * Unblock the FIFO only after the IRQ simulation has finished
+		 * so apple_sio_aes_run() cannot tear down before we inspect
+		 * IRQ_ENABLE.
+		 */
+		if (sim->irqret == IRQ_HANDLED)
+			writel(0, aes->base + AES_REG_FIFO_STATUS);
+		local_irq_restore(flags);
+		break;
+	}
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (!kthread_should_stop())
+			schedule();
+		__set_current_state(TASK_RUNNING);
+	}
+
+	return 0;
+}
 
 static void apple_aes_test_engine_cleanup(void *data)
 {
@@ -420,32 +476,84 @@ static void apple_aes_irq_handled_while_unmasked(struct kunit *test)
 		.encrypt = true,
 	};
 	u8 iv[AES_BLOCK_SIZE] = { };
+	unsigned int cpu, other_cpu;
+	bool fired;
+	irqreturn_t irqret;
+	u32 irq_enable_after;
 	int ret;
 
 	aes = apple_aes_test_alloc_dev(test, "apple-aes-irq", true);
 	apple_aes_test_alloc_bounce(test, aes);
 
-	/* Keep FIFO full so the timer fires after IRQ_ENABLE is unmasked. */
+	/* Keep FIFO full so the simulated IRQ fires after IRQ_ENABLE is unmasked. */
 	writel(AES_FIFO_FULL, aes->base + AES_REG_FIFO_STATUS);
 
-	sim = kunit_kzalloc(test, sizeof(*sim), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, sim);
-	sim->aes = aes;
-	hrtimer_setup(&sim->timer, apple_aes_test_irq_timer, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  apple_aes_test_hrtimer_cleanup,
-						  &sim->timer),
-			0);
-	hrtimer_start(&sim->timer, ns_to_ktime(100000), HRTIMER_MODE_REL);
+	/*
+	 * apple_sio_aes_push() polls the FIFO for 1 ms. Without high-resolution
+	 * timers (or under virtualized timer jitter), a 100 us hrtimer is
+	 * quantized to a full jiffy tick (e.g. 4 ms at HZ=250) and never fires
+	 * before the FIFO poll times out. On SMP, drive the simulated IRQ from
+	 * a sibling CPU kthread so it fires within microseconds of unmasking.
+	 */
+	migrate_disable();
+	cpu = smp_processor_id();
+	other_cpu = cpumask_any_but(cpu_online_mask, cpu);
+	if (other_cpu < nr_cpu_ids) {
+		struct apple_aes_test_irq_thread tsim = {
+			.aes = aes,
+		};
+		struct task_struct *thr;
 
-	ret = apple_sio_aes_run(aes, &ctx, &rctx, iv, AES_BLOCK_SIZE);
-	hrtimer_cancel(&sim->timer);
+		init_completion(&tsim.ready);
+		thr = kthread_create(apple_aes_test_irq_kthread, &tsim,
+				     "apple-aes-irq-sim");
+		if (IS_ERR(thr)) {
+			migrate_enable();
+			KUNIT_FAIL(test, "kthread_create failed: %ld",
+				   PTR_ERR(thr));
+			return;
+		}
+		kthread_bind(thr, other_cpu);
+		wake_up_process(thr);
+		wait_for_completion(&tsim.ready);
 
-	KUNIT_ASSERT_TRUE(test, sim->fired);
-	KUNIT_EXPECT_EQ(test, sim->irqret, IRQ_HANDLED);
-	KUNIT_EXPECT_EQ(test, sim->irq_enable_after, 0U);
+		ret = apple_sio_aes_run(aes, &ctx, &rctx, iv, AES_BLOCK_SIZE);
+		kthread_stop(thr);
+		migrate_enable();
+
+		fired = tsim.fired;
+		irqret = tsim.irqret;
+		irq_enable_after = tsim.irq_enable_after;
+	} else {
+		migrate_enable();
+		if (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS))
+			kunit_skip(test,
+				   "single-CPU IRQ race test needs CONFIG_HIGH_RES_TIMERS");
+
+		sim = kunit_kzalloc(test, sizeof(*sim), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, sim);
+		sim->aes = aes;
+		hrtimer_setup(&sim->timer, apple_aes_test_irq_timer,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  apple_aes_test_hrtimer_cleanup,
+							  &sim->timer),
+				0);
+		hrtimer_start(&sim->timer, ns_to_ktime(100000),
+			      HRTIMER_MODE_REL_HARD);
+
+		ret = apple_sio_aes_run(aes, &ctx, &rctx, iv, AES_BLOCK_SIZE);
+		hrtimer_cancel(&sim->timer);
+
+		fired = sim->fired;
+		irqret = sim->irqret;
+		irq_enable_after = sim->irq_enable_after;
+	}
+
+	KUNIT_ASSERT_TRUE(test, fired);
+	KUNIT_EXPECT_EQ(test, irqret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, irq_enable_after, 0U);
 	KUNIT_EXPECT_EQ(test, ret, -EIO);
 	KUNIT_EXPECT_EQ(test, readl(aes->base + AES_REG_IRQ_ENABLE), 0U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(aes->running));
