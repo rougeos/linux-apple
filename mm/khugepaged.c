@@ -2262,6 +2262,7 @@ static enum scan_result collapse_file(struct mm_struct *mm, unsigned long addr,
 	const bool is_shmem = shmem_mapping(mapping);
 	struct page *dst;
 	struct folio *folio, *tmp, *new_folio;
+	unsigned long new_pfn = -1;
 	unsigned long nr_pages = 1UL << order;
 	pgoff_t index = 0, end = start + nr_pages;
 	LIST_HEAD(pagelist);
@@ -2734,7 +2735,7 @@ out_put:
 	folio_put(new_folio);
 out:
 	VM_BUG_ON(!list_empty(&pagelist));
-	trace_mm_khugepaged_collapse_file(mm, new_folio, index, addr, is_shmem, file, nr_pages, result);
+	trace_mm_khugepaged_collapse_file(mm, new_pfn, index, addr, is_shmem, file, nr_pages, result);
 	return result;
 }
 

@@ -3594,12 +3594,59 @@ static bool pud_split_required(const struct vm_area_struct *vma,
 	 * Only selected VMAs support mapping PUDs for now. Lift the
 	 * restriction once this changes.
 	 */
+	if (!vma_is_dax(vma) && !vma_test_any(vma, VMA_PFNMAP_BIT, VMA_MIXEDMAP_BIT))
+		return false;
+	return range_in_vma(vma, ALIGN_DOWN(address, HPAGE_PUD_SIZE),
+			    ALIGN(address, HPAGE_PUD_SIZE));
+}
+
+static bool pmd_split_required(const struct vm_area_struct *vma,
+		unsigned long address)
+{
 	unsigned long size = subpage_pmd_mm(vma->vm_mm) ?
 			     pmd_size_mm(vma->vm_mm) : HPAGE_PMD_SIZE;
 
-	if (!IS_ALIGNED(address, size) &&
-	    range_in_vma(vma, ALIGN_DOWN(address, size), ALIGN(address, size)))
-		split_huge_pmd_address(vma, address, false);
+	if (IS_ALIGNED(address, size))
+		return false;
+
+	return range_in_vma(vma, ALIGN_DOWN(address, size),
+			    ALIGN(address, size));
+}
+
+static void split_huge_leaf(struct vm_area_struct *vma,
+		unsigned long address)
+{
+	const bool split_pud = pud_split_required(vma, address);
+	const bool split_pmd = pmd_split_required(vma, address);
+	struct mm_struct *mm = vma->vm_mm;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+
+	/*
+	 * mmap, VMA and rmap write locks protect the walk; the split helpers
+	 * take the page table locks.
+	 */
+	if (!split_pud && !split_pmd)
+		return;
+
+	pgd = pgd_offset(mm, address);
+	if (!pgd_present(*pgd))
+		return;
+
+	p4d = p4d_offset_mm(mm, pgd, address);
+	if (!p4d_present_mm(mm, *p4d))
+		return;
+
+	pud = pud_offset_mm(mm, p4d, address);
+	if (pud_leaf(*pud))
+		__split_huge_pud(vma, pud, address);
+	if (!split_pmd || !pud_present(*pud))
+		return;
+
+	pmd = pmd_offset_mm(mm, pud, address);
+	__split_huge_pmd(vma, pmd, address, false);
 }
 
 void vma_adjust_trans_huge(struct vm_area_struct *vma,

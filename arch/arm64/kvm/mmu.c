@@ -1660,6 +1660,12 @@ struct kvm_s2_fault_vma_info {
 	bool		map_non_cacheable;
 };
 
+static int kvm_s2_fault_get_vma_info(const struct kvm_s2_fault_desc *s2fd,
+				     struct kvm_s2_fault_vma_info *s2vi);
+
+static gfn_t get_canonical_gfn(const struct kvm_s2_fault_desc *s2fd,
+			       const struct kvm_s2_fault_vma_info *s2vi);
+
 /*
  * Relaxing permissions keeps the output address and the memory type of the
  * installed leaf. A shadow stage-2 leaf can still map the page that an
@@ -1729,13 +1735,12 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 	bool perm_fault = kvm_vcpu_trap_is_permission_fault(s2fd->vcpu);
 	enum kvm_pgtable_walk_flags flags = KVM_PGTABLE_WALK_SHARED;
 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
-	unsigned long mmu_seq;
-	struct page *page;
+	struct kvm_pgtable *pgt = s2fd->vcpu->arch.hw_mmu->pgt;
+	struct kvm_s2_fault_vma_info s2vi = {};
 	struct kvm *kvm = s2fd->vcpu->kvm;
 	void *memcache = NULL;
+	gfn_t canonical_gfn;
 	bool leaf_check;
-	kvm_pfn_t pfn;
-	gfn_t gfn;
 	int ret;
 
 	if (!perm_fault) {
@@ -1779,7 +1784,7 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 
 	leaf_check = kvm_s2_relax_needs_leaf_check(s2fd, prot);
 	kvm_s2_fault_lock(kvm, leaf_check);
-	if (mmu_invalidate_retry(kvm, mmu_seq)) {
+	if (mmu_invalidate_retry(kvm, s2vi.mmu_seq)) {
 		ret = -EAGAIN;
 		goto out_unlock;
 	}
@@ -1790,19 +1795,18 @@ static int gmem_abort(const struct kvm_s2_fault_desc *s2fd)
 		 * PTE, which will be preserved.
 		 */
 		prot &= ~KVM_NV_GUEST_MAP_SZ;
-		ret = kvm_s2_relax_perms(s2fd, leaf_check, s2fd->fault_ipa,
-					 __pfn_to_phys(pfn), PAGE_SIZE, prot,
-					 flags);
+		ret = kvm_s2_relax_perms(s2fd, leaf_check, gfn_to_gpa(s2vi.gfn),
+					 __pfn_to_phys(s2vi.pfn),
+					 s2vi.vma_pagesize, prot, flags);
 	} else {
-		struct kvm_pgtable *pgt = s2fd->vcpu->arch.hw_mmu->pgt;
-
-		ret = KVM_PGT_FN(kvm_pgtable_stage2_map)(pgt, s2fd->fault_ipa, PAGE_SIZE,
-							 __pfn_to_phys(pfn), prot,
+		ret = KVM_PGT_FN(kvm_pgtable_stage2_map)(pgt, gfn_to_gpa(s2vi.gfn),
+							 s2vi.vma_pagesize,
+							 __pfn_to_phys(s2vi.pfn), prot,
 							 memcache, flags);
 	}
 
 out_unlock:
-	kvm_release_faultin_page(kvm, page, !!ret, prot & KVM_PGTABLE_PROT_W);
+	kvm_release_faultin_page(kvm, s2vi.page, !!ret, prot & KVM_PGTABLE_PROT_W);
 	kvm_s2_fault_unlock(kvm, leaf_check);
 
 	if ((prot & KVM_PGTABLE_PROT_W) && !ret)
