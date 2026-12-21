@@ -167,7 +167,7 @@ impl StoreSource for HostFile {
 // could then be neither unmounted nor remounted read-only.
 pub(crate) struct Store<S: StoreSource = HostFile> {
     source: S,
-    slots: [Slot; SLOT_COUNT],
+    slots: KVec<Slot>,
     generation: u64,
     needs_reload: bool,
 }
@@ -213,7 +213,7 @@ fn describe<F: StoreIo>(file: &F, size: u64) -> Option<&'static str> {
 /// zero in every byte it does not use, free slots that are all zero, used slots
 /// with a known kind, a length that fits the slot's block and a key no other
 /// slot has, and either no intent or a write intent naming a free slot.
-fn decode(sb: &[u8], slots: &mut [Slot; SLOT_COUNT]) -> Result<(), Damage> {
+fn decode(sb: &[u8], slots: &mut [Slot]) -> Result<(), Damage> {
     if sb[SB_MAGIC..SB_MAGIC + 16] != MAGIC
         || le32(sb, SB_VERSION) != VERSION
         || le32(sb, SB_SLOT_COUNT) as usize != SLOT_COUNT
@@ -289,9 +289,12 @@ impl<S: StoreSource> Store<S> {
 
     /// Loads the store from `file`, the open backing file of `source`.
     fn load(source: S, file: &S::Io, created: bool) -> Result<Self> {
+        // Keep the 71-entry slot table (~1.7 KiB) off the kernel stack.
+        let mut slots = KVec::with_capacity(SLOT_COUNT, GFP_KERNEL)?;
+        slots.resize(SLOT_COUNT, Slot::FREE, GFP_KERNEL)?;
         let mut store = Store {
             source,
-            slots: [Slot::FREE; SLOT_COUNT],
+            slots,
             generation: 0,
             needs_reload: false,
         };
@@ -362,7 +365,7 @@ impl<S: StoreSource> Store<S> {
     }
 
     fn create(&mut self, file: &S::Io) -> Result<()> {
-        self.slots = [Slot::FREE; SLOT_COUNT];
+        self.slots.fill(Slot::FREE);
         self.generation = 1;
 
         let mut zero = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
