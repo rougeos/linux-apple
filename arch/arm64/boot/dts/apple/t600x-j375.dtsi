@@ -111,8 +111,16 @@
 	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2", "typec3";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>, <&atcphy3_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec1-dpin0",
+			    "typec2-dpin0", "typec3-dpin0",
+			    "typec0-dpin1", "typec1-dpin1",
+			    "typec2-dpin1", "typec3-dpin1";
 	apple,typec-mux-indices = <2 2 2 2>;
 	apple,typec-dptx-phys = <0 1 2 3>;
 
@@ -186,20 +194,42 @@
 	status = "okay";
 };
 
-&ps_atc0_common {
-	apple,always-on;
+/*
+ * Allow all four rear Thunderbolt 4 ATC ports (atc0..3) on J375c to power-gate
+ * ps_atc{0..3}_{usb,pcie,common} when idle, matching t600x-j314-j316.dtsi
+ * (unlike laptops, HDMI-A is on dcp rather than atc3). Keep ps_atc{0..3}_usb_aon
+ * always-on for dwc3.
+ */
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc1_common {
-	apple,always-on;
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc2_common {
-	apple,always-on;
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc3_common {
-	apple,always-on;
+&ps_atc3_pcie {
+	/delete-property/ apple,always-on;
+};
+
+&atcphy0 {
+	apple,idle-power-off;
+};
+
+&atcphy1 {
+	apple,idle-power-off;
+};
+
+&atcphy2 {
+	apple,idle-power-off;
+};
+
+&atcphy3 {
+	apple,idle-power-off;
 };
 
 #endif

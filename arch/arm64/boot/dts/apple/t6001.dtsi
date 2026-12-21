@@ -252,6 +252,15 @@
 	status = "okay";
 };
 
+/*
+ * External DCP1 firmware runs through s2idle and a refused sleep, putting
+ * itself on the wakeup path. Keep its PMP report entry (and dispext1 domains
+ * under it) powered across s2idle noirq, matching t6000.dtsi.
+ */
+&pmp_report_dispext1 {
+	apple,sleep-wakeup-path;
+};
+
 #endif
 
 #include "t6001-peripherals.dtsi"
