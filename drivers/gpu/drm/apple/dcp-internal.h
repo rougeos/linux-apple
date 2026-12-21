@@ -1509,6 +1509,9 @@ struct apple_dcp {
 	bool ext_idle_initialized;
 	bool t6041_ext_idle; /* Runtime idle uses the host display power chain. */
 	bool t8103_ext_idle; /* Runtime idle uses T8103 13.5 retaining-context stop/wake. */
+	bool t8103_dpms_idle; /* Runtime DPMS off uses T8103 13.5 retaining-context stop/wake. */
+	bool t8103_dpms_idle_unsupported; /* T8103 13.5 internal firmware refused RTKit idle. */
+	bool t8103_dpms_stopped; /* T8103 13.5 internal DCP/DARTs/DISP0 stopped by DPMS off. */
 	unsigned int peer_waking;
 	unsigned int peer_idle_users;
 
