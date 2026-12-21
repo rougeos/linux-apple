@@ -18,6 +18,11 @@ struct apple_mcc_test {
 	unsigned int t8132_enable_calls;
 	int t8132_disable_ret;
 	int restored_cold;
+	bool via_fw;
+	unsigned int t8142_dcs_reads[T8142_DCS_NCHAN];
+	unsigned int t8142_dcs_writes[T8142_DCS_NCHAN];
+	unsigned int t8142_amcc_reads[4];
+	unsigned int t8142_bcast_writes;
 };
 
 static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
@@ -47,6 +52,67 @@ static int apple_mcc_test_restored_cold(void)
 	return ctx->restored_cold;
 }
 #endif
+
+static bool apple_mcc_test_suspend_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	return ctx->via_fw;
+}
+
+static u32 apple_mcc_test_t8142_dcs_read(struct apple_mcc *mcc, unsigned int ch)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->t8142_dcs_reads[ch]++;
+	return readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+}
+
+static void apple_mcc_test_t8142_dcs_write(struct apple_mcc *mcc,
+					   unsigned int ch, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->t8142_dcs_writes[ch]++;
+	writel(val, mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+}
+
+static u32 apple_mcc_test_t8142_amcc_read(struct apple_mcc *mcc,
+					  unsigned int plane)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	if (plane < ARRAY_SIZE(ctx->t8142_amcc_reads))
+		ctx->t8142_amcc_reads[plane]++;
+	return readl(mcc->planes[plane] + T8142_AMCC_PG_OFF);
+}
+
+static void apple_mcc_test_t8142_bcast_write(struct apple_mcc *mcc, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->t8142_bcast_writes++;
+	writel(val, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+}
+
+static void apple_mcc_test_t8142_plane_write(struct apple_mcc *mcc,
+					     unsigned int plane,
+					     u32 val, u32 offset)
+{
+	if (offset == MCC_CACHE_FLUSH)
+		val = 0;
+	writel(val, mcc->planes[plane] + offset);
+	if (offset == MCC_CACHE_WAYS) {
+		u32 pwr = FIELD_PREP(MCC_CACHE_WAYS_POWERED, val) |
+			  FIELD_PREP(MCC_CACHE_TAGS_POWERED, val);
+		writel(pwr, mcc->planes[plane] + MCC_CACHE_POWER);
+	}
+}
 
 static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
 {
@@ -546,6 +612,289 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 #endif
 }
 
+static struct apple_mcc_test *apple_mcc_test_t8142_alloc(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	void *bcast;
+	unsigned int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t8142-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+
+	mcc->t8142_dynamic_pg = apple_mcc_t8142_hw.t8142_dynamic_pg;
+	mcc->ways_off = apple_mcc_t8142_hw.ways_off;
+	mcc->nr_planes = 4;
+	mcc->t8142_amcc_mask = GENMASK(3, 0);
+	mcc->t8142_dcs_mask = T8142_DCS_CHAN_MASK_DEFAULT;
+
+	for (i = 0; i < mcc->nr_planes; i++) {
+		void *plane = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, plane);
+		mcc->planes[i] = (__force void __iomem *)plane;
+		writel(0, mcc->planes[i] + MCC_ALLOC_DISABLE);
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+
+	bcast = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bcast);
+	mcc->t8142_bcast = (__force void __iomem *)bcast;
+
+	for (i = 0; i < T8142_DCS_NCHAN; i++) {
+		void *dcs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, dcs);
+		mcc->t8142_dcs[i] = (__force void __iomem *)dcs;
+	}
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_mcc_t8142_dcs_readl,
+				   apple_mcc_test_t8142_dcs_read);
+	kunit_activate_static_stub(test, apple_mcc_t8142_dcs_writel,
+				   apple_mcc_test_t8142_dcs_write);
+	kunit_activate_static_stub(test, apple_mcc_t8142_amcc_readl,
+				   apple_mcc_test_t8142_amcc_read);
+	kunit_activate_static_stub(test, apple_mcc_t8142_bcast_writel,
+				   apple_mcc_test_t8142_bcast_write);
+	return ctx;
+}
+
+static void apple_mcc_test_t8142_dynamic_pg_init_and_mask(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_t8142_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	bool saved_param = t8142_dynamic_pg;
+	unsigned int ch;
+
+	/* Seed distinct non-mask sentinel bits across all 8 DCS channels and AMCC planes. */
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0x0a500000U | (ch << 16) | ((ch & 1) ? T8142_DCS_PG_CG_BIT : 0U) | 0x5aU,
+		       mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0x05a5c3c3U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	writel(0x00000000U, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+
+	/* Opt-in gate off by default: zero MMIO reads/writes. */
+	t8142_dynamic_pg = false;
+	apple_mcc_t8142_dynamic_pg_enable(mcc, true);
+	KUNIT_EXPECT_FALSE(test, mcc->t8142_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_bcast_writes, 0U);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 0U);
+	}
+
+	/* Opt-in enabled: sets 0x1100 on all 8 DCS channels + 0x30000000 on AMCC broadcast. */
+	t8142_dynamic_pg = true;
+	apple_mcc_t8142_dynamic_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->t8142_pg_active);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		u32 expected = (0x0a500000U | (ch << 16) | 0x5aU) | T8142_DCS_PG_MASK;
+
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF), expected);
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_reads[ch], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 1U);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->t8142_amcc_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_bcast_writes, 1U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x05a5c3c3U | T8142_AMCC_PG_MASK);
+
+	/* Disabling dynamic PG clears the PG bit while preserving CG and unrelated bits. */
+	writel(0x05a5c3c3U | T8142_AMCC_PG_MASK, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t8142_set_dcs_pg(mcc, false, false));
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t8142_set_amcc_pg(mcc, false, false));
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		u32 expected = (0x0a500000U | (ch << 16) | 0x5aU) | T8142_DCS_PG_CG_BIT;
+
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF), expected);
+	}
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x05a5c3c3U | T8142_AMCC_PG_CG_BIT);
+
+	/* Teardown restores boot mask bits while keeping post-boot unrelated bits intact. */
+	writel(readl(mcc->t8142_dcs[0] + T8142_DCS_PG_OFF) | BIT(2),
+	       mcc->t8142_dcs[0] + T8142_DCS_PG_OFF);
+	writel(0x05a5c3c7U | T8142_AMCC_PG_MASK, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	apple_mcc_t8142_dynamic_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->t8142_pg_active);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[0] + T8142_DCS_PG_OFF),
+			0x0a50005aU | BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[1] + T8142_DCS_PG_OFF),
+			0x0a51015aU);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x05a5c3c7U);
+
+	/* Partial channel mask (0x5A) and non-zero first AMCC plane (mask 0x0C -> plane 2). */
+	memset(ctx->t8142_dcs_reads, 0, sizeof(ctx->t8142_dcs_reads));
+	memset(ctx->t8142_dcs_writes, 0, sizeof(ctx->t8142_dcs_writes));
+	memset(ctx->t8142_amcc_reads, 0, sizeof(ctx->t8142_amcc_reads));
+	ctx->t8142_bcast_writes = 0;
+
+	mcc->t8142_dcs_mask = 0x5AU; /* channels 1, 3, 4, 6 */
+	mcc->t8142_amcc_mask = 0x0CU; /* planes 2, 3 -> first enabled plane is 2 */
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0x12340000U + ch, mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0x01111111U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	writel(0x02222222U, mcc->planes[2] + T8142_AMCC_PG_OFF);
+	writel(0U, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+
+	apple_mcc_t8142_dynamic_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->t8142_pg_active);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		if (mcc->t8142_dcs_mask & BIT(ch)) {
+			KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_reads[ch], 1U);
+			KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 1U);
+			KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF),
+					(0x12340000U + ch) | T8142_DCS_PG_MASK);
+		} else {
+			KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_reads[ch], 0U);
+			KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 0U);
+			KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF),
+					0x12340000U + ch);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, ctx->t8142_amcc_reads[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_amcc_reads[2], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_bcast_writes, 1U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x02222222U | T8142_AMCC_PG_MASK);
+
+	t8142_dynamic_pg = saved_param;
+}
+
+static void apple_mcc_test_t8142_s2r_resume_reapply(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_t8142_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	bool saved_param = t8142_dynamic_pg;
+	unsigned int ch, i;
+
+	kunit_activate_static_stub(test, apple_mcc_writel,
+				   apple_mcc_test_t8142_plane_write);
+	kunit_activate_static_stub(test, apple_mcc_suspend_via_firmware,
+				   apple_mcc_test_suspend_via_firmware);
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+#endif
+
+	t8142_dynamic_pg = true;
+	mcc->enabled = true;
+	mcc->ways = 16;
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0x0b000000U | (ch << 4), mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0x04040404U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+
+	apple_mcc_t8142_dynamic_pg_enable(mcc, true);
+	KUNIT_ASSERT_TRUE(test, mcc->t8142_pg_active);
+
+	/* Firmware-driven S2R suspend quiesces planes and clears cache ways. */
+	ctx->via_fw = true;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_TRUE(test, mcc->t8142_pg_active);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 0U);
+
+	/* Model S2R hardware power loss wiping DCS+0x24 and AMCC+0x00 PG/CG bits. */
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0x0c000000U | (ch << 4), mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0x07070707U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	writel(0U, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+
+	/* S2R resume restores cache ways, enables allocation, and re-applies DCS + AMCC PG/CG. */
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	for (i = 0; i < mcc->nr_planes; i++) {
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 16U);
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 0U);
+	}
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF),
+				(0x0c000000U | (ch << 4)) | T8142_DCS_PG_MASK);
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 2U);
+	}
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x07070707U | T8142_AMCC_PG_MASK);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_bcast_writes, 2U);
+
+#ifdef CONFIG_HIBERNATION
+	/* Cold hibernation restore also re-applies DCS + AMCC PG/CG without clobbering boot save. */
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0x0d000000U | (ch << 4), mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0x08080808U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	writel(0U, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+	ctx->restored_cold = 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF),
+				(0x0d000000U | (ch << 4)) | T8142_DCS_PG_MASK);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF),
+			0x08080808U | T8142_AMCC_PG_MASK);
+#endif
+
+	/* Original pre-init boot bits were preserved across S2R/hibernation re-applies. */
+	writel(0x08080808U | T8142_AMCC_PG_MASK, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	apple_mcc_t8142_dynamic_pg_restore(mcc);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF) &
+				T8142_DCS_PG_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF) &
+			T8142_AMCC_PG_MASK, 0U);
+
+	t8142_dynamic_pg = saved_param;
+}
+
+static void apple_mcc_test_t8142_soc_isolation(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_t8142_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	bool saved_param = t8142_dynamic_pg;
+	unsigned int ch;
+
+	/* Strictly bound to T8142: no other SoC hw table enables t8142_dynamic_pg. */
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t8142_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8103_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8122_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6030_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6031_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8132_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8140_hw.t8142_dynamic_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_ways_off_hw.t8142_dynamic_pg);
+
+	/* Even with module param enabled, non-T8142 instances perform zero T8142 PG writes. */
+	t8142_dynamic_pg = true;
+	mcc->t8142_dynamic_pg = apple_mcc_t8103_hw.t8142_dynamic_pg;
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++)
+		writel(0xdead0000U + ch, mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF);
+	writel(0xbeef0000U, mcc->planes[0] + T8142_AMCC_PG_OFF);
+	writel(0U, mcc->t8142_bcast + T8142_AMCC_PG_OFF);
+
+	apple_mcc_t8142_dynamic_pg_enable(mcc, true);
+	KUNIT_EXPECT_FALSE(test, mcc->t8142_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_bcast_writes, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->t8142_amcc_reads[0], 0U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->t8142_bcast + T8142_AMCC_PG_OFF), 0U);
+	for (ch = 0; ch < T8142_DCS_NCHAN; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->t8142_dcs_writes[ch], 0U);
+		KUNIT_EXPECT_EQ(test, readl(mcc->t8142_dcs[ch] + T8142_DCS_PG_OFF),
+				0xdead0000U + ch);
+	}
+
+	t8142_dynamic_pg = saved_param;
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -556,6 +905,9 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
+	KUNIT_CASE(apple_mcc_test_t8142_dynamic_pg_init_and_mask),
+	KUNIT_CASE(apple_mcc_test_t8142_s2r_resume_reapply),
+	KUNIT_CASE(apple_mcc_test_t8142_soc_isolation),
 	{}
 };
 
