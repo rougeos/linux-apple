@@ -652,6 +652,49 @@ fn encode_lock_query(user_handle: i32) -> Result<crate::image::Body> {
     encode_lock_state_change(user_handle, LockStateChange::Query)
 }
 
+/// Encodes a lock-state query for `key_store`: Variant 5 uses v1 with the
+/// trailing `u64(0)` flags word (32 B); `KeyStore::Sepos13` uses v0 without
+/// the trailing flags word (24 B), matching `encode_loaded_lock_state_13`.
+fn encode_lock_query_for(
+    key_store: crate::profile::KeyStore,
+    handle: i32,
+) -> Result<crate::image::Body> {
+    match key_store {
+        crate::profile::KeyStore::Variant5 => encode_lock_query(handle),
+        crate::profile::KeyStore::Sepos13 { .. } => {
+            if handle == 0 {
+                return Err(EINVAL);
+            }
+            let mut body = crate::image::Body::new();
+            body.put_u32(LOCK_STATE_VARIANT_13)?;
+            body.put_u64(CLIENT)?;
+            body.put_i32(handle)?;
+            body.put_i32(LockStateChange::Query.wire())?;
+            body.put_blob(&[])?;
+            Ok(body)
+        }
+    }
+}
+
+fn decode_lock_query_reply_for(
+    key_store: crate::profile::KeyStore,
+    body: &[u8],
+) -> Option<u32> {
+    let expected = match key_store {
+        crate::profile::KeyStore::Variant5 => LOCK_STATE_VARIANT,
+        crate::profile::KeyStore::Sepos13 { .. } => LOCK_STATE_VARIANT_13,
+    };
+    let mut c = Cursor::new(body);
+    if c.u32()? != expected {
+        return None;
+    }
+    let state = c.u32()?;
+    if c.u32()? != 0 || c.u32()? != 0 || !c.done() {
+        return None;
+    }
+    Some(state)
+}
+
 fn encode_explicit_lock(user_handle: i32) -> Result<crate::image::Body> {
     encode_lock_state_change(user_handle, LockStateChange::Locked)
 }
@@ -1309,12 +1352,14 @@ pub(crate) const IOC_FDE_SEAL: u32 = kernel::ioctl::_IOWR::<FdeSeal>(IOC_MAGIC, 
 pub(crate) const IOC_FDE_UNSEAL: u32 = kernel::ioctl::_IOWR::<FdeSeal>(IOC_MAGIC, 0x39);
 
 /// Checks a SEAL/UNSEAL request: the user, the record, and on SEAL the
-/// secret, on UNSEAL the sealed blob.
+/// secret, on UNSEAL the sealed blob. Maps `req.uid` through
+/// [`bag_designation`] so user bags (`-(USER_BAG_BASE + uid)`) never collide
+/// with the machine identity bag (`-1000`).
 pub(crate) fn parse_fde(req: &FdeSeal, seal: bool) -> Result<crate::sks::DesignateUser> {
     let record_len = req.record_len as usize;
     let secret_len = req.secret_len as usize;
     let sealed_len = req.sealed_len as usize;
-    if req.uid < MIN_UID || req.uid > i32::MAX as u32 || record_len == 0 || record_len > FDE_RECORD_MAX {
+    if req.uid < MIN_UID || req.uid > MAX_UID || record_len == 0 || record_len > FDE_RECORD_MAX {
         return Err(EINVAL);
     }
     if seal && (secret_len == 0 || secret_len > FDE_SECRET_MAX || sealed_len != 0) {
@@ -1323,7 +1368,37 @@ pub(crate) fn parse_fde(req: &FdeSeal, seal: bool) -> Result<crate::sks::Designa
     if !seal && (sealed_len == 0 || sealed_len > FDE_SEALED_MAX || secret_len != 0) {
         return Err(EINVAL);
     }
-    crate::sks::DesignateUser::new(req.uid as i32).ok_or(EINVAL)
+    bag_designation(req.uid)
+}
+
+/// Whether `cmd` is supported on `key_store`.
+///
+/// Both `KeyStore::Variant5` and `KeyStore::Sepos13` (M1/M2) implement
+/// per-user keybag lifecycle (`CREATE`/`IMPORT`/`EXPORT`/`UNLOCK`/`LOCK`/
+/// `CHANGE`), state queries (`STATE` via SKS `0x19` / `0x23`), and
+/// password-bound FDE sealing (`FDE_CREATE`/`FDE_SEAL`/`FDE_UNSEAL` via SKS
+/// `0x22` `"oc"`/`"oecd"`).
+pub(crate) fn ioctl_supported(key_store: crate::profile::KeyStore, cmd: u32) -> bool {
+    match key_store {
+        crate::profile::KeyStore::Variant5 | crate::profile::KeyStore::Sepos13 { .. } => {
+            is_ioctl(cmd)
+        }
+    }
+}
+
+/// Maps the enclave's lock phase and the driver's fail-closed hold flag to the
+/// UAPI `SEP_KEYBAG_STATE_*` value. If the driver holds the bag locked after an
+/// unconfirmed 13.5 lock, the reported state stays locked regardless of the
+/// enclave phase word.
+fn reported_bag_state(lock_phase: u32, held_locked: bool) -> u32 {
+    if held_locked {
+        return BagState::Locked.uapi();
+    }
+    match lock_phase {
+        0 => BagState::Unlocked.uapi(),
+        2 | 5 => BagState::Locking { deadline_s: 0 }.uapi(),
+        _ => BagState::Locked.uapi(),
+    }
 }
 
 pub(crate) fn is_ioctl(cmd: u32) -> bool {
@@ -2217,17 +2292,23 @@ impl crate::SepData {
 
     fn userbag_state(&self, user: crate::sks::DesignateUser) -> Result<GetState> {
         let handle = user.special_handle().value();
-        let lock = self
-            .sks_step(crate::sks::SKS_LOCK_STATE_NAME, |_healthy| {
-                self.userbag_request(
-                    crate::sks::SKS_LOCK_STATE_NAME,
-                    encode_lock_query(handle)?,
-                    |seq, len| crate::sks::encode_sks_change_lock_state(seq, len).ok_or(EINVAL),
-                )
-            })
-            .ok_or(EACCES)?;
-        let lock_body = self.userbag_body(crate::sks::SKS_LOCK_STATE_NAME, &lock)?;
-        let _lock_state = decode_lock_query_reply(lock_body).ok_or_else(|| self.userbag_refused("lock-state query", lock_body))?;
+        // Variant 5 queries CHANGE_LOCK_STATE (v1, -uid) ahead of
+        // GET_DEVICE_STATE; Sepos13 uses v0 CHANGE_LOCK_STATE only on loaded
+        // positive handles, so query GET_DEVICE_STATE (0x19 v0) directly.
+        if !self.userbag_sepos13() {
+            let lock = self
+                .sks_step(crate::sks::SKS_LOCK_STATE_NAME, |_healthy| {
+                    self.userbag_request(
+                        crate::sks::SKS_LOCK_STATE_NAME,
+                        encode_lock_query_for(self.profile.key_store, handle)?,
+                        |seq, len| crate::sks::encode_sks_change_lock_state(seq, len).ok_or(EINVAL),
+                    )
+                })
+                .ok_or(EACCES)?;
+            let lock_body = self.userbag_body(crate::sks::SKS_LOCK_STATE_NAME, &lock)?;
+            let _lock_state = decode_lock_query_reply_for(self.profile.key_store, lock_body)
+                .ok_or_else(|| self.userbag_refused("lock-state query", lock_body))?;
+        }
 
         let state = self
             .sks_step(crate::sks::SKS_GET_DEVICE_STATE_NAME, |_healthy| {
@@ -2274,16 +2355,7 @@ impl crate::SepData {
             );
             return Err(EOPNOTSUPP);
         }
-        // Variant 5 (macOS 26 on the Neo) has every layout. The 13.5 store of
-        // M1/M2-generation Macs has create, import/export, unlock, lock and
-        // password change; its state query and FDE sealing are not captured.
-        let supported = match self.profile.key_store {
-            crate::profile::KeyStore::Variant5 => true,
-            crate::profile::KeyStore::Sepos13 { .. } => {
-                matches!(cmd, IOC_CREATE | IOC_IMPORT | IOC_EXPORT | IOC_UNLOCK | IOC_LOCK | IOC_CHANGE)
-            }
-        };
-        if !supported {
+        if !ioctl_supported(self.profile.key_store, cmd) {
             dev_info_ratelimited!(
                 self.dev,
                 "userbag: this request is not supported on this key store yet\n"
@@ -2339,10 +2411,10 @@ impl crate::SepData {
                 let mut buf = KVec::<u8>::with_capacity(core::mem::size_of::<FdeKey>(), GFP_KERNEL)?;
                 reader.read_all(&mut buf, GFP_KERNEL)?;
                 let key = FdeKey::from_bytes_mut(&mut buf).ok_or(EINVAL)?;
-                if key.uid < MIN_UID || key.uid > i32::MAX as u32 {
+                if key.uid < MIN_UID || key.uid > MAX_UID {
                     return Err(EINVAL);
                 }
-                let user = crate::sks::DesignateUser::new(key.uid as i32).ok_or(EINVAL)?;
+                let user = bag_designation(key.uid)?;
                 let record = self.fde_key_create(user)?;
                 if record.len() > FDE_RECORD_MAX {
                     return Err(E2BIG);
@@ -2459,11 +2531,8 @@ impl crate::SepData {
                     dev_info_ratelimited!(self.dev, "userbag: attempt limit {} in the state, {} in the configuration\n", state.attempt_limit, configuration.attempt_limit);
                     return Err(EPROTO);
                 }
-                reply.bag_state = match state.lock_phase {
-                    0 => BagState::Unlocked.uapi(),
-                    2 | 5 => BagState::Locking { deadline_s: 0 }.uapi(),
-                    _ => BagState::Locked.uapi(),
-                };
+                let held_locked = self.user_bags.lock().held_locked(user.special_handle().value());
+                reply.bag_state = reported_bag_state(state.lock_phase, held_locked);
                 reply.biometry = 0;
                 reply.failed_matches = state.failed_attempts;
                 reply.since_password_s = u64::MAX;
@@ -3220,7 +3289,76 @@ mod tests {
         assert!(parse_fde(&fde_request(ok, 0, 32, 0), true).is_err());
         assert!(parse_fde(&fde_request(ok, FDE_RECORD_MAX as u32 + 1, 32, 0), true).is_err());
         assert!(parse_fde(&fde_request(MIN_UID - 1, 600, 32, 0), true).is_err());
+        assert!(parse_fde(&fde_request(MAX_UID + 1, 600, 32, 0), true).is_err());
         assert!(parse_fde(&fde_request(u32::MAX, 600, 32, 0), true).is_err());
+    }
+
+    #[test]
+    fn fde_parse_uses_offset_bag_designation() {
+        let user = parse_fde(&fde_request(1000, 600, 32, 0), true).expect("uid 1000");
+        assert_eq!(user.special_handle().value(), -((USER_BAG_BASE + 1000) as i32));
+        assert_ne!(user.special_handle().value(), -crate::SBIO_PROBE_USER_ID);
+        let unseal = parse_fde(&fde_request(1001, 600, 0, 113), false).expect("uid 1001");
+        assert_eq!(unseal.special_handle().value(), -((USER_BAG_BASE + 1001) as i32));
+    }
+
+    #[test]
+    fn sepos13_admits_fde_and_state_ioctls() {
+        let sepos13 = crate::profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        for cmd in [
+            IOC_STATE,
+            IOC_CREATE,
+            IOC_IMPORT,
+            IOC_EXPORT,
+            IOC_UNLOCK,
+            IOC_LOCK,
+            IOC_CHANGE,
+            IOC_FDE_CREATE,
+            IOC_FDE_SEAL,
+            IOC_FDE_UNSEAL,
+        ] {
+            assert!(ioctl_supported(sepos13, cmd));
+            assert!(ioctl_supported(crate::profile::KeyStore::Variant5, cmd));
+        }
+        assert!(!ioctl_supported(sepos13, 0));
+        assert!(!ioctl_supported(crate::profile::KeyStore::Variant5, 0));
+    }
+
+    #[test]
+    fn sepos13_lock_query_and_held_locked_state_reporting() {
+        let sepos13 = crate::profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        let v5 = crate::profile::KeyStore::Variant5;
+
+        let q13 = encode_lock_query_for(sepos13, USER_HANDLE).expect("13.5 query");
+        assert_eq!(q13.as_slice().len(), 24);
+        assert_eq!(&q13.as_slice()[0..4], &LOCK_STATE_VARIANT_13.to_le_bytes());
+        assert_eq!(&q13.as_slice()[12..16], &USER_HANDLE.to_le_bytes());
+        assert_eq!(&q13.as_slice()[16..20], &(-1i32).to_le_bytes());
+        assert!(encode_lock_query_for(sepos13, 0).is_err());
+
+        let q5 = encode_lock_query_for(v5, USER_HANDLE).expect("v5 query");
+        assert_eq!(q5.as_slice().len(), 32);
+        assert_eq!(
+            decode_lock_query_reply_for(sepos13, &[0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Some(2)
+        );
+        assert_eq!(
+            decode_lock_query_reply_for(sepos13, &[1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            decode_lock_query_reply_for(v5, &[1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Some(2)
+        );
+
+        // Fail closed: an unconfirmed 13.5 lock hold reports Locked even if the
+        // enclave phase word is still 0 (Unlocked) or 2 (Locking).
+        assert_eq!(reported_bag_state(0, false), BagState::Unlocked.uapi());
+        assert_eq!(reported_bag_state(2, false), BagState::Locking { deadline_s: 0 }.uapi());
+        assert_eq!(reported_bag_state(5, false), BagState::Locking { deadline_s: 0 }.uapi());
+        assert_eq!(reported_bag_state(1, false), BagState::Locked.uapi());
+        assert_eq!(reported_bag_state(0, true), BagState::Locked.uapi());
+        assert_eq!(reported_bag_state(2, true), BagState::Locked.uapi());
     }
 
     #[test]

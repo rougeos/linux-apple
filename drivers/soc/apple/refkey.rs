@@ -13,6 +13,15 @@ use kernel::sync::atomic::Relaxed;
 
 pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
 
+/// The EC ref-key type the enclave accepts under `key_store`: type 4 on the
+/// 13.5 store (`KeyStore::Sepos13`, M1/M2), type 5 on Variant 5.
+pub(crate) const fn refkey_key_type(key_store: profile::KeyStore) -> u32 {
+    match key_store {
+        profile::KeyStore::Sepos13 { .. } => 4,
+        profile::KeyStore::Variant5 => 5,
+    }
+}
+
 fn refkey_target(key_store: profile::KeyStore, keybag: i32) -> Result<(i32, u32)> {
     match key_store {
         // Explicit user designations retain their own bag on the 13.5 protocol.
@@ -142,13 +151,10 @@ impl SepData {
         secret: &[u8],
         acl: Option<&[u8]>,
     ) -> Option<KVec<u8>> {
-        let (protection_class, key_type) = match self.profile.key_store {
-            // J313 accepted this non-class-F class and 13.5 EC key type for
-            // creation, same-boot unseal, and post-reboot unseal. The exact
-            // Apple policy name for class 9 is not established here.
-            profile::KeyStore::Sepos13 { .. } => (9, 4),
-            profile::KeyStore::Variant5 => (9, 5),
-        };
+        // J313 accepted protection class 9 and the 13.5 EC key type (4) for
+        // creation, same-boot unseal, and post-reboot unseal; Variant 5 uses
+        // class 9 and key type 5.
+        let (protection_class, key_type) = (9, refkey_key_type(self.profile.key_store));
 
         // A ref-key created this boot belongs to the current boot policy.
         crate::xart_guard::close_policy_window();
@@ -573,10 +579,7 @@ impl SepData {
             return Err(EOPNOTSUPP);
         }
         self.userbag_key_admitted(user)?;
-        let key_type = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => 4,
-            profile::KeyStore::Variant5 => 5,
-        };
+        let key_type = refkey_key_type(self.profile.key_store);
         crate::xart_guard::close_policy_window();
         self.sks_create_refkey_at(user.special_handle().value(), 9, key_type, acl).ok_or(EIO)
     }
@@ -635,17 +638,20 @@ impl SepData {
     }
 
     /// Volume-key sealing: a ref-key without an access-control list under
-    /// the designated user bag `user` (outer handle `-uid`), protection
-    /// class 9, so the enclave uses it only while that bag is unlocked. The
-    /// caller has unlocked the bag with the user's password. Variant-5 key
-    /// store only.
+    /// the designated user bag `user` (outer handle `-(USER_BAG_BASE + uid)`),
+    /// protection class 9, so the enclave uses it only while that bag is
+    /// unlocked. The caller has unlocked the bag with the user's password.
+    /// Uses key type 4 on `KeyStore::Sepos13` (M1/M2) and key type 5 on
+    /// `KeyStore::Variant5`.
     pub(crate) fn fde_key_create(&self, user: crate::sks::DesignateUser) -> Result<KVec<u8>> {
         if !self.profile.per_user_keybags() {
             return Err(EOPNOTSUPP);
         }
+        self.userbag_key_admitted(user)?;
+        let key_type = refkey_key_type(self.profile.key_store);
         crate::xart_guard::close_policy_window();
         let blob = self
-            .sks_create_refkey_at(user.special_handle().value(), 9, 5, None)
+            .sks_create_refkey_at(user.special_handle().value(), 9, key_type, None)
             .ok_or(EACCES)?;
         Self::refkey_pub(&blob).ok_or(EIO)?;
         Ok(blob)
@@ -693,6 +699,7 @@ impl SepData {
         if !self.profile.per_user_keybags() {
             return Err(EOPNOTSUPP);
         }
+        self.userbag_key_admitted(user).map_err(|_| EKEYREJECTED)?;
         Self::refkey_pub(record).ok_or(EINVAL)?;
         let os = self.fde_os_identity()?;
         let handle = crate::sks::KeyBagHandle::from_load_reply(user.special_handle().value());
@@ -865,6 +872,28 @@ mod target_tests {
             assert_eq!(refkey_target(profile::KeyStore::Variant5, handle)?,
                 (handle, REFKEY_ENVELOPE_VERSION));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn refkey_key_type_matches_key_store_generation() {
+        let sepos13 = profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        assert_eq!(refkey_key_type(sepos13), 4);
+        assert_eq!(refkey_key_type(profile::KeyStore::Variant5), 5);
+    }
+
+    #[test]
+    fn fde_user_bag_target_uses_offset_designation_on_both_key_stores() -> Result<()> {
+        let sepos13 = profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        let user = crate::userbag::bag_designation(1000)?;
+        let handle = user.special_handle().value();
+        assert_eq!(handle, -((crate::userbag::USER_BAG_BASE + 1000) as i32));
+        assert_ne!(handle, -crate::SBIO_PROBE_USER_ID);
+        assert_eq!(refkey_target(sepos13, handle)?, (handle, 3));
+        assert_eq!(
+            refkey_target(profile::KeyStore::Variant5, handle)?,
+            (handle, REFKEY_ENVELOPE_VERSION)
+        );
         Ok(())
     }
 }
