@@ -12,10 +12,15 @@ enum dcp_s2r_test_op {
 	DCP_S2R_TEST_POWER_DARK_OFF,
 	DCP_S2R_TEST_DCP_STREAMS_ON,
 	DCP_S2R_TEST_DISP_STREAMS_ON,
+	DCP_S2R_TEST_DCP_STREAMS_OFF,
+	DCP_S2R_TEST_DISP_STREAMS_OFF,
 	DCP_S2R_TEST_EXT_RTKIT_CYCLED,
 	DCP_S2R_TEST_EXT_RTKIT_SLEEP,
 	DCP_S2R_TEST_WARM_RTKIT_BOOT,
 	DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE,
+	DCP_S2R_TEST_T8103_13_5_A500,
+	DCP_S2R_TEST_T8103_RTKIT_IDLE,
+	DCP_S2R_TEST_T8103_MBOX_OFF,
 	DCP_S2R_TEST_EXT_WITHDRAW_DPTX,
 };
 
@@ -25,10 +30,12 @@ struct dcp_s2r_test_ctx {
 	struct device dcp_dart;
 	struct device disp_dart;
 	struct device_node node;
-	enum dcp_s2r_test_op ops[8];
+	enum dcp_s2r_test_op ops[16];
 	u32 coproc_regs[0x50 / sizeof(u32)];
 	u32 dcp_streams;
 	u32 disp_streams;
+	u32 dcp_streams_off;
+	u32 disp_streams_off;
 	unsigned int nops;
 	unsigned int idle_calls;
 	unsigned int undo_calls;
@@ -37,6 +44,7 @@ struct dcp_s2r_test_ctx {
 	int idle_ret;
 	int streams_ret;
 	int power_ret;
+	int rtkit_wake_ret;
 	unsigned int power_calls;
 	bool power_d572;
 	bool power_leaves_call;
@@ -45,6 +53,8 @@ struct dcp_s2r_test_ctx {
 	bool find_darts_missing_dcp;
 	bool withdraw_saw_hpd_done;
 	bool withdraw_saw_crtc_off;
+	bool allow_streams_off;
+	bool record_13_5_a500;
 };
 
 static struct dcp_s2r_test_ctx *dcp_s2r_test_current(struct kunit **out_test)
@@ -125,6 +135,18 @@ static int dcp_s2r_test_display_streams(struct device *dev, u32 streams, bool on
 	struct kunit *test;
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
 
+	if (!on && ctx->allow_streams_off) {
+		KUNIT_EXPECT_TRUE(test, flush);
+		if (dev == &ctx->dcp_dart) {
+			ctx->dcp_streams_off = streams;
+			dcp_s2r_test_push(ctx, DCP_S2R_TEST_DCP_STREAMS_OFF);
+		} else {
+			KUNIT_EXPECT_PTR_EQ(test, dev, &ctx->disp_dart);
+			ctx->disp_streams_off = streams;
+			dcp_s2r_test_push(ctx, DCP_S2R_TEST_DISP_STREAMS_OFF);
+		}
+		return ctx->streams_ret;
+	}
 	KUNIT_EXPECT_TRUE(test, on);
 	KUNIT_EXPECT_FALSE(test, flush);
 	if (dev == &ctx->dcp_dart) {
@@ -166,7 +188,27 @@ static int dcp_s2r_test_t8103_13_5_rtkit_wake(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
-	return 0;
+	return ctx->rtkit_wake_ret;
+}
+
+static int dcp_s2r_test_t8103_rtkit_idle(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->idle_calls++;
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_T8103_RTKIT_IDLE);
+	return ctx->idle_ret;
+}
+
+static void dcp_s2r_test_t8103_mbox_off(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_T8103_MBOX_OFF);
 }
 
 static void dcp_s2r_test_put_darts(struct apple_dcp *dcp)
@@ -206,6 +248,8 @@ static int dcp_s2r_test_13_5_a500(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	ctx->a500_calls++;
+	if (ctx->record_13_5_a500)
+		dcp_s2r_test_push(ctx, DCP_S2R_TEST_T8103_13_5_A500);
 	return 0;
 }
 
@@ -1139,6 +1183,236 @@ static void dcp_hib_restore_prepare_pm_notify(struct kunit *test)
 }
 #endif
 
+static void dcp_s2r_t8103_ext_idle_init_locks(struct apple_dcp *dcp)
+{
+	mutex_init(&dcp->ext_idle_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+}
+
+static void dcp_s2r_t8103_ext_idle_gate(struct kunit *test)
+{
+	struct property power = { .name = "apple,display-power" };
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = &power,
+	};
+	struct device dev = { .init_name = "dcp-t8103-ext-idle-gate", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8103_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+
+	/* Opt-in default: supported, but incapable until t8103_ext_idle is enabled. */
+	KUNIT_EXPECT_TRUE(test, dcp_t8103_ext_idle_supported(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	dcp->t8103_ext_idle = true;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
+
+	/* Firmware 12.3 and 27.0 must not match the T8103 13.5 idle path. */
+	dcp->fw_compat = DCP_FIRMWARE_V_12_3;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+
+	/* Internal T8103 DCP, no_ext_idle, HDMI connector, HDMI HPD, and missing DT power. */
+	dcp->hw = apple_dcp_hw_t8103;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->hw = apple_dcp_hw_t8103_dcpext;
+	dcp->hw.no_ext_idle = true;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->hw.no_ext_idle = false;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+	dcp->hdmi_hpd = NULL;
+	node.properties = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_t8103_ext_idle_supported(dcp));
+}
+
+static void dcp_s2r_t8103_ext_idle_off_and_wake_order(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+	u32 *ctl = &ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)];
+
+	dcp_s2r_t8103_ext_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_ext_idle = true;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	*ctl = APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->allow_streams_off = true;
+	ctx->record_13_5_a500 = true;
+
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_s2r_test_13_5_a500);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_idle,
+				   dcp_s2r_test_t8103_rtkit_idle);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_mailbox_off,
+				   dcp_s2r_test_t8103_mbox_off);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+				   dcp_s2r_test_t8103_13_5_rtkit_wake);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+
+	mutex_lock(&dcp->ext_idle_lock);
+	KUNIT_ASSERT_EQ(test, dcp_t8103_ext_idle_off(dcp), 0);
+	KUNIT_EXPECT_EQ(test, *ctl, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->dcp_streams_off, dcp_s2r_t8103_ext.dcp_streams);
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams_off, dcp_s2r_t8103_ext.disp_streams);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_T8103_13_5_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_T8103_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_T8103_MBOX_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_DISP_STREAMS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_DCP_STREAMS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_S2R_TEST_DOMAINS_OFF);
+
+	/* Wake via dcp_ext_idle_wake_locked() must raise domains, restore DARTs, then wake RTKit. */
+	ctx->nops = 0;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_paused = true;
+	KUNIT_ASSERT_EQ(test, dcp_ext_idle_wake_locked(dcp), 0);
+	mutex_unlock(&dcp->ext_idle_lock);
+
+	KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_streams, dcp_s2r_t8103_ext.dcp_streams);
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8103_ext.disp_streams);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_state, DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_idle_paused));
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+}
+
+static void dcp_s2r_t8103_ext_idle_refusal_rollback(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+	u32 *ctl = &ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)];
+
+	dcp_s2r_t8103_ext_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_ext_idle = true;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	*ctl = APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->idle_ret = -EBUSY;
+	ctx->record_13_5_a500 = true;
+
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_s2r_test_13_5_a500);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_idle,
+				   dcp_s2r_test_t8103_rtkit_idle);
+	kunit_activate_static_stub(test, dcp_s2r_rtkit_crashed, dcp_s2r_test_rtkit_crashed);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_s2r_test_idle_undo);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+
+	mutex_lock(&dcp->ext_idle_lock);
+	KUNIT_EXPECT_EQ(test, dcp_t8103_ext_idle_off(dcp), 1);
+	mutex_unlock(&dcp->ext_idle_lock);
+
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_idle_unsupported));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, *ctl, (u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_T8103_13_5_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_T8103_RTKIT_IDLE);
+}
+
+static void dcp_s2r_t8103_ext_idle_suspend_wakes_and_fails_closed(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+	u32 *ctl = &ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)];
+
+	dcp_s2r_t8103_ext_idle_init_locks(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_ext_idle = true;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_domains_off = true;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+				   dcp_s2r_test_t8103_13_5_rtkit_wake);
+	kunit_activate_static_stub(test, dcp_t8103_ext_idle_rtkit_mailbox_off,
+				   dcp_s2r_test_t8103_mbox_off);
+
+	/* Suspend from EXT_IDLE_OFF must wake dcpext cleanly back to EXT_IDLE_ON. */
+	KUNIT_ASSERT_EQ(test, dcp_ext_idle_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_state, DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
+
+	/* Failed RTKit wake must clear RUN, latch FAILED, and make suspend fail closed. */
+	ctx->nops = 0;
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	*ctl = APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, *ctl, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[ctx->nops - 1], DCP_S2R_TEST_T8103_MBOX_OFF);
+
+	/* Subsequent suspend attempts stay fail-closed even if domains_off is set. */
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -ETIMEDOUT);
+}
+
+static void dcp_s2r_t8103_ext_idle_busy_eligibility(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->t8103_ext_idle = true;
+	dcp->active = true;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(dcp));
+
+	dcp->active = false;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->active = true;
+
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->mode_state.valid = false;
+
+	dcp->s2r_fw_down = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->s2r_fw_down = false;
+
+	dcp->ext_idle_audio_users = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->ext_idle_audio_users = 0;
+
+	dcp->coproc_reg = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1147,6 +1421,11 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_suspend_missing_dcp_dart),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_missing_dcp_dart),
+	KUNIT_CASE(dcp_s2r_t8103_ext_idle_gate),
+	KUNIT_CASE(dcp_s2r_t8103_ext_idle_off_and_wake_order),
+	KUNIT_CASE(dcp_s2r_t8103_ext_idle_refusal_rollback),
+	KUNIT_CASE(dcp_s2r_t8103_ext_idle_suspend_wakes_and_fails_closed),
+	KUNIT_CASE(dcp_s2r_t8103_ext_idle_busy_eligibility),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
