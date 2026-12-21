@@ -26,6 +26,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 
+#include "boot_security_pnon.h"
 #include "shim.h"
 
 /* The contract version; see Documentation/ABI/testing/sysfs-driver-apple-sep. */
@@ -956,6 +957,7 @@ void sep_diag_set_pnon(int state, const u8 *digest, size_t len)
 		memcpy(sep_diag_pnon_digest, digest, len);
 		/* The digest is visible before the state says it is there. */
 		smp_wmb();
+		aurora_boot_security_set_pnon_digest(digest, len);
 	}
 	atomic_set(&sep_diag.pnon, state);
 }
