@@ -985,8 +985,12 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 		apple_cio_cpu_halt(acio);
 		if (ret)
 			return ret;
-		/* The T6050 sleep holds LSTX high through it; do not read the halted rc block. */
-		ret = apple_cio_lstx_hold(acio, apple_t6050_sleep_described());
+		/*
+		 * Drive gpio-lstx HIGH when a cable is connected (keeping the
+		 * dock in Router Sleep) and LOW when unplugged; do not read the
+		 * halted rc block.
+		 */
+		ret = apple_cio_lstx_hold_for_sleep(acio);
 		if (ret)
 			return ret;
 	}
@@ -1142,8 +1146,7 @@ static int apple_nhi_cio_suspend(struct apple_nhi *anhi)
 		panic("Apple CIO: CPU shutdown failed %d; DMA stays closed", ret);
 	anhi->cio_rtk_off = true;
 	apple_rtkit_mailbox_off(acio->rtk);
-	ret = apple_cio_lstx_hold(acio, !!(readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
-						 APPLE_CIO_LSTX_CTRL_LEVEL));
+	ret = apple_cio_lstx_hold_for_sleep(acio);
 	if (ret)
 		goto unwind;
 	ret = apple_nhi_cio_domains_off(anhi);
