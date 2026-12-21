@@ -380,12 +380,39 @@ unwind:
 	return ret;
 }
 
+static int apple_pcie_cio_pme_turn_off(struct apple_pcie_port *port,
+				       unsigned long timeout_us, int *l2_out)
+{
+	u32 pme_reg = port->pcie->hw->port_pme_turn_off;
+	u32 stat, link;
+	int ret, l2;
+
+	if (!pme_reg)
+		return 0;
+
+	apple_pcie_port_rmw_set(port, PORT_APPCLK_CGDIS, PORT_APPCLK);
+	apple_pcie_port_writel(port, PORT_PME_TURN_OFF_SEND | PORT_PME_TURN_OFF_BIT4, pme_reg);
+	ret = read_poll_timeout(apple_pcie_port_readl, stat,
+				!(stat & PORT_PME_TURN_OFF_SEND),
+				50, timeout_us, false, port, pme_reg);
+	if (ret) {
+		if (l2_out)
+			*l2_out = -ENODATA;
+		return ret;
+	}
+	l2 = read_poll_timeout(apple_pcie_port_readl, link, link & PORT_LINKSTS_L2,
+			       50, timeout_us, false, port, PORT_LINKSTS);
+	if (l2_out)
+		*l2_out = l2;
+	return 0;
+}
+
 static int apple_pcie_cio_suspend(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 	bool idle;
 	u32 stat;
-	int i, ret, recover;
+	int i, ret, recover, l2 = -ENODATA;
 
 	if (pcie->hw == &t6050_pciec_hw && apple_t6050_sleep_described())
 		return apple_pcie_cio_suspend_t6050(pcie);
@@ -397,6 +424,11 @@ static int apple_pcie_cio_suspend(struct apple_pcie *pcie)
 		port->saved_rid2sid[i] = apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
 	apple_pcie_cio_set_changed(pcie, true);
 	apple_pcie_port_writel(port, ~0, PORT_INTMSK);
+	if (pcie->hw->port_pme_turn_off) {
+		ret = apple_pcie_cio_pme_turn_off(port, PCIEC_T6050_PME_US, &l2);
+		if (ret)
+			goto unwind;
+	}
 	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	ret = read_poll_timeout(apple_pcie_tunnel_transactions_idle, idle,
 				idle, 10, 20000, false, port);
