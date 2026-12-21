@@ -135,7 +135,7 @@ u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
 	/* A panel's pipe drives a Type-C display over DP alt mode only. */
 	if (route->dcp->clamshell)
 		return BIT(0) | BIT(1);
-	if (dcp_t8132_ext_hw(route->dcp))
+	if (dcp_t8132_ext_hw(route->dcp) || dcp_t8142_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
 	return dcp_fabric_tunnel_clock_blocked(dcp_fabric_t6030_xbar(),

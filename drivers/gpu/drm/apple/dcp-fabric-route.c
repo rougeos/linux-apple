@@ -815,7 +815,7 @@ int dcp_typec_route_prepare(struct typec_mux_dev *mux,
  * generation: the firmware probes AUX as soon as its route is offered, so the
  * route is applied only once the PHY has finished its own mode change.
  */
-bool dcp_t8142_ext(struct apple_dcp *dcp)
+bool dcp_t8142_ext(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->hw.typec_route_after_phy;

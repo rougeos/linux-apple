@@ -59,7 +59,8 @@ static int dcp_phy_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 				struct phy *phy, unsigned int dpin, u8 rate)
 {
-	bool t8132 = dcp_t8132_ext_hw(route->dcp);
+	bool t8132_sources = dcp_t8132_ext_hw(route->dcp) ||
+			     dcp_t8142_ext(route->dcp);
 	bool t6030 = dcp_fabric_t6030_xbar();
 	const struct apple_atc_dp_ops *atc;
 	int ret;
@@ -88,18 +89,21 @@ int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if ((t6030 || t8132) &&
-	    (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
-		     dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
+	/* T8132 and T8142 dcpexts name their sources (2 or 4), as T6030 does. */
+	if ((t6030 || t8132_sources) &&
+	    (t8132_sources ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+			     dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
 		return -EOPNOTSUPP;
 	atc = apple_atc_dp_get_ops();
 	if (!atc)
 		return -ENOENT;
-	if (t6030 || t8132)
+	if (t6030 || t8132_sources) {
 		ret = atc->tunnel_rate_source(phy, route->mux_index, dpin, rate);
-	else
+		if (!ret)
+			route->tunnel_rate = rate;
+	} else {
 		ret = atc->tunnel_rate(phy, dpin, rate);
+	}
 	apple_atc_dp_put_ops();
 	return ret;
 }
