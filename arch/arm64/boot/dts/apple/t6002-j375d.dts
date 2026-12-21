@@ -20,6 +20,7 @@
 		atcphy5 = &atcphy1_die1;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		sep = &sep;
 		usb4-4-acio = &usb4_0_acio_die1;
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
@@ -43,6 +44,16 @@
 &sound {
 	compatible = "apple,j375-macaudio", "apple,macaudio";
 	model = "Mac Studio J375";
+};
+
+/*
+ * The sep alias lets m1n1/aura reserve the sepfw region and cold-boot
+ * manifests for die 0's single SEP. Mac Studio has no built-in SPI Mesa
+ * sensor; external Magic Keyboard Touch ID uses USB/Bluetooth HID (`stac`).
+ */
+&sep {
+	apple,no-biometric-sensor;
+	status = "okay";
 };
 
 /* USB Type C */

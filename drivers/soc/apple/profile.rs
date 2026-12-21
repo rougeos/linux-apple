@@ -294,6 +294,17 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     xart_guard: 0,
 };
 
+/// M1 Ultra (J375d Mac Studio). Dual-die T6001 where die 0 carries the single
+/// SEP, mailbox, and DART (`t600x-die0.dtsi`) at the same addresses and
+/// interrupts as T6000/T6001, cold-booted via `m1n1` `sepfw` with the 13.5 key
+/// store. Desktop Mac without a built-in SPI Mesa sensor (`t6002-j375d.dts`
+/// sets `apple,no-biometric-sensor`); external Magic Keyboard Touch ID uses
+/// USB/Bluetooth HID (`stac`).
+pub(crate) const T6002: PlatformProfile = PlatformProfile {
+    name: "T6002/J375d",
+    ..T6000
+};
+
 pub(crate) const T6020: PlatformProfile = PlatformProfile {
     name: "T6020/J414s",
     shmem_capacity: 0x4_0000,
@@ -788,11 +799,16 @@ fn select(
     // deletes the parts the smaller die lacks. Both pull in t600x-die0.dtsi,
     // so the SEP, its mailbox, its DART and the SPI controller sit at the same
     // addresses with the same interrupts on either part, and the T6000
-    // constants apply to the M1 Max unchanged. The Mac Studio (j375c) is also
-    // a t6001 but leaves the SEP disabled, so nothing binds there; apple,t6002
-    // (M1 Ultra, no built-in sensor) stays unmapped.
+    // constants apply to the M1 Max (J314c, J316c, J375c) unchanged.
     if has(b"apple,t6001") {
         return Ok(&T6000);
+    }
+    // t6002 (M1 Ultra, J375d Mac Studio) is a dual-die t6001 whose die 0
+    // includes t600x-die0.dtsi with the single SEP, mailbox, and DART at the
+    // same addresses and interrupts; the board DTS sets
+    // `apple,no-biometric-sensor` so no built-in SPI Mesa sensor is probed.
+    if has(b"apple,t6002") {
+        return Ok(&T6002);
     }
     if has(b"apple,t8140") {
         return Ok(&T8140);
@@ -928,8 +944,8 @@ mod tests {
     #[test]
     fn per_user_keybags_follow_the_key_store_and_the_designate_defect() {
         // The 13.5 key store's own user-bag requests: run on T8103 (J293);
-        // T6000 and T6020 on the 13.5 store use the same requests.
-        for p in [&T8103, &T6000, &T6020_SEPOS13] {
+        // T6000, T6002 and T6020 on the 13.5 store use the same requests.
+        for p in [&T8103, &T6000, &T6002, &T6020_SEPOS13] {
             assert!(matches!(p.key_store, KeyStore::Sepos13 { .. }));
             assert!(!p.designate_unanswered);
             assert!(p.per_user_keybags());
@@ -995,17 +1011,40 @@ mod tests {
         assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
+        assert_eq!(picked(&[b"apple,j375c", b"apple,t6001"]), Some(T6000.name));
+        assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), Some(T6002.name));
+        assert_eq!(picked(&[b"apple,t6002"]), Some(T6002.name));
         assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
         assert_eq!(picked(&[b"apple,j713"]), None);
-        assert_eq!(picked(&[b"apple,t6002"]), None);
     }
 
     /// SoCs without a profile are still refused, whatever the board.
     #[test]
     fn unprofiled_socs_are_refused() {
-        assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
+        assert_eq!(picked(&[b"apple,j375d"]), None);
         assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
         assert_eq!(picked(&[]), None);
+    }
+
+    #[test]
+    fn t6002_desktop_profile_matches_m1_die0_geometry() {
+        assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), Some(T6002.name));
+        assert_eq!(picked(&[b"apple,t6002"]), Some(T6002.name));
+        assert!(T6002.bootstrap == Bootstrap::Boot);
+        assert!(T6002.identity == IdentitySource::Chosen);
+        assert_eq!(T6002.shmem_capacity, 0x3_0000);
+        assert_eq!(T6002.shmem_first_item, b"CNIP");
+        assert!(matches!(
+            T6002.key_store,
+            KeyStore::Sepos13 {
+                cpx_encryption_mode: 2
+            }
+        ));
+        assert!(T6002.per_user_keybags());
+        assert!(!T6002.nonce_session);
+        assert!(!T6002.wide_dma_mask);
+        assert_eq!(T6002.xart_guard, 0);
+        assert!(core::ptr::eq(T6002.dart_window, T6000.dart_window));
     }
 
     /// Touch ID has one path for every Mac. The retry limits, the lock
@@ -1127,6 +1166,7 @@ mod dart_window_tests {
         for profile in [
             &T8103,
             &T6000,
+            &T6002,
             &T6020,
             &T8140,
             &T6020_SEPOS13,
