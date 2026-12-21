@@ -547,15 +547,20 @@ impl PasswordExecOps for ContextPasswordExec<'_> {
         bag: crate::sks::DesignateUser,
         pw: &[u8],
     ) -> Result<(Self::Credential<'_>, i32)> {
+        let uid = self.context.bag.ok_or(EOPNOTSUPP)?;
+        self.context.sep.persistent_attempts_check(uid)?;
         let (handle, verify) = self.context.sep.key_context_for(
             -bag.special_handle().value(),
             Some((bag.special_handle(), pw)),
         )?;
         // Dropped on refusal: the credential deletes its context.
-        Ok((
-            crate::key_context::Credential::new(self.context.sep.clone(), handle),
-            verify,
-        ))
+        let credential = crate::key_context::Credential::new(self.context.sep.clone(), handle);
+        if verify != 0 {
+            self.context.sep.persistent_attempts_record_failure(uid, None);
+        } else {
+            self.context.sep.persistent_attempts_record_success(uid);
+        }
+        Ok((credential, verify))
     }
 
     fn refresh_touch(&self, bag: crate::sks::DesignateUser, pw: &[u8], gen: Option<u64>) {
