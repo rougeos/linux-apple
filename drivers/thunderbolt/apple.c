@@ -77,6 +77,7 @@
  * and trigger some internal watchdog that will reset the entire SoC at worst.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -3920,8 +3921,20 @@ static int apple_cio_remove_children(struct apple_cio *acio,
 }
 
 /*
- * While the router is off, the AP holds LSTX at the level the router last
- * drove. The pin goes back to the router once it is up again.
+ * CIO sleep/stop gpio-lstx rule (M1-M5):
+ * Drive gpio-lstx OUTPUT HIGH while a cable is connected so an attached USB4
+ * dock/router stays in Router Sleep instead of interpreting LSTX-low as a
+ * physical unplug; drive OUTPUT LOW only when unplugged.
+ */
+static bool apple_cio_lstx_sleep_high(const struct apple_cio *acio)
+{
+	return acio->target_cable_info != 0;
+}
+
+/*
+ * While the router is off, the AP holds LSTX at @high (HIGH when a cable stays
+ * connected across sleep, LOW when unplugged). The pin goes back to the router
+ * once it is up again.
  */
 static int apple_cio_lstx_hold(struct apple_cio *acio, bool high)
 {
@@ -3929,7 +3942,11 @@ static int apple_cio_lstx_hold(struct apple_cio *acio, bool high)
 
 	if (!acio->lstx_hold)
 		return 0;
+	KUNIT_STATIC_STUB_REDIRECT(apple_cio_lstx_hold, acio, high);
 	acio->lstx_high = high;
+
+	if (acio->lstx_gpio)
+		return gpiod_direction_output(acio->lstx_gpio, high ? 1 : 0);
 
 	/* The pin controller is strict: release the router's mux first. */
 	if (acio->pinctrl) {
@@ -3953,11 +3970,17 @@ static int apple_cio_lstx_hold(struct apple_cio *acio, bool high)
 	return 0;
 }
 
+static int apple_cio_lstx_hold_for_sleep(struct apple_cio *acio)
+{
+	return apple_cio_lstx_hold(acio, apple_cio_lstx_sleep_high(acio));
+}
+
 static int apple_cio_lstx_release(struct apple_cio *acio)
 {
-	writel(APPLE_CIO_LSTX_CTRL_ENABLE |
-	       (acio->lstx_high ? APPLE_CIO_LSTX_CTRL_LEVEL : 0),
-	       acio->rc_base + APPLE_CIO_M3_CTRL);
+	if (acio->hw->lstx_after_boot || acio->hw->lstx_explicit)
+		writel(APPLE_CIO_LSTX_CTRL_ENABLE |
+		       (acio->lstx_high ? APPLE_CIO_LSTX_CTRL_LEVEL : 0),
+		       acio->rc_base + APPLE_CIO_M3_CTRL);
 	if (acio->lstx_gpio) {
 		devm_gpiod_put(acio->dev, acio->lstx_gpio);
 		acio->lstx_gpio = NULL;
@@ -4155,15 +4178,9 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 	WRITE_ONCE(acio->rtk_off, false);
 	apple_cio_cpu_halt(acio);
 
-	/* High only if the router left it driven high with the cable still in */
-	if (acio->hw->lstx_after_boot) {
-		bool high = acio->target_cable_info &&
-			    (acio->lstx_gpio ? acio->lstx_high :
-			     !!(readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
-				APPLE_CIO_LSTX_CTRL_LEVEL));
-
-		apple_cio_lstx_hold(acio, high);
-	}
+	/* Drive gpio-lstx HIGH when cable stays connected across sleep, LOW when unplugged. */
+	if (acio->hw->lstx_after_boot || acio->lstx_hold)
+		apple_cio_lstx_hold_for_sleep(acio);
 
 	apple_cio_test_log_guards(acio);
 
@@ -4400,7 +4417,7 @@ static int apple_cio_start(struct apple_cio *acio)
 	 * The router takes LSTX over at the level it last drove, low after a
 	 * cold start, and then gets its pin back from the AOP GPIO controller.
 	 */
-	if (acio->hw->lstx_after_boot) {
+	if (acio->hw->lstx_after_boot || acio->lstx_hold) {
 		ret = apple_cio_lstx_release(acio);
 		if (ret) {
 			dev_err(acio->dev, "failed to hand over the LSTX pin: %d\n", ret);
@@ -4487,7 +4504,7 @@ err_depopulate:
 err_shutdown_rtkit:
 	/* Ignore errors here since we're about to cut power to the entire block anyway */
 	apple_rtkit_poweroff(acio->rtk);
-	if (acio->hw->lstx_after_boot)
+	if (acio->hw->lstx_after_boot || acio->lstx_hold)
 		apple_cio_lstx_hold(acio, false);
 err_free_rtkit:
 	apple_rtkit_free(acio->rtk);
@@ -5908,19 +5925,25 @@ static int apple_cio_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(acio->cpu_base),
 					     "Unable to map MxWrap cpu regs\n");
 	}
-	if (acio->hw->lstx_after_boot) {
-		acio->pinctrl = devm_pinctrl_get(dev);
-		if (IS_ERR(acio->pinctrl))
-			return dev_err_probe(dev, PTR_ERR(acio->pinctrl),
-					     "Unable to get the LSTX pin\n");
-		acio->lstx_pins = pinctrl_lookup_state(acio->pinctrl, "lstx");
-		if (IS_ERR(acio->lstx_pins))
-			acio->lstx_pins = NULL;
-		acio->lstx_hold = acio->lstx_pins &&
-				  of_property_present(dev->of_node, "lstx-gpios");
-		/* Hold the line low until the router first takes it. */
-		if (acio->hw->lstx_hold_from_probe)
-			apple_cio_lstx_hold(acio, false);
+	if (acio->hw->lstx_after_boot ||
+	    of_property_present(dev->of_node, "lstx-gpios")) {
+		struct pinctrl *pinctrl = devm_pinctrl_get(dev);
+
+		if (IS_ERR(pinctrl)) {
+			if (acio->hw->lstx_after_boot)
+				return dev_err_probe(dev, PTR_ERR(pinctrl),
+						     "Unable to get the LSTX pin\n");
+		} else {
+			acio->pinctrl = pinctrl;
+			acio->lstx_pins = pinctrl_lookup_state(acio->pinctrl, "lstx");
+			if (IS_ERR(acio->lstx_pins))
+				acio->lstx_pins = NULL;
+			acio->lstx_hold = acio->lstx_pins &&
+					  of_property_present(dev->of_node, "lstx-gpios");
+			/* Hold the line low until the router first takes it. */
+			if (acio->hw->lstx_hold_from_probe)
+				apple_cio_lstx_hold(acio, false);
+		}
 	}
 	acio->pcie_tunnel_np =
 		of_parse_phandle(dev->of_node, "apple,pcie-tunnel", 0);
@@ -6285,3 +6308,94 @@ module_exit(apple_cio_exit);
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple Silicon USB4/Thunderbolt driver");
+
+#if IS_ENABLED(CONFIG_USB4_APPLE_DPIN_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct apple_cio_lstx_test_rec {
+	unsigned int calls;
+	bool last_high;
+};
+
+static int apple_cio_lstx_hold_stub(struct apple_cio *acio, bool high)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_cio_lstx_test_rec *rec = test->priv;
+
+	rec->calls++;
+	rec->last_high = high;
+	acio->lstx_high = high;
+	return 0;
+}
+
+static void apple_cio_lstx_sleep_rule_m1_to_m5_test(struct kunit *test)
+{
+	static const struct apple_cio_hw * const hws[] = {
+		&apple_cio_t8103_hw,
+		&apple_cio_t6020_hw,
+		&apple_cio_t8122_hw,
+		&apple_cio_t8132_hw,
+		&apple_cio_t8142_hw,
+		&apple_cio_t6050_hw,
+	};
+	struct apple_cio_lstx_test_rec rec = {};
+	struct apple_cio *acio;
+	u32 *rc_regs;
+	unsigned int i;
+
+	acio = kunit_kzalloc(test, sizeof(*acio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, acio);
+	rc_regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rc_regs);
+	acio->rc_base = (void __iomem *)rc_regs;
+	acio->lstx_hold = true;
+
+	test->priv = &rec;
+	kunit_activate_static_stub(test, apple_cio_lstx_hold,
+				   apple_cio_lstx_hold_stub);
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		acio->hw = hws[i];
+
+		/*
+		 * Cable connected during sleep, even if the powered-off router
+		 * cleared APPLE_CIO_M3_CTRL.LSTX_CTRL_LEVEL: must drive HIGH.
+		 */
+		writel(0, acio->rc_base + APPLE_CIO_M3_CTRL);
+		acio->target_cable_info = 0x1;
+		KUNIT_EXPECT_TRUE(test, apple_cio_lstx_sleep_high(acio));
+		KUNIT_EXPECT_EQ(test, apple_cio_lstx_hold_for_sleep(acio), 0);
+		KUNIT_EXPECT_TRUE(test, rec.last_high);
+		KUNIT_EXPECT_TRUE(test, acio->lstx_high);
+
+		/*
+		 * Cable unplugged, even if APPLE_CIO_M3_CTRL still has LEVEL
+		 * latched: must drive LOW.
+		 */
+		writel(APPLE_CIO_LSTX_CTRL_LEVEL, acio->rc_base + APPLE_CIO_M3_CTRL);
+		acio->target_cable_info = 0;
+		KUNIT_EXPECT_FALSE(test, apple_cio_lstx_sleep_high(acio));
+		KUNIT_EXPECT_EQ(test, apple_cio_lstx_hold_for_sleep(acio), 0);
+		KUNIT_EXPECT_FALSE(test, rec.last_high);
+		KUNIT_EXPECT_FALSE(test, acio->lstx_high);
+	}
+	KUNIT_EXPECT_EQ(test, rec.calls, (unsigned int)(2 * ARRAY_SIZE(hws)));
+
+	/* Without lstx-gpios/pinctrl, lstx_hold is a no-op. */
+	acio->lstx_hold = false;
+	acio->target_cable_info = 0x1;
+	KUNIT_EXPECT_EQ(test, apple_cio_lstx_hold_for_sleep(acio), 0);
+	KUNIT_EXPECT_EQ(test, rec.calls, (unsigned int)(2 * ARRAY_SIZE(hws)));
+}
+
+static struct kunit_case apple_cio_lstx_cases[] = {
+	KUNIT_CASE(apple_cio_lstx_sleep_rule_m1_to_m5_test),
+	{}
+};
+
+static struct kunit_suite apple_cio_lstx_suite = {
+	.name = "apple-cio-lstx",
+	.test_cases = apple_cio_lstx_cases,
+};
+kunit_test_suite(apple_cio_lstx_suite);
+#endif
