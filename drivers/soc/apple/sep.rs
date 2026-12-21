@@ -1762,7 +1762,7 @@ impl SepData {
                 self.dev.as_raw(),
                 phys,
                 size,
-                bindings::dma_data_direction_DMA_TO_DEVICE,
+                bindings::dma_data_direction::DMA_TO_DEVICE,
                 0,
             );
             if bindings::dma_mapping_error(self.dev.as_raw(), mapped) != 0 {
@@ -1811,7 +1811,7 @@ impl SepData {
                     self.dev.as_raw(),
                     mapped.iova,
                     mapped.size,
-                    bindings::dma_data_direction_DMA_TO_DEVICE,
+                    bindings::dma_data_direction::DMA_TO_DEVICE,
                     0,
                 );
             }

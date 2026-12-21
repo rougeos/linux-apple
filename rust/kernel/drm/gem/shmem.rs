@@ -1090,9 +1090,9 @@ impl ExternalDma {
             )
         })?;
         let dir = if writable {
-            bindings::dma_data_direction_DMA_BIDIRECTIONAL
+            bindings::dma_data_direction::DMA_BIDIRECTIONAL
         } else {
-            bindings::dma_data_direction_DMA_TO_DEVICE
+            bindings::dma_data_direction::DMA_TO_DEVICE
         };
         // SAFETY: The table was built above; `dev` is bound.
         let mapped = to_result(unsafe {
@@ -1979,7 +1979,7 @@ mod tests {
                 GFP_KERNEL.as_raw(),
             )
         })?;
-        let dir = bindings::dma_data_direction_DMA_TO_DEVICE;
+        let dir = bindings::dma_data_direction::DMA_TO_DEVICE;
         // SAFETY: The table was built above; `dev` is bound.
         let mapped =
             to_result(unsafe { bindings::dma_map_sgtable(dev.as_raw(), sgt.get(), dir, 0) });

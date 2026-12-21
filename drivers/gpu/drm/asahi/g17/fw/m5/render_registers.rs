@@ -236,7 +236,7 @@ fn build_ta_registers_len_into(
     let expected = if g17p { 76 } else { 82 };
     let mut out = RegisterWriter { values: &mut out[..expected], count: 0 };
     for mut register in common.iter().copied() {
-        match register.reg {
+        match { register.reg } {
             0x0a309 | 0x0a5a1 | 0x0d419 => continue,
             // A fixed word of the M5 TA program; G17P silicon keeps msaa_control from common.
             0x10131 if !g17p => register.value = 0x88,
@@ -317,7 +317,7 @@ pub(crate) fn build_fragment_registers_into(
     let mut dispatch_writes = 0;
     let mut tile_writes = 0;
     for mut register in common.iter().copied() {
-        match register.reg {
+        match { register.reg } {
             0x0a301 | 0x160a8 | 0x0a5a9 | 0x0d429 => continue,
             0x15109 | 0x15101 if !g17p => continue,
             0x100b1 if !g17p => register.reg = 0x16469,
