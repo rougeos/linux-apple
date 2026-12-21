@@ -996,6 +996,7 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, iomfb_v27_idle_cache_work);
 	hrtimer_setup(&dcp->iomfb.pace_timer, iomfb_pace_fire, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
+	dcp->iomfb.poweroff_paused = false;
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
 
@@ -1174,6 +1175,16 @@ void iomfb_pause_peer(struct apple_dcp *dcp, bool pause)
 }
 
 /*
+ * Gate presentation admissions independently while a CRTC power-off drains
+ * in-flight swaps ahead of set_power_state(0) and until power-on completes.
+ */
+void iomfb_pause_poweroff(struct apple_dcp *dcp, bool pause)
+{
+	guard(mutex)(&dcp->iomfb.lock);
+	WRITE_ONCE(dcp->iomfb.poweroff_paused, pause);
+}
+
+/*
  * What a queue that did not settle waits for, for the refusal it causes. The
  * channel depths, ACKs and callbacks change outside the IOMFB lock: they are
  * samples from the settle's last pass.
@@ -1237,7 +1248,7 @@ static int iomfb_admit_locked(struct apple_dcp *dcp, struct iomfb_transaction *t
 		return -EIO;
 	if (transaction->presentation &&
 	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
-	     sleep_v27_closed))
+	     dcp->iomfb.poweroff_paused || sleep_v27_closed))
 		return -EAGAIN;
 	if (sleep_v27_closed &&
 	    transaction->start != iomfb_v27_sleep_start &&
@@ -3117,7 +3128,8 @@ void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id)
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (!READ_ONCE(dcp->crc_enabled) || READ_ONCE(dcp->crashed) ||
 	    dcp->iomfb.stopped || dcp->iomfb.presentation_paused ||
-	    dcp->iomfb.peer_paused || dcp->iomfb.queued >= 32)
+	    dcp->iomfb.peer_paused || dcp->iomfb.poweroff_paused ||
+	    dcp->iomfb.queued >= 32)
 		return;
 	crc = kzalloc_obj(*crc);
 	if (!crc)
@@ -10101,7 +10113,8 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
 	int ret;
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
-	    READ_ONCE(dcp->iomfb.peer_paused)) {
+	    READ_ONCE(dcp->iomfb.peer_paused) ||
+	    READ_ONCE(dcp->iomfb.poweroff_paused)) {
 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;

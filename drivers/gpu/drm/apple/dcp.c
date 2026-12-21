@@ -7479,6 +7479,27 @@ static void dcp_external_audio_init(struct apple_dcp *dcp)
  * pipe is sent nothing unless another display is on it since
  * (iomfb_end_unplugged_session_h17p()).
  */
+static void dcp_poweroff_drain_swaps(struct apple_dcp *dcp)
+{
+	if (!iomfb_uses_queue(dcp))
+		return;
+	iomfb_pause_poweroff(dcp, true);
+	if (!iomfb_queue_drain(dcp, msecs_to_jiffies(500)))
+		dev_warn(dcp->dev, "swap queue drain timed out before power state change\n");
+}
+
+static bool dcp_iomfb_poweroff_v27(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iomfb_poweroff_v27, dcp);
+	return iomfb_poweroff_v27(dcp);
+}
+
+static void dcp_iomfb_poweron_v27(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iomfb_poweron_v27, dcp);
+	iomfb_poweron_v27(dcp);
+}
+
 static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 {
 	bool stop_confirmed = true;
@@ -7510,13 +7531,16 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		iomfb_v14_7_poweroff(dcp);
 		break;
 	case DCP_FIRMWARE_H17P:
-		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp))
+		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp)) {
+			dcp_poweroff_drain_swaps(dcp);
 			stop_confirmed = iomfb_poweroff_h17p(dcp);
+		}
 		break;
 	case DCP_FIRMWARE_V_27_0:
 		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp)) {
 			iomfb_edr_wind_down_v27(dcp);
-			stop_confirmed = iomfb_poweroff_v27(dcp);
+			dcp_poweroff_drain_swaps(dcp);
+			stop_confirmed = dcp_iomfb_poweroff_v27(dcp);
 		}
 		iomfb_edr_poweroff_v27(dcp);
 		/* The next display, or this one again, learns its own latch lead. */
@@ -7801,9 +7825,13 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 		break;
 	case DCP_FIRMWARE_H17P:
 		iomfb_poweron_h17p(dcp);
+		if (iomfb_uses_queue(dcp))
+			iomfb_pause_poweroff(dcp, false);
 		break;
 	case DCP_FIRMWARE_V_27_0:
-		iomfb_poweron_v27(dcp);
+		dcp_iomfb_poweron_v27(dcp);
+		if (iomfb_uses_queue(dcp))
+			iomfb_pause_poweroff(dcp, false);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -7887,9 +7915,11 @@ int dcp_poweron(struct platform_device *pdev)
 		    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
 		    !READ_ONCE(dcp->pipe_enabled_h17p)) {
 			if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
-				iomfb_poweron_v27(dcp);
+				dcp_iomfb_poweron_v27(dcp);
 			else
 				iomfb_poweron_h17p(dcp);
+			if (iomfb_uses_queue(dcp))
+				iomfb_pause_poweroff(dcp, false);
 			if (!READ_ONCE(dcp->pipe_enabled_h17p)) {
 				dev_err(dcp->dev, "initial display pipe enable failed\n");
 				WRITE_ONCE(dcp->crashed, true);

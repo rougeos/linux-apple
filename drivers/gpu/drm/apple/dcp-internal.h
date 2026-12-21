@@ -2085,6 +2085,7 @@ struct apple_dcp {
 		bool stopped;
 		bool presentation_paused;
 		bool peer_paused;
+		bool poweroff_paused;
 		bool backlight_queued;
 		atomic_t opaque_x_state;
 		struct iomfb_scanout_h17p *scanout;
@@ -2402,6 +2403,7 @@ bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout);
 void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause);
 void iomfb_pause_peer(struct apple_dcp *dcp, bool pause);
+void iomfb_pause_poweroff(struct apple_dcp *dcp, bool pause);
 int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
