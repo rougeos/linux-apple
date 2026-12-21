@@ -331,12 +331,14 @@ static bool dcp_fabric_t6050_xbar(void)
  * DP IN outputs (bits 0/1) whose tunnel pixel clock source @route cannot be:
  * T6030 even sources only, T8132 its dcpexts (2 and 4), others any.
  */
+static bool dcp_t8142_ext(const struct apple_dcp *dcp);
+
 static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
 {
 	/* A panel's pipe drives a Type-C display over DP alt mode only. */
 	if (route->dcp->clamshell)
 		return BIT(0) | BIT(1);
-	if (dcp_t8132_ext_hw(route->dcp))
+	if (dcp_t8132_ext_hw(route->dcp) || dcp_t8142_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
 	return dcp_fabric_tunnel_clock_blocked(dcp_fabric_t6030_xbar(),
@@ -601,7 +603,8 @@ static int dcp_phy_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 				struct phy *phy, unsigned int dpin, u8 rate)
 {
-	bool t8132 = dcp_t8132_ext_hw(route->dcp);
+	bool t8132_sources = dcp_t8132_ext_hw(route->dcp) ||
+			     dcp_t8142_ext(route->dcp);
 	int ret;
 
 	/*
@@ -629,17 +632,19 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (dcp_fabric_t6030_xbar() || t8132) {
+	/* T8132 and T8142 dcpexts name their sources (2 or 4), as T6030 does. */
+	if (dcp_fabric_t6030_xbar() || t8132_sources) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
-		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
-			    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
+		if (t8132_sources ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+				    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
 			return -EOPNOTSUPP;
 		fn = symbol_get(apple_atc_dp_tunnel_rate_source);
 		if (fn) {
 			ret = fn(phy, route->mux_index, dpin, rate);
 			symbol_put(apple_atc_dp_tunnel_rate_source);
+			if (!ret)
+				route->tunnel_rate = rate;
 			return ret;
 		}
 		/* An older ATC provider clocks source 0 only, as before. */
@@ -2780,7 +2785,7 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
  * generation: the firmware probes AUX as soon as its route is offered, so the
  * route is applied only once the PHY has finished its own mode change.
  */
-static bool dcp_t8142_ext(struct apple_dcp *dcp)
+static bool dcp_t8142_ext(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->hw.typec_route_after_phy;
