@@ -816,6 +816,7 @@ struct atcphy_hw {
 	bool sleep_drops_common;
 	bool idle_power_off;
 	bool no_ss_device;
+	bool tunnel_t8132_sources;
 };
 
 enum atcphy_t8132_bank {
@@ -3621,6 +3622,7 @@ static int atc_t8122_tunnel_apb(struct apple_atcphy *atcphy, u32 command,
 {
 	u32 value;
 
+	KUNIT_STATIC_STUB_REDIRECT(atc_t8122_tunnel_apb, atcphy, command, ack);
 	core_mask32(atcphy, AUSPLL_APB_CMD_OVERRIDE, ~T8122_APB_PRESERVE, command);
 	return readl_poll_timeout(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE,
 				 value, !!(value & BIT(1)) == ack, 1, 10000);
@@ -4302,7 +4304,7 @@ static bool apple_atc_tunnel_t8122_clock(struct apple_atcphy *atcphy)
 static int apple_atc_tunnel_pclk(struct apple_atcphy *atcphy, unsigned int source,
 				 unsigned int dpin)
 {
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
+	if (atcphy->hw->tunnel_t8132_sources)
 		return apple_dp_tunnel_t8132_pclk(source, dpin);
 	return apple_dp_tunnel_t6030_pclk(source, dpin);
 }
@@ -6426,11 +6428,12 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	    atcphy->tunnel_dpin_rate[dpin] == rate && atcphy->tunnel_rate)
 		return 0;
 	/*
-	 * The DP IN 1 stream of a T8132 PHY only shows with both pixel clocks
-	 * at its own rate: refuse a stream at another rate than the one
-	 * running, before anything is programmed.
+	 * The DP IN 1 stream of a T8132/T8142 PHY shares AUSPLL with PCLK1 and
+	 * only shows with both pixel clocks at the same link rate: refuse a
+	 * stream at another rate than the one running, before anything is
+	 * programmed.
 	 */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
+	if (atcphy->hw->tunnel_t8132_sources) {
 		u8 other = atcphy->tunnel_users & BIT(1 - dpin) ?
 			   atcphy->tunnel_dpin_rate[1 - dpin] : 0;
 
@@ -10960,6 +10963,7 @@ static const struct atcphy_hw atcphy_hw_t8132 = {
 	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
 	.restore_after_pd_off = true,
 	.idle_power_off = true,
+	.tunnel_t8132_sources = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t8140 = {
@@ -10989,6 +10993,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
 	.clear_boot_hold = true,
+	.tunnel_t8132_sources = true,
 };
 
 /*
