@@ -165,6 +165,8 @@ pub(crate) struct ControlState {
     retired_count: u32,
     entropy: EntropySink,
     wake_seen: u8,
+    nap_wake_seen: bool,
+    nap_ok_seen: bool,
 }
 
 impl ControlState {
@@ -183,6 +185,8 @@ impl ControlState {
                 retry_ms: ENTROPY_RETRY_MIN_MS,
             },
             wake_seen: 0,
+            nap_wake_seen: false,
+            nap_ok_seen: false,
         }
     }
 
@@ -269,6 +273,34 @@ impl ControlState {
     /// All the wake messages have come.
     pub(crate) fn wake_complete(&self) -> bool {
         self.wake_seen == (1 << proto::WAKE_TYPES.len()) - 1
+    }
+
+    pub(crate) fn nap_reset_events(&mut self) {
+        self.nap_wake_seen = false;
+        self.nap_ok_seen = false;
+    }
+
+    /// Notes an unsolicited Nap/Wake control opcode (`0x0D` or `0x12`).
+    pub(crate) fn nap_note(&mut self, ty: u8) -> bool {
+        match ty {
+            proto::OP_WAKE => {
+                self.nap_wake_seen = true;
+                true
+            }
+            proto::OP_NAP_OK => {
+                self.nap_ok_seen = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn nap_wake_seen(&self) -> bool {
+        self.nap_wake_seen
+    }
+
+    pub(crate) fn nap_ok_seen(&self) -> bool {
+        self.nap_ok_seen
     }
 
     pub(crate) fn take_reply(&mut self, idx: usize) -> Option<proto::ControlReply> {
@@ -815,5 +847,21 @@ mod tests {
             |ms| slept.set(slept.get() + ms)
         ));
         assert_eq!(slept.get(), 3000);
+    }
+
+    #[test]
+    fn nap_control_events_track_wake_and_nap_ok() {
+        let mut state = ControlState::new();
+        assert!(!state.nap_wake_seen());
+        assert!(!state.nap_ok_seen());
+        assert!(!state.nap_note(0x33));
+        assert!(state.nap_note(proto::OP_NAP_OK));
+        assert!(state.nap_ok_seen());
+        assert!(!state.nap_wake_seen());
+        assert!(state.nap_note(proto::OP_WAKE));
+        assert!(state.nap_wake_seen());
+        state.nap_reset_events();
+        assert!(!state.nap_wake_seen());
+        assert!(!state.nap_ok_seen());
     }
 }

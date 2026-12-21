@@ -153,6 +153,11 @@ const PNON_WORK_ID: u64 = 6;
 static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
 static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
 static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
+/// Runtime idle Nap entry timer; see `pm::NapMachine`.
+const NAP_WORK_ID: u64 = 7;
+static_assert!(NAP_WORK_ID != PNON_WORK_ID && NAP_WORK_ID != STAC_WORK_ID);
+static_assert!(NAP_WORK_ID != LATE_ATTACH_WORK_ID && NAP_WORK_ID != VERIFY_WORK_ID);
+static_assert!(NAP_WORK_ID != ENROL_WORK_ID && NAP_WORK_ID != SETTLE_WORK_ID && NAP_WORK_ID != 0);
 
 // When an attach-time sensor bring-up falls short, one more round runs this
 // long after Touch ID was activated. A round that cannot run yet, because the
@@ -439,6 +444,22 @@ impl<'a> SubjectScope<'a> {
 impl Drop for SubjectScope<'_> {
     fn drop(&mut self) {
         *self.0.bio_subject.lock() = None;
+    }
+}
+
+/// Tracks an active power-managed SEP endpoint transaction so runtime Nap is
+/// blocked while the transaction is in flight and re-enabled on drop.
+struct PmTxnGuard<'a> {
+    sep: &'a SepData,
+    ep: u8,
+    tracked: bool,
+}
+
+impl Drop for PmTxnGuard<'_> {
+    fn drop(&mut self) {
+        if self.tracked {
+            self.sep.nap.lock().endpoints_mut().end_txn(self.ep);
+        }
     }
 }
 
@@ -877,6 +898,13 @@ struct SepData {
 
     // A `pm::SleepGate`.
     sleep_gate: Atomic<u32>,
+
+    // Runtime idle Nap state machine and per-endpoint PM tracker (boxed to keep
+    // `SepData::new` stack frames small). Never held across `mbox` or `control`.
+    #[pin]
+    nap: Mutex<KBox<pm::NapMachine>>,
+    #[pin]
+    nap_wake_lock: Mutex<()>,
 
     // The mailbox's receive interrupt is held off for the enclave's sleep.
     sleep_rx_held: Atomic<bool>,
@@ -1352,6 +1380,9 @@ struct SepData {
 
     #[pin]
     pnon_work: Work<SepData, PNON_WORK_ID>,
+
+    #[pin]
+    nap_work: DelayedWork<SepData, NAP_WORK_ID>,
 }
 
 impl_has_work! {
@@ -1365,6 +1396,7 @@ impl_has_work! {
 impl_has_delayed_work! {
     impl HasDelayedWork<Self, 1> for SepData { self.settle_work }
     impl HasDelayedWork<Self, LATE_ATTACH_WORK_ID> for SepData { self.late_attach_work }
+    impl HasDelayedWork<Self, NAP_WORK_ID> for SepData { self.nap_work }
 }
 
 // SAFETY: every field is either internally synchronised (the mutexes, the
@@ -1535,6 +1567,15 @@ impl SepData {
             None => bio::IdentityIndex::new(),
         };
 
+        let nap_policy = pm::NapPolicy {
+            enabled: module_parameters::runtime_nap.value() != 0,
+            ap_sleep_ready: module_parameters::ap_sleep_ready.value() != 0,
+            idle_ms: module_parameters::nap_idle_ms.value(),
+            wake_timeout_ms: proto::NAP_WAKE_TIMEOUT_MS,
+            wake_max_retries: proto::NAP_WAKE_MAX_RETRIES,
+        };
+        let nap_machine = pm::NapMachine::new_boxed(nap_policy)?;
+
         Arc::pin_init(
             try_pin_init!(SepData {
                 dev: ARef::<device::Device>::from(dev),
@@ -1595,6 +1636,8 @@ impl SepData {
                 device_view_synced: Atomic::new(false),
                 phase: Atomic::new(PHASE_ATTACH),
                 sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
+                nap <- new_mutex!(nap_machine),
+                nap_wake_lock <- new_mutex!(()),
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
@@ -1729,6 +1772,7 @@ impl SepData {
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
                 stac_work <- new_work!("SepData::stac_work"),
                 pnon_work <- new_work!("SepData::pnon_work"),
+                nap_work <- new_delayed_work!("SepData::nap_work"),
             }),
             GFP_KERNEL,
         )
@@ -2024,9 +2068,186 @@ impl SepData {
         self.hibernating.store(false, Relaxed);
     }
 
+    #[inline(never)]
+    fn arm_nap_idle(this: &Arc<SepData>) {
+        if this.shutting_down.load(Relaxed) || this.phase.load(Acquire) != PHASE_READY {
+            return;
+        }
+        let (policy, ap_unsupported) = {
+            let nap = this.nap.lock();
+            (nap.policy(), nap.ap_nap_unsupported())
+        };
+        if !policy.enabled || policy.idle_ms == 0 || ap_unsupported {
+            return;
+        }
+        let delay = time::msecs_to_jiffies(policy.idle_ms);
+        let _ = workqueue::system_dfl()
+            .enqueue_delayed::<Arc<SepData>, NAP_WORK_ID>(this.clone(), delay);
+    }
+
+    #[inline(never)]
+    fn nap_wake_once(&self, timeout_ms: u32) -> (bool, u8) {
+        let (idx, tag) = {
+            let mut ctrl = self.control.lock();
+            ctrl.nap_reset_events();
+            match ctrl.alloc() {
+                Ok(pair) => pair,
+                Err(_) => return (false, 0),
+            }
+        };
+        let wake_op = proto::op_wake();
+        let wake_msg = proto::encode_control(&wake_op, tag);
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => Self::ring(mbox, wake_msg),
+            None => Err(ENODEV),
+        };
+        if sent.is_err() {
+            self.control.lock().abandon(idx);
+            return (false, tag);
+        }
+        let mut remaining = time::msecs_to_jiffies(timeout_ms);
+        let mut guard = self.control.lock();
+        loop {
+            if self.shutting_down.load(Relaxed) {
+                guard.abandon(idx);
+                return (false, tag);
+            }
+            if guard.nap_wake_seen() {
+                guard.release(idx);
+                return (true, tag);
+            }
+            if let Some(reply) = guard.take_reply(idx) {
+                guard.release(idx);
+                return (reply.tag == tag, tag);
+            }
+            if remaining == 0 {
+                guard.abandon(idx);
+                return (false, tag);
+            }
+            match self.control_wq.wait_timeout(&mut guard, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
+                CondVarTimeoutResult::Signal { .. } | CondVarTimeoutResult::Timeout => {
+                    remaining = 0
+                }
+            }
+        }
+    }
+
+    /// Wakes SEP from runtime Nap (`EP_CONTROL` `0x0D`, 1 s x 5 retries) when
+    /// a power-managed endpoint transaction arrives or S2R quiesce begins.
+    #[inline(never)]
+    fn wake_from_nap(&self) -> Result<()> {
+        let _wake_serial = self.nap_wake_lock.lock();
+        let state = self.nap.lock().state();
+        if state == pm::NapState::Awake {
+            return Ok(());
+        }
+        if state == pm::NapState::WakeFailed {
+            return Err(EIO);
+        }
+        let policy = self.nap.lock().policy();
+        let max_retries = core::cmp::max(1, policy.wake_max_retries);
+        let timeout_ms = policy.wake_timeout_ms;
+
+        for attempt in 1..=max_retries {
+            let (ok, tag) = self.nap_wake_once(timeout_ms);
+            if ok {
+                let _ = self.nap.lock().wake_with(tag, |_, _, _| true);
+                return Ok(());
+            }
+            dev_warn_ratelimited!(
+                self.dev,
+                "SEP Nap wake attempt {}/{} timed out after {} ms\n",
+                attempt,
+                max_retries,
+                timeout_ms
+            );
+        }
+
+        let _ = self.nap.lock().wake_with(0, |_, _, _| false);
+        dev_err_ratelimited!(
+            self.dev,
+            "SEP failed to wake from runtime Nap after {} retries; disabling runtime Nap\n",
+            max_retries
+        );
+        Err(ETIMEDOUT)
+    }
+
+    fn begin_pm_txn(&self, ep: u8) -> PmTxnGuard<'_> {
+        let tracked = self.nap.lock().endpoints_mut().begin_txn(ep);
+        PmTxnGuard {
+            sep: self,
+            ep,
+            tracked,
+        }
+    }
+
+    #[inline(never)]
+    fn ensure_awake_for(&self, ep: u8) -> Result<()> {
+        if !self.nap.lock().needs_wake_for(ep) {
+            return Ok(());
+        }
+        self.wake_from_nap()
+    }
+
+    #[inline(never)]
+    fn handle_sep_nap_request(&self, tag: u8) {
+        let gate = self.sleep_gate();
+        let reply = self.nap.lock().on_sep_nap_request(gate, tag);
+        if let Some(msg) = reply {
+            let _ = self.send_reply(msg);
+        }
+    }
+
+    #[inline(never)]
+    fn nap_try_enter(&self) {
+        let _wake_serial = self.nap_wake_lock.lock();
+        let gate = self.sleep_gate();
+        if !self.nap.lock().can_enter_ap_nap(gate) {
+            return;
+        }
+        let Ok((idx, tag)) = self.control.lock().alloc() else {
+            return;
+        };
+        let Ok(msg) = self.nap.lock().begin_nap(gate, tag) else {
+            self.control.lock().release(idx);
+            return;
+        };
+        self.control.lock().nap_reset_events();
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => Self::ring(mbox, msg),
+            None => Err(ENODEV),
+        };
+        if sent.is_err() {
+            self.control.lock().abandon(idx);
+            self.nap.lock().cancel_nap();
+            return;
+        }
+        let op = proto::op_nap();
+        let answered = match self.control_wait(&op, idx, tag) {
+            Ok(Some(_)) => true,
+            _ => self.control.lock().nap_ok_seen(),
+        };
+        if answered {
+            self.nap.lock().complete_nap();
+        } else if self.shutting_down.load(Relaxed) {
+            self.nap.lock().cancel_nap();
+        } else if self.nap.lock().cancel_nap_unsupported() {
+            dev_info!(
+                self.dev,
+                "SEP firmware did not acknowledge AP-initiated NAP (0x13); disabling AP-initiated runtime nap (passive SEP-initiated NAP remains enabled)\n"
+            );
+        }
+    }
+
     fn send(&self, msg: Message) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
+        }
+        let ep = msg.msg0 as u8;
+        self.ensure_awake_for(ep)?;
+        if self.nap.lock().endpoints().is_held(ep) {
+            return Err(EAGAIN);
         }
         // Checked with the mailbox lock held: a sender can wait for it for longer
         // than the system takes to tell the enclave it's going to sleep.
@@ -2099,6 +2320,14 @@ impl SepData {
             return Err(EBUSY);
         }
 
+        // Hold PM endpoints (excluding the 8 non-PM endpoints) and wake from
+        // runtime Nap before staging S2R SLEEP.
+        self.nap.lock().endpoints_mut().hold_for_sleep();
+        if let Err(e) = self.wake_from_nap() {
+            self.nap.lock().on_s2r_resume();
+            return Err(e);
+        }
+
         self.set_sleep_gate(pm::SleepGate::Draining);
         let idle = control::wait_idle(
             proto::CONTROL_TIMEOUT_MS,
@@ -2112,6 +2341,7 @@ impl SepData {
                 "sleep refused: a request is still waiting for its reply\n"
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(EBUSY);
         }
 
@@ -2122,6 +2352,7 @@ impl SepData {
                 e
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(e);
         }
         Ok(())
@@ -2167,6 +2398,12 @@ impl SepData {
             return Err(EBUSY);
         }
 
+        self.nap.lock().endpoints_mut().hold_for_sleep();
+        if let Err(e) = self.wake_from_nap() {
+            self.nap.lock().on_s2r_resume();
+            return Err(e);
+        }
+
         self.set_sleep_gate(pm::SleepGate::Draining);
         let idle = control::wait_idle(
             proto::CONTROL_TIMEOUT_MS,
@@ -2180,6 +2417,7 @@ impl SepData {
                 "sleep refused: a request is still waiting for its reply\n"
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(EBUSY);
         }
 
@@ -2190,6 +2428,7 @@ impl SepData {
                 e
             );
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return Err(e);
         }
 
@@ -2242,7 +2481,14 @@ impl SepData {
             return Err(e);
         }
         match self.control_wait(&op, idx, tag)? {
-            Some(_) => Ok(()),
+            Some(_) => {
+                if module_parameters::ap_sleep_ready.value() != 0 {
+                    if let Some(mbox) = self.mbox.lock().as_ref() {
+                        let _ = Self::ring(mbox, proto::encode_ap_sleep_ready());
+                    }
+                }
+                Ok(())
+            }
             None => Err(ETIMEDOUT),
         }
     }
@@ -2253,6 +2499,7 @@ impl SepData {
         let gate = self.sleep_gate();
         if gate == pm::SleepGate::Draining {
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return false;
         }
         if !gate.needs_wake() {
@@ -2281,6 +2528,7 @@ impl SepData {
             Ok(()) => {
                 self.sleep_at_suspend.store(false, Relaxed);
                 self.set_sleep_gate(pm::SleepGate::Open);
+                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
@@ -2318,7 +2566,14 @@ impl SepData {
             return Err(e);
         }
         match self.control_wait(&op, idx, tag)? {
-            Some(_) => Ok(()),
+            Some(_) => {
+                if module_parameters::ap_sleep_ready.value() != 0 {
+                    if let Some(mbox) = self.mbox.lock().as_ref() {
+                        let _ = Self::ring(mbox, proto::encode_ap_sleep_ready());
+                    }
+                }
+                Ok(())
+            }
             None => Err(ETIMEDOUT),
         }
     }
@@ -2326,6 +2581,7 @@ impl SepData {
     /// Stage without sending; the platform's commit owns SLEEP with IRQs off.
     fn sleep_leave_for_commit(&self) -> Result<()> {
         let request = proto::encode_control(&proto::op_sleep(), proto::TAG_SLEEP);
+        let send_ready = module_parameters::ap_sleep_ready.value() != 0;
         match self.mbox.lock().as_ref() {
             Some(mbox) => pm::leave_for_commit(
                 &self.dev,
@@ -2333,6 +2589,7 @@ impl SepData {
                 request,
                 proto::SLEEP_REPLY,
                 proto::SLEEP_REPLY_MASK,
+                send_ready,
             ),
             None => Err(ENODEV),
         }?;
@@ -2388,6 +2645,7 @@ impl SepData {
         let gate = self.sleep_gate();
         if gate == pm::SleepGate::Draining {
             self.set_sleep_gate(pm::SleepGate::Open);
+            self.nap.lock().on_s2r_resume();
             return false;
         }
         if !gate.needs_wake() {
@@ -2408,6 +2666,7 @@ impl SepData {
         match answered {
             Ok(()) => {
                 self.set_sleep_gate(pm::SleepGate::Open);
+                self.nap.lock().on_s2r_resume();
                 // One line per sleep it was told of: nothing else says it came back.
                 dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
                 true
@@ -3228,6 +3487,7 @@ impl SepData {
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
         let _exchange = self.scrd_exchange_lock.lock();
+        let _pm_txn = self.begin_pm_txn(proto::EP_SCRD);
         if !self.scrd_ensure_ready_locked() {
             return None;
         }
@@ -4008,8 +4268,17 @@ impl SepData {
 
     fn on_control(&self, msg: Message, f: proto::Fields) {
         if f.ty != proto::CONTROL_REPLY_TYPE {
-            self.control.lock().wake_note(f.ty);
+            {
+                let mut ctrl = self.control.lock();
+                ctrl.wake_note(f.ty);
+                ctrl.nap_note(f.ty);
+            }
             self.control_wq.notify_all();
+            match f.ty {
+                proto::OP_NAP => self.handle_sep_nap_request(f.tag),
+                proto::OP_NAP_OK => self.nap.lock().complete_nap(),
+                _ => {}
+            }
             return;
         }
 
@@ -4036,6 +4305,7 @@ impl SepData {
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
         let mut late_ep = None;
+        let mut discovered_desc: Option<(u8, u32)> = None;
         {
             let mut table = self.endpoints.lock();
             match f.ty {
@@ -4051,7 +4321,9 @@ impl SepData {
                     self.srep_discovered(&f);
                     diag::endpoints(table.eps.len());
                     if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                        diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+                        let name = (msg.msg0 >> 32) as u32;
+                        diag::endpoint(f.param, name);
+                        discovered_desc = Some((f.param, name));
                     }
                     late_ep =
                         ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
@@ -4069,6 +4341,9 @@ impl SepData {
                 }
                 ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
+        }
+        if let Some((ep, name)) = discovered_desc {
+            self.nap.lock().register_discovered(ep, name);
         }
         // Refresh attach-only endpoint diagnostics if discovery arrived after
         // bring-up settled (with `self.endpoints` released).
@@ -4163,6 +4438,9 @@ impl SepData {
             cancel_arc_delayed_work(
                 owner,
                 DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
+            );
+            sep_cancel_delayed_work_sync(
+                DelayedWork::raw_as_work(core::ptr::addr_of!(self.nap_work)).cast(),
             );
         }
 
@@ -4390,6 +4668,7 @@ impl WorkItem for SepData {
         }
         if this.drain() > 0 {
             SepData::arm_settle(&this);
+            SepData::arm_nap_idle(&this);
         }
     }
 }
@@ -4418,6 +4697,17 @@ impl WorkItem<PNON_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         this.run_pnon_digest();
+    }
+}
+
+impl WorkItem<NAP_WORK_ID> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        if this.shutting_down.load(Relaxed) {
+            return;
+        }
+        this.nap_try_enter();
     }
 }
 
@@ -4696,6 +4986,18 @@ module! {
         j414s_persistent_enrol: u8 {
             default: 0,
             description: "Opt-in J414s enrollment test: export owner from the fresh context, then save user before master at completion",
+        },
+        runtime_nap: u8 {
+            default: 0,
+            description: "Opt-in SEP runtime idle Nap power gating via EP_CONTROL 0x12/0x13 and automatic 0x0D wake (default 0)",
+        },
+        nap_idle_ms: u32 {
+            default: 1000,
+            description: "Idle delay in msecs before entering SEP runtime Nap when runtime_nap=1 (default 1000)",
+        },
+        ap_sleep_ready: u8 {
+            default: 0,
+            description: "Opt-in fire-and-forget EP_CONTROL 0x2A (AP_SLEEP_READY) before S2R on non-counted-FIFO mailboxes (default 0)",
         },
     },
 }

@@ -289,7 +289,7 @@ static struct sep_pm_commit {
 	u64 reply, reply_mask;
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
 	void *cookie;
-	bool registered, sent, answered, gate_valid;
+	bool registered, sent, answered, gate_valid, send_ap_sleep_ready;
 	u8 reply_result;
 	unsigned int answer_us;
 	int gate_ret;
@@ -412,6 +412,20 @@ out:
 		panic("SEP SLEEP failed after send: ret %d reply_valid %d result %#x state %#x",
 		      ret, c->answered, c->reply_result, c->state);
 	/*
+	 * Optional fire-and-forget EP_CONTROL AP_SLEEP_READY (0x2A) notification
+	 * sent after cmsgSLEEP ACK and before closing RX on non-counted-FIFO
+	 * mailboxes when enabled via module policy.
+	 */
+	if (c->send_ap_sleep_ready && !apple_mbox_is_counted_fifo(c->mbox)) {
+		struct apple_mbox_msg ready_msg = {
+			.msg0 = 0x00000000002a0000ULL,
+			.msg1 = 0,
+		};
+
+		/* Best-effort fire-and-forget before RX close; never blocks S2R. */
+		(void)apple_mbox_send(c->mbox, ready_msg, true);
+	}
+	/*
 	 * Native success-only receive close. No mailbox access follows it. The
 	 * held RX IRQ adapts native workloop exclusion; access-until-close is
 	 * the native contract, not proved atomic by the preceding PMGR sample.
@@ -446,7 +460,8 @@ out:
  * request in @msg0 and @msg1 to the irreversible commit. Its answer is the message
  * whose @mask bits read @reply. Unsupported paths must refuse without sending.
  */
-int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask)
+int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask,
+			  bool ap_sleep_ready)
 {
 	struct sep_pm_commit *c = &sep_pm_commit;
 	struct device *dev = ptr;
@@ -492,6 +507,7 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 	c->request.msg1 = msg1;
 	c->reply = reply;
 	c->reply_mask = mask;
+	c->send_ap_sleep_ready = ap_sleep_ready;
 	c->sent = false;
 	/* Resume may follow a pre-tell abort: observations belong to this attempt. */
 	c->answered = false;
