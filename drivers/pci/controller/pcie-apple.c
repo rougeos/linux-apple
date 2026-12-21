@@ -10902,7 +10902,7 @@ static void apple_pcie_hib_retain_failed(struct apple_pcie *pcie,
 	 * Log before publishing @saved onto hib_l1ss_pending; once hib_l1ss_lock
 	 * is released, a concurrent removal notifier or teardown can free @saved.
 	 */
-	if (!(ret == -EAGAIN &&
+	if (!((ret == -EAGAIN || ret == -EIO) &&
 	      (READ_ONCE(saved->parent->current_state) == PCI_D3cold ||
 	       READ_ONCE(saved->child->current_state) == PCI_D3cold)))
 		pci_warn(saved->child,
