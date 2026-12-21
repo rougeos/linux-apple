@@ -178,7 +178,7 @@ static struct cpumask spin_table_cpus_early;
 
 #define SPIN_TABLE_WAIT_US	100000
 
-#if defined(CONFIG_HIBERNATION) && defined(CONFIG_KEXEC_CORE)
+#if defined(CONFIG_HIBERNATION)
 /*
  * Resuming from hibernation, the boot kernel takes its secondaries offline and
  * then overwrites every page the image saved, the park and its cpumasks
@@ -582,10 +582,9 @@ static int smp_rvbar_spin_table_cpu_disable(unsigned int cpu)
 	 * A parked CPU comes back through cpu_soft_restart(). Only stopping it for a
 	 * suspend needs the platform's power ops (spin_table_hold_parked()).
 	 */
-	return IS_ENABLED(CONFIG_KEXEC_CORE) ? 0 : -EOPNOTSUPP;
+	return 0;
 }
 
-#ifdef CONFIG_KEXEC_CORE
 static void smp_rvbar_spin_table_restart(void)
 {
 	typeof(cpu_soft_restart) *restart;
@@ -594,12 +593,6 @@ static void smp_rvbar_spin_table_restart(void)
 	restart = (void *)__pa_symbol(cpu_soft_restart);
 	restart(0, __pa_symbol(secondary_holding_pen), 0, 0, 0);
 }
-#else
-/* Never reached: cpu_die() doesn't leave its loop without KEXEC_CORE. */
-static void smp_rvbar_spin_table_restart(void)
-{
-}
-#endif
 
 /* Held until the commit's stop, or until a refusal sends it back to the park. */
 static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
@@ -639,12 +632,6 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 static void smp_rvbar_spin_table_cpu_die(unsigned int cpu)
 {
 	u64 mpidr = cpu_logical_map(cpu);
-
-	/* The early-boot and crash paths get here without hotplug support. */
-	if (!IS_ENABLED(CONFIG_KEXEC_CORE)) {
-		while (1)
-			wfe();
-	}
 
 	if (READ_ONCE(spin_table_pen_requested))
 		smp_rvbar_spin_table_pen(cpu, mpidr);
@@ -728,7 +715,7 @@ bool spin_table_cpus_stuck(void)
  */
 bool spin_table_hibernate_cpus_stuck(void)
 {
-	return !IS_ENABLED(CONFIG_KEXEC_CORE) && spin_table_cpus_stuck();
+	return false;
 }
 #endif
 #endif /* CONFIG_HOTPLUG_CPU */
