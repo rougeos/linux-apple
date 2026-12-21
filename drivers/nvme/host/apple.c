@@ -103,6 +103,16 @@
 #define APPLE_NVMMU_TCB_STAT	  0x28120
 
 /*
+ * Apple ANS NVMe admin power-management constants (M1-M5):
+ * - Standard Admin Set Features (0x09), FID=0x02 (Power Management, state 0..31)
+ * - Apple vendor Admin Set Features (0x09), FID=0xC3 (Power Budget Index)
+ * - Apple vendor Admin Opcode 0xCC (Prepare For Shutdown / Sleep, no payload)
+ */
+#define APPLE_NVME_PM_MAX_STATE			31U
+#define APPLE_NVME_FEAT_POWER_BUDGET		0xC3U
+#define APPLE_NVME_ADMIN_PREPARE_SHUTDOWN	0xCCU
+
+/*
  * This controller is a bit weird in the way command tags works: Both the
  * admin and the IO queue share the same tag space. Additionally, tags
  * cannot be higher than 0x40 which effectively limits the combined
@@ -307,6 +317,28 @@ struct apple_nvme_late_cqe_ops {
 };
 #endif
 
+enum apple_nvme_pm_state {
+	APPLE_NVME_PM_ACTIVE = 0,
+	APPLE_NVME_PM_IDLE_LOW_POWER = 1,
+	APPLE_NVME_PM_SLEEP_PREPARED = 2,
+};
+
+struct apple_nvme_pm {
+	struct mutex lock;
+	enum apple_nvme_pm_state state;
+	u8 current_ps;
+	u32 current_budget;
+	bool budget_applied;
+	bool ps_unsupported;
+	bool budget_unsupported;
+	bool prepare_unsupported;
+	unsigned long last_io_jiffies;
+	struct delayed_work idle_dwork;
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	int (*submit_admin)(struct apple_nvme *anv, struct nvme_command *cmd);
+#endif
+};
+
 struct apple_nvme {
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
@@ -416,6 +448,7 @@ struct apple_nvme {
 	unsigned long last_flush;
 	struct delayed_work flush_dwork;
 	struct blk_crypto_profile crypto_profile;
+	struct apple_nvme_pm pm;
 };
 
 /* Bit in recovery_flags: recovery_work owns the next controller stop. */
@@ -484,6 +517,31 @@ static bool s2idle_power_off = true;
 module_param(s2idle_power_off, bool, 0644);
 MODULE_PARM_DESC(s2idle_power_off,
 		 "Post-M4: full ANS + APCIe power-off during s2idle after CC.SHN (default Y; 0644 opt-out)");
+
+static bool ans_power_mgmt;
+module_param(ans_power_mgmt, bool, 0644);
+MODULE_PARM_DESC(ans_power_mgmt,
+		 "Opt-in ANS NVMe runtime idle power management via Admin Set Features FID=0x02/0xC3 (default N)");
+
+static unsigned int ans_idle_ps = 1;
+module_param(ans_idle_ps, uint, 0644);
+MODULE_PARM_DESC(ans_idle_ps,
+		 "Target NVMe low-power state (0..31) for ANS runtime idle (default 1)");
+
+static unsigned int ans_idle_delay_ms = 5000;
+module_param(ans_idle_delay_ms, uint, 0644);
+MODULE_PARM_DESC(ans_idle_delay_ms,
+		 "Idle delay in msecs before transitioning ANS to low-power state (default 5000, 0 disables timer)");
+
+static int ans_power_budget = -1;
+module_param(ans_power_budget, int, 0644);
+MODULE_PARM_DESC(ans_power_budget,
+		 "Optional Apple vendor NVMe power budget index (FID=0xC3; <0 disables, default -1)");
+
+static bool ans_sleep_prepare;
+module_param(ans_sleep_prepare, bool, 0644);
+MODULE_PARM_DESC(ans_sleep_prepare,
+		 "Opt-in Apple vendor Admin Opcode 0xCC (Prepare For Shutdown/Sleep) before sleep/shutdown (default N)");
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -1866,6 +1924,255 @@ static int apple_nvme_remove_sq(struct apple_nvme *anv)
 	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
 }
 
+static int apple_nvme_build_set_power_state_cmd(struct nvme_command *cmd,
+						u8 power_state)
+{
+	if (power_state > APPLE_NVME_PM_MAX_STATE)
+		return -EINVAL;
+
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->features.opcode = nvme_admin_set_features;
+	cmd->features.fid = cpu_to_le32(NVME_FEAT_POWER_MGMT);
+	cmd->features.dword11 = cpu_to_le32(power_state);
+	return 0;
+}
+
+static void apple_nvme_build_set_power_budget_cmd(struct nvme_command *cmd,
+						  u32 budget_index)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->features.opcode = nvme_admin_set_features;
+	cmd->features.fid = cpu_to_le32(APPLE_NVME_FEAT_POWER_BUDGET);
+	cmd->features.dword11 = cpu_to_le32(budget_index);
+}
+
+static void apple_nvme_build_prepare_shutdown_cmd(struct nvme_command *cmd)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->common.opcode = APPLE_NVME_ADMIN_PREPARE_SHUTDOWN;
+}
+
+static bool apple_nvme_pm_is_unsupported(int ret)
+{
+	u16 sc;
+
+	if (ret == -EOPNOTSUPP || ret == -EINVAL || ret == -EIO)
+		return true;
+	if (ret > 0) {
+		sc = ret & NVME_SCT_SC_MASK;
+		if (sc == NVME_SC_INVALID_OPCODE || sc == NVME_SC_INVALID_FIELD)
+			return true;
+	}
+	return false;
+}
+
+static int apple_nvme_pm_submit_admin(struct apple_nvme *anv,
+				      struct nvme_command *cmd)
+{
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	if (anv->pm.submit_admin)
+		return anv->pm.submit_admin(anv, cmd);
+#endif
+	if (!anv->ctrl.admin_q)
+		return -ENODEV;
+	return nvme_submit_sync_cmd(anv->ctrl.admin_q, cmd, NULL, 0);
+}
+
+static bool apple_nvme_pm_ctrl_ready(struct apple_nvme *anv, bool allow_removing)
+{
+	if (apple_nvme_m5_retained(anv) || apple_nvme_m5_fenced(anv) ||
+	    READ_ONCE(anv->detached) || READ_ONCE(anv->suspended) ||
+	    test_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags))
+		return false;
+	if (!allow_removing && READ_ONCE(anv->removing))
+		return false;
+	if (anv->rtk && apple_rtkit_is_crashed(anv->rtk))
+		return false;
+	if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE)
+		return false;
+	return apple_nvme_queue_enabled(&anv->adminq);
+}
+
+static u8 apple_nvme_pm_clamp_ps(struct apple_nvme *anv, unsigned int requested)
+{
+	unsigned int limit = APPLE_NVME_PM_MAX_STATE;
+
+	if (anv->ctrl.npss > 0 && anv->ctrl.npss < limit)
+		limit = anv->ctrl.npss;
+	return min(requested, limit);
+}
+
+static int apple_nvme_pm_set_power_state(struct apple_nvme *anv, u8 power_state)
+{
+	struct nvme_command cmd;
+	int ret;
+
+	ret = apple_nvme_build_set_power_state_cmd(&cmd, power_state);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&anv->pm.lock);
+	if (!apple_nvme_pm_ctrl_ready(anv, false))
+		return -EBUSY;
+	if (power_state > 0 && READ_ONCE(anv->irq_inflight) > 0)
+		return -EBUSY;
+	if (anv->pm.ps_unsupported)
+		return 0;
+	if ((power_state == 0 && anv->pm.state == APPLE_NVME_PM_ACTIVE &&
+	     anv->pm.current_ps == 0) ||
+	    (power_state > 0 && anv->pm.state == APPLE_NVME_PM_IDLE_LOW_POWER &&
+	     anv->pm.current_ps == power_state))
+		return 0;
+
+	ret = apple_nvme_pm_submit_admin(anv, &cmd);
+	if (!ret) {
+		anv->pm.current_ps = power_state;
+		anv->pm.state = power_state ? APPLE_NVME_PM_IDLE_LOW_POWER :
+					      APPLE_NVME_PM_ACTIVE;
+		return 0;
+	}
+	if (apple_nvme_pm_is_unsupported(ret)) {
+		anv->pm.ps_unsupported = true;
+		if (anv->dev)
+			dev_info_once(anv->dev,
+				      "ANS NVMe Set Features FID=0x02 unsupported (%d); keeping active state\n",
+				      ret);
+		return 0;
+	}
+	return ret;
+}
+
+static int apple_nvme_pm_set_power_budget(struct apple_nvme *anv,
+					  u32 budget_index)
+{
+	struct nvme_command cmd;
+	int ret;
+
+	guard(mutex)(&anv->pm.lock);
+	if (!apple_nvme_pm_ctrl_ready(anv, false))
+		return -EBUSY;
+	if (anv->pm.budget_unsupported)
+		return 0;
+	if (anv->pm.budget_applied && anv->pm.current_budget == budget_index)
+		return 0;
+
+	apple_nvme_build_set_power_budget_cmd(&cmd, budget_index);
+	ret = apple_nvme_pm_submit_admin(anv, &cmd);
+	if (!ret) {
+		anv->pm.current_budget = budget_index;
+		anv->pm.budget_applied = true;
+		return 0;
+	}
+	if (apple_nvme_pm_is_unsupported(ret)) {
+		anv->pm.budget_unsupported = true;
+		if (anv->dev)
+			dev_info_once(anv->dev,
+				      "ANS NVMe Set Features FID=0xC3 unsupported (%d); skipping power budget\n",
+				      ret);
+		return 0;
+	}
+	return ret;
+}
+
+static int apple_nvme_pm_prepare_shutdown(struct apple_nvme *anv)
+{
+	struct nvme_command cmd;
+	int ret;
+
+	guard(mutex)(&anv->pm.lock);
+	if (!apple_nvme_pm_ctrl_ready(anv, true))
+		return 0;
+	if (anv->pm.prepare_unsupported)
+		return 0;
+
+	apple_nvme_build_prepare_shutdown_cmd(&cmd);
+	ret = apple_nvme_pm_submit_admin(anv, &cmd);
+	if (!ret) {
+		anv->pm.state = APPLE_NVME_PM_SLEEP_PREPARED;
+		return 0;
+	}
+	if (apple_nvme_pm_is_unsupported(ret)) {
+		anv->pm.prepare_unsupported = true;
+		if (anv->dev)
+			dev_info_once(anv->dev,
+				      "ANS NVMe Prepare For Shutdown (0xCC) unsupported (%d); continuing gracefully\n",
+				      ret);
+		return 0;
+	}
+	if (anv->dev)
+		dev_warn(anv->dev,
+			 "ANS NVMe Prepare For Shutdown (0xCC) failed (%d); continuing sleep/shutdown\n",
+			 ret);
+	return 0;
+}
+
+static int apple_nvme_pm_enter_idle(struct apple_nvme *anv)
+{
+	u8 target_ps = apple_nvme_pm_clamp_ps(anv, READ_ONCE(ans_idle_ps));
+
+	if (!target_ps)
+		return 0;
+	return apple_nvme_pm_set_power_state(anv, target_ps);
+}
+
+static int apple_nvme_pm_exit_idle(struct apple_nvme *anv)
+{
+	return apple_nvme_pm_set_power_state(anv, 0);
+}
+
+static void apple_nvme_pm_schedule_idle(struct apple_nvme *anv)
+{
+	unsigned int delay_ms = READ_ONCE(ans_idle_delay_ms);
+
+	if (!READ_ONCE(ans_power_mgmt) || !delay_ms ||
+	    READ_ONCE(anv->pm.ps_unsupported))
+		return;
+	mod_delayed_work(system_dfl_wq, &anv->pm.idle_dwork,
+			 msecs_to_jiffies(delay_ms));
+}
+
+static void apple_nvme_pm_idle_work(struct work_struct *work)
+{
+	struct apple_nvme *anv =
+		container_of(work, struct apple_nvme, pm.idle_dwork.work);
+	unsigned int delay_ms = READ_ONCE(ans_idle_delay_ms);
+	unsigned long idle_at;
+
+	if (!READ_ONCE(ans_power_mgmt) || !delay_ms ||
+	    READ_ONCE(anv->pm.ps_unsupported))
+		return;
+	if (!apple_nvme_pm_ctrl_ready(anv, false))
+		return;
+	if (READ_ONCE(anv->irq_inflight) > 0) {
+		mod_delayed_work(system_dfl_wq, &anv->pm.idle_dwork,
+				 msecs_to_jiffies(delay_ms));
+		return;
+	}
+	idle_at = READ_ONCE(anv->pm.last_io_jiffies) + msecs_to_jiffies(delay_ms);
+	if (time_before(jiffies, idle_at)) {
+		mod_delayed_work(system_dfl_wq, &anv->pm.idle_dwork,
+				 idle_at - jiffies);
+		return;
+	}
+	if (apple_nvme_pm_enter_idle(anv) == -EBUSY)
+		mod_delayed_work(system_dfl_wq, &anv->pm.idle_dwork,
+				 msecs_to_jiffies(delay_ms));
+}
+
+static void apple_nvme_pm_reset_state(struct apple_nvme *anv)
+{
+	guard(mutex)(&anv->pm.lock);
+	anv->pm.state = APPLE_NVME_PM_ACTIVE;
+	anv->pm.current_ps = 0;
+	anv->pm.budget_applied = false;
+	WRITE_ONCE(anv->pm.last_io_jiffies, jiffies);
+}
+
+static inline void apple_nvme_pm_note_io(struct apple_nvme *anv)
+{
+	WRITE_ONCE(anv->pm.last_io_jiffies, jiffies);
+}
+
 static bool apple_nvme_delayed_flush(struct apple_nvme *anv, struct nvme_ns *ns,
 				     struct request *req)
 {
@@ -1941,6 +2248,7 @@ static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
 
 	if (anv->hw->m5_sleep)
 		atomic64_inc(&anv->m5.submissions);
+	apple_nvme_pm_note_io(anv);
 	nvme_start_request(req);
 	return BLK_STS_OK;
 
@@ -3281,6 +3589,15 @@ rtkit_ready:
 		mutex_unlock(&anv->disable_lock);
 	nvme_start_ctrl(&anv->ctrl);
 
+	apple_nvme_pm_reset_state(anv);
+	if (READ_ONCE(ans_power_mgmt)) {
+		int budget = READ_ONCE(ans_power_budget);
+
+		if (budget >= 0)
+			apple_nvme_pm_set_power_budget(anv, (u32)budget);
+		apple_nvme_pm_schedule_idle(anv);
+	}
+
 	dev_dbg(anv->dev, "ANS boot and NVMe init completed.");
 	return;
 
@@ -3698,6 +4015,9 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	anv->dev = get_device(dev);
 	kref_init(&anv->ref);
 	mutex_init(&anv->disable_lock);
+	mutex_init(&anv->pm.lock);
+	INIT_DELAYED_WORK(&anv->pm.idle_dwork, apple_nvme_pm_idle_work);
+	WRITE_ONCE(anv->pm.last_io_jiffies, jiffies);
 	spin_lock_init(&anv->event_lock);
 	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -4099,6 +4419,7 @@ static void apple_nvme_remove(struct platform_device *pdev)
 	cancel_work_sync(&anv->recovery_work);
 	cancel_work_sync(&anv->ctrl.reset_work);
 	nvme_stop_ctrl(&anv->ctrl);
+	cancel_delayed_work_sync(&anv->pm.idle_dwork);
 	cancel_delayed_work_sync(&anv->flush_dwork);
 	nvme_remove_namespaces(&anv->ctrl);
 	hrtimer_cancel(&anv->late_cqe_timer);
@@ -4140,7 +4461,10 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 	WRITE_ONCE(anv->final_shutdown_start, ktime_get());
 	apple_nvme_set_reset_ready(anv, false);
+	cancel_delayed_work_sync(&anv->pm.idle_dwork);
 	flush_delayed_work(&anv->flush_dwork);
+	if (READ_ONCE(ans_sleep_prepare))
+		apple_nvme_pm_prepare_shutdown(anv);
 	if (apple_nvme_disable(anv, true))
 		return;
 	cancel_work_sync(&anv->recovery_work);
@@ -4470,6 +4794,7 @@ static int apple_nvme_suspend(struct device *dev)
 	if (anv->hw->needs_ioq_registers) {
 		/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
 		flush_work(&anv->ctrl.reset_work);
+		cancel_delayed_work_sync(&anv->pm.idle_dwork);
 		anv->sleep_stop = apple_nvme_sleep_wanted(anv);
 		anv->s2idle_power_off = false;
 		s2idle_pwroff = !anv->sleep_stop && apple_nvme_s2idle_power_off_wanted(anv);
@@ -4485,11 +4810,17 @@ static int apple_nvme_suspend(struct device *dev)
 				return -EIO;
 			}
 		}
+		if (READ_ONCE(ans_sleep_prepare))
+			apple_nvme_pm_prepare_shutdown(anv);
 		if (!nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_RESETTING)) {
 			anv->sleep_stop = false;
 			return -EBUSY;
 		}
 		WRITE_ONCE(anv->suspended, true);
+	} else {
+		cancel_delayed_work_sync(&anv->pm.idle_dwork);
+		if (READ_ONCE(ans_sleep_prepare))
+			apple_nvme_pm_prepare_shutdown(anv);
 	}
 	if (do_shn) {
 		anv->sleep_failed = apple_nvme_sleep_quiesce(anv);
