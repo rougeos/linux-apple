@@ -190,6 +190,91 @@ static void atc_tunnel_t8132_retrain(struct kunit *test)
 	}
 }
 
+static int atc_tunnel_test_apb_stub(struct apple_atcphy *atcphy, u32 command,
+				    bool ack)
+{
+	core_mask32(atcphy, AUSPLL_APB_CMD_OVERRIDE, ~T8122_APB_PRESERVE, command);
+	if (ack) {
+		core_set32(atcphy, AUSPLL_APB_CMD_OVERRIDE, BIT(1));
+		if (command == 0x10000001)
+			core_set32(atcphy, T8122_DP_PCLK_STATUS, ACIOPHY_AUSPLL_LOCK);
+	} else {
+		core_clear32(atcphy, AUSPLL_APB_CMD_OVERRIDE, BIT(1));
+		if (command == 0x10000018)
+			core_clear32(atcphy, T8122_DP_PCLK_STATUS, ACIOPHY_AUSPLL_LOCK);
+	}
+	return 0;
+}
+
+static void atc_tunnel_t8142_dual_dpin_clocking(struct kunit *test)
+{
+	struct apple_atcphy *atcphy;
+	struct device *dev;
+	struct phy *phy;
+	void *core;
+	u32 tx;
+
+	dev = kunit_device_register(test, "apple-atc-t8142-tunnel");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	atcphy = kunit_kzalloc(test, sizeof(*atcphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, atcphy);
+	phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	core = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, core);
+
+	mutex_init(&atcphy->lock);
+	atcphy->dev = dev;
+	atcphy->hw = &atcphy_hw_t8142;
+	atcphy->regs.core = (void __iomem *)core;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	writel(AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE,
+	       atcphy->regs.core + AUS_COMMON_DIG_RCAL1);
+
+	phy->ops = &apple_atc_dp_phy_ops;
+	phy_set_drvdata(phy, atcphy);
+
+	kunit_activate_static_stub(test, atc_t8122_tunnel_apb,
+				   atc_tunnel_test_apb_stub);
+
+	/* T8142 dcpext0 (2) and dcpext1 (4) map to PCLK1 (0) and PCLK2 (1); source 0 is invalid. */
+	KUNIT_EXPECT_EQ(test, apple_atc_tunnel_pclk(atcphy, 2, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_atc_tunnel_pclk(atcphy, 4, 1), 1);
+	KUNIT_EXPECT_EQ(test, apple_atc_tunnel_pclk(atcphy, 0, 0), -EOPNOTSUPP);
+
+	/* Open DP-IN0 (source 2, HBR2=0x14): locks AUSPLL and enables DPTX_PCLK1. */
+	KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, 2, 0, 0x14), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->tunnel_clock_on);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + T8122_DP_PCLK_STATUS) & ACIOPHY_AUSPLL_LOCK,
+			(u32)ACIOPHY_AUSPLL_LOCK);
+	tx = readl(atcphy->regs.core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0);
+	KUNIT_EXPECT_TRUE(test, !!(tx & DPTX_PCLK1_ENABLE));
+	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(DPTX_PCLK1_SELECT, tx), 1U);
+
+	/* Mismatched rate on DP-IN1 (source 4, HBR=0x0a) must be refused on T8142. */
+	KUNIT_EXPECT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, 4, 1, 0x0a), -EBUSY);
+
+	/* Matching rate on DP-IN1 (source 4, HBR2=0x14) succeeds and enables DPTX_PCLK2. */
+	KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, 4, 1, 0x14), 0);
+	tx = readl(atcphy->regs.core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0);
+	KUNIT_EXPECT_TRUE(test, !!(tx & DPTX_PCLK1_ENABLE));
+	KUNIT_EXPECT_TRUE(test, !!(tx & DPTX_PCLK2_ENABLE));
+	KUNIT_EXPECT_EQ(test, (u32)FIELD_GET(DPTX_PCLK2_SELECT, tx), 1U);
+
+	/* Closing DP-IN0 keeps PCLK1+PCLK2 alive for DP-IN1; closing DP-IN1 shuts down AUSPLL. */
+	KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, 2, 0, 0), 0);
+	tx = readl(atcphy->regs.core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0);
+	KUNIT_EXPECT_TRUE(test, !!(tx & DPTX_PCLK1_ENABLE));
+	KUNIT_EXPECT_TRUE(test, !!(tx & DPTX_PCLK2_ENABLE));
+
+	KUNIT_ASSERT_EQ(test, apple_atc_dp_tunnel_rate_source(phy, 4, 1, 0), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->tunnel_clock_on);
+	tx = readl(atcphy->regs.core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0);
+	KUNIT_EXPECT_EQ(test, tx & (DPTX_PCLK1_ENABLE | DPTX_PCLK2_ENABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.core + T8122_DP_PCLK_STATUS) & ACIOPHY_AUSPLL_LOCK,
+			0U);
+}
+
 static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_t6030_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_clock_sources),
@@ -198,6 +283,7 @@ static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_pclk_gates),
 	KUNIT_CASE(atc_tunnel_phy_qualification),
 	KUNIT_CASE(atc_tunnel_wiring_gate),
+	KUNIT_CASE(atc_tunnel_t8142_dual_dpin_clocking),
 	{},
 };
 
