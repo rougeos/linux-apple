@@ -27,6 +27,8 @@ static struct apple_nvme *apple_nvme_test_anv(struct kunit *test,
 	anv->hw = hw;
 	anv->mmio_nvmmu = (__force void __iomem *)regs;
 	anv->adminq.is_adminq = true;
+	mutex_init(&anv->pm.lock);
+	INIT_DELAYED_WORK(&anv->pm.idle_dwork, apple_nvme_pm_idle_work);
 	spin_lock_init(&anv->lock);
 	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -1066,6 +1068,228 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+struct apple_nvme_pm_test_log {
+	struct nvme_command cmds[8];
+	unsigned int count;
+	int next_ret;
+};
+
+static struct apple_nvme_pm_test_log *apple_nvme_pm_cur_log;
+
+static int apple_nvme_pm_test_submit(struct apple_nvme *anv,
+				     struct nvme_command *cmd)
+{
+	struct apple_nvme_pm_test_log *log = apple_nvme_pm_cur_log;
+
+	if (log && log->count < ARRAY_SIZE(log->cmds))
+		log->cmds[log->count++] = *cmd;
+	return log ? log->next_ret : 0;
+}
+
+static void apple_nvme_test_pm_cmd_construction(struct kunit *test)
+{
+	struct nvme_command cmd;
+	const u8 *raw = (const u8 *)&cmd;
+	size_t i;
+
+	/* Set Features (0x09), FID=0x02 (Power Management), PS 0..31 */
+	KUNIT_EXPECT_EQ(test, apple_nvme_build_set_power_state_cmd(&cmd, 0), 0);
+	KUNIT_EXPECT_EQ(test, cmd.features.opcode, (u8)nvme_admin_set_features);
+	KUNIT_EXPECT_EQ(test, cmd.features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.fid), (u32)0x02);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.dword11), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_build_set_power_state_cmd(&cmd, 31), 0);
+	KUNIT_EXPECT_EQ(test, cmd.features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.fid), (u32)0x02);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.dword11), 31U);
+
+	/* Out-of-range power state (>31) must be rejected cleanly */
+	KUNIT_EXPECT_EQ(test, apple_nvme_build_set_power_state_cmd(&cmd, 32), -EINVAL);
+
+	/* Apple vendor Set Features (0x09), FID=0xC3 (Power Budget Index) */
+	apple_nvme_build_set_power_budget_cmd(&cmd, 0x00000003);
+	KUNIT_EXPECT_EQ(test, cmd.features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.fid), (u32)0xC3);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmd.features.dword11), 3U);
+
+	/* Apple vendor Prepare For Shutdown / Sleep (Opcode=0xCC, no payload) */
+	apple_nvme_build_prepare_shutdown_cmd(&cmd);
+	KUNIT_EXPECT_EQ(test, cmd.common.opcode, (u8)0xCC);
+	for (i = 1; i < sizeof(cmd); i++)
+		KUNIT_EXPECT_EQ(test, raw[i], (u8)0);
+}
+
+static void apple_nvme_test_pm_idle_active_transitions(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_pm_test_log log = {};
+	unsigned int saved_idle_ps = ans_idle_ps;
+
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	anv->ctrl.npss = 2;
+	apple_nvme_enable_queue(&anv->adminq);
+	anv->pm.submit_admin = apple_nvme_pm_test_submit;
+	apple_nvme_pm_cur_log = &log;
+
+	/* Requested PS=5 clamps cleanly to ctrl.npss=2 on idle entry */
+	ans_idle_ps = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), 0);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_IDLE_LOW_POWER);
+	KUNIT_EXPECT_EQ(test, anv->pm.current_ps, (u8)2);
+	KUNIT_ASSERT_EQ(test, log.count, 1U);
+	KUNIT_EXPECT_EQ(test, log.cmds[0].features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[0].features.fid), (u32)0x02);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[0].features.dword11), 2U);
+
+	/* Repeated idle entry at same PS is a no-op */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 1U);
+
+	/* Transition low-power idle -> active (PS=0) */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_exit_idle(anv), 0);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_ACTIVE);
+	KUNIT_EXPECT_EQ(test, anv->pm.current_ps, (u8)0);
+	KUNIT_ASSERT_EQ(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, log.cmds[1].features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[1].features.fid), (u32)0x02);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[1].features.dword11), 0U);
+
+	/* Apply Apple vendor Power Budget Index (FID=0xC3) */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_set_power_budget(anv, 4), 0);
+	KUNIT_EXPECT_TRUE(test, anv->pm.budget_applied);
+	KUNIT_EXPECT_EQ(test, anv->pm.current_budget, 4U);
+	KUNIT_ASSERT_EQ(test, log.count, 3U);
+	KUNIT_EXPECT_EQ(test, log.cmds[2].features.opcode, (u8)0x09);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[2].features.fid), (u32)0xC3);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[2].features.dword11), 4U);
+
+	/* Idempotent budget re-application sends nothing */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_set_power_budget(anv, 4), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 3U);
+
+	ans_idle_ps = saved_idle_ps;
+	apple_nvme_pm_cur_log = NULL;
+}
+
+static void apple_nvme_test_pm_blocks_active_io_and_recovery(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_pm_test_log log = {};
+	unsigned int saved_idle_ps = ans_idle_ps;
+
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	apple_nvme_enable_queue(&anv->adminq);
+	anv->pm.submit_admin = apple_nvme_pm_test_submit;
+	apple_nvme_pm_cur_log = &log;
+	ans_idle_ps = 1;
+
+	/* Active I/O blocks transition to low-power state */
+	WRITE_ONCE(anv->irq_inflight, 2);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), -EBUSY);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_ACTIVE);
+	KUNIT_EXPECT_EQ(test, log.count, 0U);
+	WRITE_ONCE(anv->irq_inflight, 0);
+
+	/* Pending error recovery blocks transition */
+	set_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), -EBUSY);
+	KUNIT_EXPECT_EQ(test, log.count, 0U);
+	clear_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+
+	/* Non-live controller state blocks transition */
+	anv->ctrl.state = NVME_CTRL_RESETTING;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), -EBUSY);
+	KUNIT_EXPECT_EQ(test, log.count, 0U);
+	anv->ctrl.state = NVME_CTRL_LIVE;
+
+	/* Once idle and healthy, transition succeeds */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), 0);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_IDLE_LOW_POWER);
+	KUNIT_EXPECT_EQ(test, log.count, 1U);
+
+	ans_idle_ps = saved_idle_ps;
+	apple_nvme_pm_cur_log = NULL;
+}
+
+static void apple_nvme_test_pm_sleep_prepare_opcode(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_pm_test_log log = {};
+
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	apple_nvme_enable_queue(&anv->adminq);
+	anv->pm.submit_admin = apple_nvme_pm_test_submit;
+	apple_nvme_pm_cur_log = &log;
+
+	/* Allowed during shutdown path even after removing=true */
+	WRITE_ONCE(anv->removing, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_prepare_shutdown(anv), 0);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_SLEEP_PREPARED);
+	KUNIT_ASSERT_EQ(test, log.count, 1U);
+	KUNIT_EXPECT_EQ(test, log.cmds[0].common.opcode, (u8)0xCC);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[0].common.cdw10), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(log.cmds[0].common.cdw11), 0U);
+
+	/* Skipped gracefully when fenced or adminq disabled */
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_PREPARED);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_prepare_shutdown(anv), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 1U);
+
+	apple_nvme_pm_cur_log = NULL;
+}
+
+static void apple_nvme_test_pm_unsupported_fallback(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_pm_test_log log = {};
+	unsigned int saved_idle_ps = ans_idle_ps;
+
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	apple_nvme_enable_queue(&anv->adminq);
+	anv->pm.submit_admin = apple_nvme_pm_test_submit;
+	apple_nvme_pm_cur_log = &log;
+	ans_idle_ps = 1;
+
+	/* Firmware returning NVME_SC_INVALID_OPCODE on FID=0x02 latches unsupported cleanly */
+	log.next_ret = NVME_SC_INVALID_OPCODE | NVME_STATUS_DNR;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), 0);
+	KUNIT_EXPECT_TRUE(test, anv->pm.ps_unsupported);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_ACTIVE);
+	KUNIT_EXPECT_EQ(test, log.count, 1U);
+	/* Subsequent attempts do not re-submit */
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_enter_idle(anv), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 1U);
+
+	/* Firmware returning NVME_SC_INVALID_FIELD on FID=0xC3 latches unsupported cleanly */
+	log.next_ret = NVME_SC_INVALID_FIELD;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_set_power_budget(anv, 2), 0);
+	KUNIT_EXPECT_TRUE(test, anv->pm.budget_unsupported);
+	KUNIT_EXPECT_FALSE(test, anv->pm.budget_applied);
+	KUNIT_EXPECT_EQ(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_set_power_budget(anv, 2), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 2U);
+
+	/* Firmware returning -EIO on Opcode=0xCC never blocks sleep/shutdown and latches */
+	log.next_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_prepare_shutdown(anv), 0);
+	KUNIT_EXPECT_TRUE(test, anv->pm.prepare_unsupported);
+	KUNIT_EXPECT_EQ(test, anv->pm.state, APPLE_NVME_PM_ACTIVE);
+	KUNIT_EXPECT_EQ(test, log.count, 3U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_prepare_shutdown(anv), 0);
+	KUNIT_EXPECT_EQ(test, log.count, 3U);
+
+	/* Reset unsupported flag and verify NVME_SC_INVALID_OPCODE on 0xCC too */
+	anv->pm.prepare_unsupported = false;
+	log.next_ret = NVME_SC_INVALID_OPCODE;
+	KUNIT_EXPECT_EQ(test, apple_nvme_pm_prepare_shutdown(anv), 0);
+	KUNIT_EXPECT_TRUE(test, anv->pm.prepare_unsupported);
+	KUNIT_EXPECT_EQ(test, log.count, 4U);
+
+	ans_idle_ps = saved_idle_ps;
+	apple_nvme_pm_cur_log = NULL;
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -1080,6 +1304,11 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_irq_polled_io_defers_to_timer),
 	KUNIT_CASE(apple_nvme_test_late_cqe_lockless_wait),
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
+	KUNIT_CASE(apple_nvme_test_pm_cmd_construction),
+	KUNIT_CASE(apple_nvme_test_pm_idle_active_transitions),
+	KUNIT_CASE(apple_nvme_test_pm_blocks_active_io_and_recovery),
+	KUNIT_CASE(apple_nvme_test_pm_sleep_prepare_opcode),
+	KUNIT_CASE(apple_nvme_test_pm_unsupported_fallback),
 	{}
 };
 
