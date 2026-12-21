@@ -138,3 +138,13 @@ config ARM_APPLE_CPUIDLE
 	select CPU_IDLE_MULTIPLE_DRIVERS
 	help
 	  Select this to enable cpuidle on Apple SoCs.
+
+config ARM_APPLE_CPUIDLE_KUNIT_TEST
+	bool "KUnit tests for Apple SoC CPU idle driver" if !KUNIT_ALL_TESTS
+	depends on ARM_APPLE_CPUIDLE && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for Apple Silicon CPU idle Generation A (M1-M3 CYC_OVRD /
+	  SIQ_CFG) and Generation B (M4/M5 SIQ_CFG + idle-ctl + spurious IPI_SR
+	  WFI recovery) state machines without executing unemulated Apple system
+	  registers.
