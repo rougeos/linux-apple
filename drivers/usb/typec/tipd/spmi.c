@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/irqdomain.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -943,7 +944,7 @@ static int sn201202x_wake_poll(struct sn201202x *sn, bool poll)
 
 static int sn201202x_wake(struct sn201202x *sn)
 {
-	return sn201202x_wake_poll(sn, sn->polled);
+	return sn201202x_wake_poll(sn, sn->polled || sn->legacy_irq);
 }
 
 /* For the commands the core gives only to a controller just woken */
@@ -975,7 +976,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_runtime_suspend(struct device *dev
 	reinit_completion(&sn->sleep_completion);
 	if (spmi_command_sleep(sn->sdev))
 		goto retry;
-	if (!sn->polled &&
+	if (!sn->polled && !sn->legacy_irq &&
 	    !wait_for_completion_timeout(&sn->sleep_completion, msecs_to_jiffies(100))) {
 		/*
 		 * It accepted SLEEP, so it may be asleep without having
@@ -1246,6 +1247,52 @@ VISIBLE_IF_KUNIT int sn201202x_select_irq_get(struct device_node *np,
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_select_irq_get);
 
+VISIBLE_IF_KUNIT int sn201202x_rtpc_irqs_get(struct device_node *np,
+					     int *irq_sleep, int *irq_wake,
+					     bool *legacy_irq)
+{
+	int sleep_idx, wake_idx, sleep_irq, wake_irq;
+
+	*irq_sleep = 0;
+	*irq_wake = 0;
+	*legacy_irq = false;
+
+	if (!np)
+		return -EINVAL;
+
+	sleep_idx = of_property_match_string(np, "interrupt-names", "sleep");
+	wake_idx = of_property_match_string(np, "interrupt-names", "wake");
+	if (sleep_idx < 0 || wake_idx < 0) {
+		if ((sleep_idx == -EINVAL || sleep_idx == -ENODATA || sleep_idx >= 0) &&
+		    (wake_idx == -EINVAL || wake_idx == -ENODATA || wake_idx >= 0)) {
+			/*
+			 * Missing RTPC sleep/wake IRQ lines: fall back to
+			 * legacy IRQ handling without RTPC.
+			 */
+			*legacy_irq = true;
+			return 0;
+		}
+		return sleep_idx < 0 ? sleep_idx : wake_idx;
+	}
+
+	sleep_irq = of_irq_get(np, sleep_idx);
+	if (sleep_irq < 0)
+		return sleep_irq;
+	if (!sleep_irq)
+		return -EINVAL;
+
+	wake_irq = of_irq_get(np, wake_idx);
+	if (wake_irq <= 0) {
+		irq_dispose_mapping(sleep_irq);
+		return wake_irq < 0 ? wake_irq : -EINVAL;
+	}
+
+	*irq_sleep = sleep_irq;
+	*irq_wake = wake_irq;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_rtpc_irqs_get);
+
 static int sn201202x_probe(struct spmi_device *device)
 {
 	const struct of_device_id *match;
@@ -1306,12 +1353,11 @@ static int sn201202x_probe(struct spmi_device *device)
 						      &sn->select_polled);
 		if (irq_select < 0)
 			return irq_select;
-		irq_sleep = of_irq_get_byname(device->dev.of_node, "sleep");
-		if (irq_sleep < 0)
-			return irq_sleep;
-		irq_wake = of_irq_get_byname(device->dev.of_node, "wake");
-		if (irq_wake < 0)
-			return irq_wake;
+		ret = sn201202x_rtpc_irqs_get(device->dev.of_node,
+					      &irq_sleep, &irq_wake,
+					      &sn->legacy_irq);
+		if (ret)
+			return ret;
 
 		if (!sn->select_polled) {
 			ret = devm_request_irq(&device->dev, irq_select, sn201202x_irq,
@@ -1319,14 +1365,16 @@ static int sn201202x_probe(struct spmi_device *device)
 			if (ret)
 				return ret;
 		}
-		ret = devm_request_irq(&device->dev, irq_sleep, sn201202x_irq,
-				       0, NULL, &sn->sleep_completion);
-		if (ret)
-			return ret;
-		ret = devm_request_irq(&device->dev, irq_wake, sn201202x_irq,
-				       0, NULL, &sn->wake_completion);
-		if (ret)
-			return ret;
+		if (!sn->legacy_irq) {
+			ret = devm_request_irq(&device->dev, irq_sleep, sn201202x_irq,
+					       0, NULL, &sn->sleep_completion);
+			if (ret)
+				return ret;
+			ret = devm_request_irq(&device->dev, irq_wake, sn201202x_irq,
+					       0, NULL, &sn->wake_completion);
+			if (ret)
+				return ret;
+		}
 	}
 
 	/*
@@ -1343,7 +1391,7 @@ static int sn201202x_probe(struct spmi_device *device)
 	 * controller through runtime PM, select notification or not. Those
 	 * controllers keep their own system sleep path (a wake IRQ).
 	 */
-	sn->idle_sleep = !sn->polled &&
+	sn->idle_sleep = !sn->polled && !sn->legacy_irq &&
 			 (sn->select_polled ||
 			  device_property_read_bool(&device->dev, "apple,event-irq-in-sleep"));
 
@@ -1547,7 +1595,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 		dev_info(dev, "SLEEP: %d\n", err);
 	if (err)
 		goto out_resume;
-	if (!sn->polled &&
+	if (!sn->polled && !sn->legacy_irq &&
 	    !wait_for_completion_timeout(&sn->sleep_completion, msecs_to_jiffies(100))) {
 		err = -ETIMEDOUT;
 		goto out_wake;

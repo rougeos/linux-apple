@@ -2034,6 +2034,129 @@ static void sn201202x_select_irq_test(struct kunit *test)
 #endif
 }
 
+static void sn201202x_rtpc_legacy_irq_fallback_test(struct kunit *test)
+{
+#if !IS_ENABLED(CONFIG_OF_DYNAMIC)
+	kunit_skip(test, "CONFIG_OF_DYNAMIC not enabled");
+#else
+	static const char *const names_1irq[] = { "irq" };
+	static const char *const names_2irq[] = { "irq", "sleep" };
+	static const char *const names_3irq[] = { "irq", "sleep", "wake" };
+	static const u32 irqs_1irq[] = { 0 };
+	static const u32 irqs_2irq[] = { 0, 1 };
+	static const u32 irqs_3irq[] = { 0, 1, 2 };
+	struct device_node *ic, *legacy_1irq, *partial_2irq, *rtpc_3irq;
+	struct of_changeset *cs;
+	struct irq_domain *domain;
+	struct sn201202x_test *t;
+	int irq_sleep = -1, irq_wake = -1, ret;
+	bool legacy_irq = false;
+
+	if (!of_root)
+		kunit_skip(test, "no live device tree");
+
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	of_changeset_init(cs);
+
+	ic = of_changeset_create_node(cs, of_root, "sn201202x-rtpc-ic-test");
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, ic, "interrupt-controller"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, ic, "#interrupt-cells", 1), 0);
+
+	legacy_1irq = of_changeset_create_node(cs, ic, "legacy-1irq");
+	KUNIT_ASSERT_NOT_NULL(test, legacy_1irq);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string_array(cs, legacy_1irq,
+								 "interrupt-names",
+								 names_1irq,
+								 ARRAY_SIZE(names_1irq)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, legacy_1irq,
+							      "interrupts",
+							      irqs_1irq,
+							      ARRAY_SIZE(irqs_1irq)), 0);
+
+	partial_2irq = of_changeset_create_node(cs, ic, "partial-2irq");
+	KUNIT_ASSERT_NOT_NULL(test, partial_2irq);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string_array(cs, partial_2irq,
+								 "interrupt-names",
+								 names_2irq,
+								 ARRAY_SIZE(names_2irq)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, partial_2irq,
+							      "interrupts",
+							      irqs_2irq,
+							      ARRAY_SIZE(irqs_2irq)), 0);
+
+	rtpc_3irq = of_changeset_create_node(cs, ic, "rtpc-3irq");
+	KUNIT_ASSERT_NOT_NULL(test, rtpc_3irq);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string_array(cs, rtpc_3irq,
+								 "interrupt-names",
+								 names_3irq,
+								 ARRAY_SIZE(names_3irq)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, rtpc_3irq,
+							      "interrupts",
+							      irqs_3irq,
+							      ARRAY_SIZE(irqs_3irq)), 0);
+
+	ret = of_changeset_apply(cs);
+	if (ret) {
+		of_node_put(rtpc_3irq);
+		of_node_put(partial_2irq);
+		of_node_put(legacy_1irq);
+		of_node_put(ic);
+		of_changeset_destroy(cs);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_changeset_cleanup,
+							cs), 0);
+	of_node_put_kunit(test, ic);
+	of_node_put_kunit(test, legacy_1irq);
+	of_node_put_kunit(test, partial_2irq);
+	of_node_put_kunit(test, rtpc_3irq);
+
+	/* Missing sleep/wake IRQs must fall back cleanly to legacy IRQ handling. */
+	KUNIT_EXPECT_EQ(test, sn201202x_rtpc_irqs_get(legacy_1irq, &irq_sleep,
+						      &irq_wake, &legacy_irq), 0);
+	KUNIT_EXPECT_TRUE(test, legacy_irq);
+	KUNIT_EXPECT_EQ(test, irq_sleep, 0);
+	KUNIT_EXPECT_EQ(test, irq_wake, 0);
+
+	/* Partial RTPC (missing wake) must also fall back without leaking mappings. */
+	legacy_irq = false;
+	KUNIT_EXPECT_EQ(test, sn201202x_rtpc_irqs_get(partial_2irq, &irq_sleep,
+						      &irq_wake, &legacy_irq), 0);
+	KUNIT_EXPECT_TRUE(test, legacy_irq);
+	KUNIT_EXPECT_EQ(test, irq_sleep, 0);
+	KUNIT_EXPECT_EQ(test, irq_wake, 0);
+
+	/* Complete 3-IRQ RTPC defers before domain registration, then maps both IRQs. */
+	KUNIT_EXPECT_EQ(test, sn201202x_rtpc_irqs_get(rtpc_3irq, &irq_sleep,
+						      &irq_wake, &legacy_irq), -EPROBE_DEFER);
+	KUNIT_EXPECT_FALSE(test, legacy_irq);
+
+	domain = irq_domain_create_linear(of_fwnode_handle(ic), 8, &irq_domain_simple_ops, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_irq_domain_remove,
+							domain), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_rtpc_irqs_get(rtpc_3irq, &irq_sleep,
+						      &irq_wake, &legacy_irq), 0);
+	KUNIT_EXPECT_FALSE(test, legacy_irq);
+	KUNIT_EXPECT_GT(test, irq_sleep, 0);
+	KUNIT_EXPECT_GT(test, irq_wake, 0);
+	if (irq_sleep > 0)
+		irq_dispose_mapping(irq_sleep);
+	if (irq_wake > 0)
+		irq_dispose_mapping(irq_wake);
+
+	/* Suspend under legacy_irq mode must not time out awaiting an absent sleep IRQ. */
+	t = __sn201202x_test_port(test, false);
+	t->sn.legacy_irq = true;
+	t->sleep_unconfirmed = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+#endif
+}
+
 static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_failed_wakeup_test),
@@ -2091,6 +2214,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_from_idle_failed_wakeup_test),
 	KUNIT_CASE(sn201202x_watched_sleep_from_idle_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
+	KUNIT_CASE(sn201202x_rtpc_legacy_irq_fallback_test),
 	{}
 };
 

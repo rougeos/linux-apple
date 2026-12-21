@@ -484,6 +484,11 @@ struct tps6598x {
 	bool boot_s0_deferred;
 	bool boot_no_debounce;
 	bool boot_usbw_due;
+	/* Forced USB device role (UFPf) blocks sleep SSPS transitions */
+	bool ufp_forced;
+	/* 10 s USB enumeration window (tUSBTimeout) skips sleep SSPS transitions */
+	bool usb_bringup_active;
+	unsigned long usb_bringup_until;
 };
 
 /* TPS_REG_USB4_STATUS */
@@ -604,6 +609,8 @@ struct sn201202x {
 	struct cd321x cd;
 	bool polled;
 	bool select_polled;
+	/* DT omitted RTPC sleep/wake IRQs: fall back to legacy IRQ + polled wake */
+	bool legacy_irq;
 	/* Sleeps while idle: its event interrupt stays live while it sleeps */
 	bool idle_sleep;
 	struct completion select_completion;
@@ -668,6 +675,8 @@ int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
  * command still running after that does not end on its own.
  */
 #define TPS_CMD_MAX_MS			5000
+/* USB enumeration window after role activation before sleep SSPS is allowed (tUSBTimeout) */
+#define CD321X_USB_BRINGUP_TIMEOUT_MS	10000
 int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy);
 int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
@@ -730,6 +739,10 @@ unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
 int devm_tps6598_psy_register(struct tps6598x *tps);
 void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
+int sn201202x_rtpc_irqs_get(struct device_node *np, int *irq_sleep,
+			    int *irq_wake, bool *legacy_irq);
+int cd321x_ssps_sleep_blocker(const struct tps6598x *tps, u8 target_state,
+			      unsigned long now);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
 void cd321x_init_work(struct cd321x *cd321x);
