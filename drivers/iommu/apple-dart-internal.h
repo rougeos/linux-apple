@@ -709,6 +709,8 @@ struct apple_dart_master_cfg {
 	/* Intersection of DART capabilitles */
 	u32 supports_bypass : 1;
 	u32 locked : 1;
+	u8 rpm_linked_mask;
+	u8 rpm_held_mask;
 
 	/*
 	 * DMA aperture start and end to be overridden by "iommus"' phandle
@@ -719,6 +721,8 @@ struct apple_dart_master_cfg {
 
 	struct apple_dart_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 };
+static_assert(MAX_DARTS_PER_DEVICE <=
+	      BITS_PER_TYPE(((struct apple_dart_master_cfg *)0)->rpm_held_mask));
 
 /* apple-dart-core.c */
 extern struct platform_driver apple_dart_driver;
