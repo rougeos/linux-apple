@@ -2508,6 +2508,292 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
 }
 
+#define V27_WIRE_MAX_CALLS	8
+
+struct v27_wire_call {
+	char tag[4];
+	u32 in_len;
+	u32 out_len;
+	u8 in_data[16];
+	u8 out_prefill[16];
+};
+
+struct v27_wire_test {
+	struct apple_dcp dcp;
+	struct work_struct ack_work;
+	u64 pending_ack;
+	bool has_pending_ack;
+	struct v27_wire_call calls[V27_WIRE_MAX_CALLS];
+	unsigned int n_calls;
+	bool leave_a538_unwritten;
+	u32 a538_status;
+	u8 a539_reply[4];
+	u32 a527_status;
+};
+
+static void v27_wire_test_ack_work(struct work_struct *work)
+{
+	struct v27_wire_test *wt = container_of(work, struct v27_wire_test, ack_work);
+
+	if (wt->has_pending_ack) {
+		wt->has_pending_ack = false;
+		iomfb_recv_msg(&wt->dcp, wt->pending_ack);
+	}
+}
+
+static int v27_wire_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	struct v27_wire_test *wt = container_of(dcp, struct v27_wire_test, dcp);
+	enum dcp_context_id ctx = FIELD_GET(IOMFB_MSG_CONTEXT, message);
+	u16 offset = FIELD_GET(IOMFB_MSG_OFFSET, message);
+	struct dcp_packet_header *hdr;
+	u8 *in, *out;
+	char tag[4];
+
+	if (endpoint != IOMFB_ENDPOINT || ctx != DCP_CONTEXT_CMD)
+		return 0;
+
+	hdr = (struct dcp_packet_header *)(dcp->shmem + offset);
+	in = (u8 *)(hdr + 1);
+	out = in + hdr->in_len;
+	tag[0] = hdr->tag[3];
+	tag[1] = hdr->tag[2];
+	tag[2] = hdr->tag[1];
+	tag[3] = hdr->tag[0];
+
+	if (wt->n_calls < V27_WIRE_MAX_CALLS) {
+		struct v27_wire_call *c = &wt->calls[wt->n_calls];
+
+		memcpy(c->tag, tag, 4);
+		c->in_len = hdr->in_len;
+		c->out_len = hdr->out_len;
+		if (hdr->in_len)
+			memcpy(c->in_data, in, min_t(u32, hdr->in_len, sizeof(c->in_data)));
+		if (hdr->out_len)
+			memcpy(c->out_prefill, out, min_t(u32, hdr->out_len, sizeof(c->out_prefill)));
+	}
+	wt->n_calls++;
+
+	if (!memcmp(tag, "A538", 4)) {
+		if (!wt->leave_a538_unwritten && hdr->out_len >= sizeof(__le32))
+			put_unaligned_le32(wt->a538_status, out);
+	} else if (!memcmp(tag, "A539", 4)) {
+		if (hdr->out_len >= sizeof(wt->a539_reply))
+			memcpy(out, wt->a539_reply, sizeof(wt->a539_reply));
+	} else if (!memcmp(tag, "A527", 4)) {
+		if (hdr->out_len >= sizeof(__le32))
+			put_unaligned_le32(wt->a527_status, out);
+	}
+
+	wt->pending_ack = FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
+			  FIELD_PREP(IOMFB_MSG_CONTEXT, ctx) | IOMFB_MSG_ACK;
+	wt->has_pending_ack = true;
+	schedule_work(&wt->ack_work);
+	return 0;
+}
+
+static void v27_wire_test_exit(void *data)
+{
+	struct v27_wire_test *wt = data;
+
+	cancel_work_sync(&wt->ack_work);
+	iomfb_queue_stop(&wt->dcp);
+}
+
+static struct v27_wire_test *v27_wire_test_init(struct kunit *test)
+{
+	struct v27_wire_test *wt;
+	struct device *dev;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	wt = kunit_kzalloc(test, sizeof(*wt), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wt);
+
+	INIT_WORK(&wt->ack_work, v27_wire_test_ack_work);
+	wt->dcp.dev = dev;
+	wt->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	wt->dcp.v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, wt->dcp.v27_methods);
+	wt->dcp.hw.v27_blm_powergate_capable = true;
+	wt->dcp.main_display = true;
+	wt->dcp.panel.width_mm = 300;
+	wt->dcp.shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wt->dcp.shmem);
+
+	v27_test_queue_init(&wt->dcp);
+	INIT_WORK(&wt->dcp.vblank_wq, v27_idle_test_noop);
+	INIT_DELAYED_WORK(&wt->dcp.backlight.retry_work, v27_idle_test_noop);
+	wt->dcp.test_send = v27_wire_test_send;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_wire_test_exit, wt), 0);
+	return wt;
+}
+
+static void v27_clamshell_3state_a537_a538_prefill_test(struct kunit *test)
+{
+	struct v27_wire_test *wt = v27_wire_test_init(test);
+	struct apple_dcp *dcp = &wt->dcp;
+
+	/* Verify 3-state lid mapping. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_clamshell_from_lid(-1), DCP_V27_CLAMSHELL_ABSENT);
+	KUNIT_EXPECT_EQ(test, dcp_v27_clamshell_from_lid(0), DCP_V27_CLAMSHELL_OPEN);
+	KUNIT_EXPECT_EQ(test, dcp_v27_clamshell_from_lid(1), DCP_V27_CLAMSHELL_CLOSED);
+
+	/* Invalid enum value (> 2) rejected without sending any RPC. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_set_clamshell_state(dcp, (enum dcp_v27_clamshell_state)3),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, wt->n_calls, 0U);
+
+	/* State OPEN: set and commit succeeds. */
+	wt->a538_status = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_v27_set_clamshell_state(dcp, DCP_V27_CLAMSHELL_OPEN), 0);
+	KUNIT_ASSERT_EQ(test, wt->n_calls, 2U);
+	KUNIT_EXPECT_MEMEQ(test, wt->calls[0].tag, "A537", 4);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].in_len, 4U);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].out_len, 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[0].in_data), 1U);
+	KUNIT_EXPECT_MEMEQ(test, wt->calls[1].tag, "A538", 4);
+	KUNIT_EXPECT_EQ(test, wt->calls[1].in_len, 0U);
+	KUNIT_EXPECT_EQ(test, wt->calls[1].out_len, 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[1].out_prefill),
+			DCP_V27_CLAMSHELL_COMMIT_PREFILL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->v27_clamshell_state), (u8)DCP_V27_CLAMSHELL_OPEN);
+
+	/* State CLOSED: set and commit succeeds. */
+	wt->n_calls = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_v27_set_clamshell_state(dcp, DCP_V27_CLAMSHELL_CLOSED), 0);
+	KUNIT_ASSERT_EQ(test, wt->n_calls, 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[0].in_data), 2U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->v27_clamshell_state), (u8)DCP_V27_CLAMSHELL_CLOSED);
+
+	/* State ABSENT when commit leaves the prefill untouched fails with -EREMOTEIO. */
+	wt->n_calls = 0;
+	wt->leave_a538_unwritten = true;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_set_clamshell_state(dcp, DCP_V27_CLAMSHELL_ABSENT),
+			-EREMOTEIO);
+	KUNIT_ASSERT_EQ(test, wt->n_calls, 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[0].in_data), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->v27_clamshell_state), (u8)DCP_V27_CLAMSHELL_CLOSED);
+}
+
+static void v27_clamshell_shared_pipe_a539_test(struct kunit *test)
+{
+	struct v27_wire_test *wt = v27_wire_test_init(test);
+	struct apple_dcp *dcp = &wt->dcp;
+	bool shared = true;
+
+	/* Bit 0 clear (even with upper bits set) -> shared == false. */
+	wt->a539_reply[0] = 0xFE;
+	wt->a539_reply[1] = 0x01;
+	KUNIT_ASSERT_EQ(test, iomfb_v27_query_shared_pipe(dcp, &shared), 0);
+	KUNIT_ASSERT_EQ(test, wt->n_calls, 1U);
+	KUNIT_EXPECT_MEMEQ(test, wt->calls[0].tag, "A539", 4);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].in_len, 0U);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].out_len, 4U);
+	KUNIT_EXPECT_FALSE(test, shared);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_shared_pipe));
+
+	/* Bit 0 set -> shared == true. */
+	wt->n_calls = 0;
+	wt->a539_reply[0] = 0x01;
+	KUNIT_ASSERT_EQ(test, iomfb_v27_query_shared_pipe(dcp, &shared), 0);
+	KUNIT_EXPECT_TRUE(test, shared);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_shared_pipe));
+}
+
+static void v27_d575_hpd_second_external_and_tiled_echo_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_v27_hotplug_request *req;
+	u8 *out;
+	unsigned int i;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	out = kunit_kzalloc(test, DCP_V27_D575_OUT_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+
+	/* Valid tiled display info with second external display active. */
+	req->connected = cpu_to_le64(1);
+	for (i = 0; i < sizeof(req->tiled_display); i++)
+		req->tiled_display[i] = (u8)(0x20 + i);
+	req->second_external_display_state = 0x01;
+	req->tiled_display_null = 0x00;
+	memset(out, 0xCC, DCP_V27_D575_OUT_SIZE);
+
+	dcp_v27_handle_d575(dcp, req, out);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_hpd_state));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_second_external_active));
+	KUNIT_EXPECT_MEMEQ(test, out, req->tiled_display, DCP_V27_TILED_DISPLAY_INFO_SIZE);
+	/* Trailing padding byte must remain zero. */
+	KUNIT_EXPECT_EQ(test, out[DCP_V27_TILED_DISPLAY_INFO_SIZE], (u8)0);
+
+	/* tiled_info_is_null=1 + hpd_state=0 + second_external=0 clears output cleanly. */
+	req->connected = cpu_to_le64(0);
+	req->second_external_display_state = 0xFE; /* bit 0 clear */
+	req->tiled_display_null = 0x01;
+	memset(out, 0xAA, DCP_V27_D575_OUT_SIZE);
+
+	dcp_v27_handle_d575(dcp, req, out);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_hpd_state));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_second_external_active));
+	for (i = 0; i < DCP_V27_D575_OUT_SIZE; i++)
+		KUNIT_EXPECT_EQ(test, out[i], (u8)0);
+}
+
+static void v27_blm_powergate_a526_a527_wire_and_refusal_test(struct kunit *test)
+{
+	struct v27_wire_test *wt = v27_wire_test_init(test);
+	struct apple_dcp *dcp = &wt->dcp;
+	bool saved = dcp_v27_get_blm_powergate_param();
+
+	/* Default opt-in off: rejected with -EOPNOTSUPP, zero wire traffic. */
+	dcp_v27_set_blm_powergate_param(false);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_set_blm_powergate(dcp, true), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, wt->n_calls, 0U);
+
+	/* Opt-in on, but external dispext* pipe: strictly rejected, zero wire traffic. */
+	dcp_v27_set_blm_powergate_param(true);
+	dcp->external = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_set_blm_powergate(dcp, true), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, wt->n_calls, 0U);
+	dcp->external = false;
+
+	/* Opt-in on, internal panel: exports and applies property. */
+	KUNIT_ASSERT_TRUE(test, dcp_v27_blm_powergate_supported(dcp));
+	wt->a527_status = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_v27_set_blm_powergate(dcp, true), 0);
+	KUNIT_ASSERT_EQ(test, wt->n_calls, 2U);
+	KUNIT_EXPECT_MEMEQ(test, wt->calls[0].tag, "A526", 4);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].in_len, 8U);
+	KUNIT_EXPECT_EQ(test, wt->calls[0].out_len, 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[0].in_data),
+			DCP_V27_PROP_BLM_POWERGATE_ENABLE);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[0].in_data + 4), 1U);
+	KUNIT_EXPECT_MEMEQ(test, wt->calls[1].tag, "A527", 4);
+	KUNIT_EXPECT_EQ(test, wt->calls[1].in_len, 8U);
+	KUNIT_EXPECT_EQ(test, wt->calls[1].out_len, 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[1].in_data),
+			DCP_V27_PROP_BLM_POWERGATE_ENABLE);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(wt->calls[1].in_data + 4), 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_blm_powergate_enabled));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_blm_powergate_refused));
+
+	/* Firmware refusal on A527 latches refused non-fatally (crashed stays false). */
+	wt->n_calls = 0;
+	wt->a527_status = 4;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_set_blm_powergate(dcp, true), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->v27_blm_powergate_refused));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+
+	dcp_v27_set_blm_powergate_param(saved);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -2550,6 +2836,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
+	KUNIT_CASE(v27_clamshell_3state_a537_a538_prefill_test),
+	KUNIT_CASE(v27_clamshell_shared_pipe_a539_test),
+	KUNIT_CASE(v27_d575_hpd_second_external_and_tiled_echo_test),
+	KUNIT_CASE(v27_blm_powergate_a526_a527_wire_and_refusal_test),
 	{}
 };
 

@@ -1720,6 +1720,137 @@ static void dcp_s2r_t8142_v27_idle_cache_gate(struct kunit *test)
 	WRITE_ONCE(t8142_idle_cache, saved);
 }
 
+struct dcp_v27_dart_stub_state {
+	unsigned int on_calls;
+	unsigned int off_calls;
+	bool last_active;
+	int next_ret;
+};
+
+static struct dcp_v27_dart_stub_state dcp_v27_dart_stub;
+
+static int dcp_s2r_test_v27_dart_set_active(struct apple_dcp *dcp, bool active)
+{
+	(void)dcp;
+	if (active)
+		dcp_v27_dart_stub.on_calls++;
+	else
+		dcp_v27_dart_stub.off_calls++;
+	dcp_v27_dart_stub.last_active = active;
+	return dcp_v27_dart_stub.next_ret;
+}
+
+static void dcp_s2r_v27_d572_runtime_dart_refcount_test(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->s2r_dart_lock);
+	init_completion(&dcp->s2r_dart_done);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 300;
+	dcp_v27_dart_stub = (struct dcp_v27_dart_stub_state){};
+
+	kunit_activate_static_stub(test, dcp_v27_dart_set_active,
+				   dcp_s2r_test_v27_dart_set_active);
+
+	/* Spurious disable in v2 refcounted mode at refcnt 0 must not underflow or enable DART. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x00, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_underflows, 1U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 0U);
+
+	/* 0 -> 1 transition calls set_active(true) once. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x01, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.on_calls, 1U);
+
+	/* 1 -> 2 transition increments refcnt without redundant set_active(true). */
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x01, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 2U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 0U);
+
+	/* 2 -> 1 transition decrements refcnt without calling set_active(false). */
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x00, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 0U);
+
+	/* Failed 1 -> 0 transition keeps refcnt == 1 and returns non-zero status. */
+	dcp_v27_dart_stub.next_ret = -EIO;
+	KUNIT_EXPECT_NE(test, dcp_v27_dart_power(dcp, 0x00, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 1U);
+
+	/* Successful 1 -> 0 transition calls set_active(false) and drops refcnt to 0. */
+	dcp_v27_dart_stub.next_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x00, 0x01), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_refcnt, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 2U);
+
+	/* Direct mode (v2_assertion_mode=0): enable -> disable -> spurious disable guarded. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x01, 0x00), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.on_calls, 2U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x00, 0x00), 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_dart_active);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 3U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_power(dcp, 0x00, 0x00), 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_dart_underflows, 2U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_dart_stub.off_calls, 3U);
+}
+
+static void dcp_s2r_v27_blm_powergate_t8142_gate_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	bool saved = READ_ONCE(v27_blm_powergate);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->main_display = true;
+	dcp->panel.width_mm = 300;
+
+	/* Default opt-in off -> false even on disp0,t8142. */
+	WRITE_ONCE(v27_blm_powergate, false);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	/* Opt-in on + disp0,t8142 internal panel -> true. */
+	WRITE_ONCE(v27_blm_powergate, true);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	/* External dispext0/dispext1 (apple_dcp_hw_t8142_dcpext) -> NEVER enabled! */
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	/* Non-t8142 internal SoC (apple_dcp_hw_t8103) -> false. */
+	dcp->hw = apple_dcp_hw_t8103;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	/* Headless t8142 (no panel) -> false. */
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	/* Non-V27 firmware -> false. */
+	dcp->panel.width_mm = 300;
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_blm_powergate_supported(dcp));
+
+	WRITE_ONCE(v27_blm_powergate, saved);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1738,6 +1869,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_refusal_rollback),
 	KUNIT_CASE(dcp_s2r_t8103_dpms_idle_s2r_handoff),
 	KUNIT_CASE(dcp_s2r_t8142_v27_idle_cache_gate),
+	KUNIT_CASE(dcp_s2r_v27_d572_runtime_dart_refcount_test),
+	KUNIT_CASE(dcp_s2r_v27_blm_powergate_t8142_gate_test),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),

@@ -1559,6 +1559,209 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 	return ret;
 }
 
+/* Synchronous queued RPC helper for firmware-27 runtime control calls. */
+struct iomfb_v27_sync_rpc {
+	struct iomfb_transaction transaction;
+	struct kref ref;
+	struct completion done;
+	struct dcp_method_entry method;
+	u8 in_buf[16];
+	u8 out_buf[16];
+	u8 prefill[16];
+	u32 in_len;
+	u32 out_len;
+	int send_err;
+	bool has_prefill;
+	bool got_reply;
+};
+
+static void iomfb_v27_sync_rpc_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct iomfb_v27_sync_rpc, ref));
+}
+
+static void iomfb_v27_sync_rpc_release(struct iomfb_transaction *transaction)
+{
+	struct iomfb_v27_sync_rpc *rpc = container_of(transaction,
+						      struct iomfb_v27_sync_rpc,
+						      transaction);
+
+	complete(&rpc->done);
+	kref_put(&rpc->ref, iomfb_v27_sync_rpc_free);
+}
+
+static void iomfb_v27_sync_rpc_done(struct apple_dcp *dcp, void *out,
+				    void *cookie)
+{
+	struct iomfb_v27_sync_rpc *rpc = cookie;
+
+	(void)dcp;
+	if (!rpc->out_len) {
+		rpc->got_reply = true;
+	} else if (out) {
+		memcpy(rpc->out_buf, out, rpc->out_len);
+		rpc->got_reply = true;
+	}
+	complete(&rpc->done);
+}
+
+static void iomfb_v27_sync_rpc_start(struct apple_dcp *dcp,
+				     struct iomfb_transaction *transaction)
+{
+	struct iomfb_v27_sync_rpc *rpc = container_of(transaction,
+						      struct iomfb_v27_sync_rpc,
+						      transaction);
+	int ret;
+
+	if (rpc->has_prefill)
+		dcp->push_out_prefill = rpc->prefill;
+	ret = dcp_push_context(dcp, dcp_call_context(dcp, false),
+			       &rpc->method, rpc->in_len, rpc->out_len,
+			       rpc->in_len ? rpc->in_buf : NULL,
+			       iomfb_v27_sync_rpc_done, rpc, true);
+	dcp->push_out_prefill = NULL;
+	if (ret) {
+		rpc->send_err = ret;
+		complete(&rpc->done);
+	}
+}
+
+static int iomfb_v27_sync_rpc(struct apple_dcp *dcp, enum dcpep_method method_id,
+			      const void *in, u32 in_len,
+			      void *out, u32 out_len, const void *out_prefill)
+{
+	struct iomfb_v27_sync_rpc *rpc;
+	int ret;
+
+	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
+	    method_id >= dcpep_num_methods || !dcp->v27_methods[method_id].tag[0])
+		return -EOPNOTSUPP;
+	if (in_len > sizeof(rpc->in_buf) || out_len > sizeof(rpc->out_buf))
+		return -EINVAL;
+	if ((in_len && !in) || (out_len && !out))
+		return -EINVAL;
+
+	rpc = kzalloc_obj(*rpc);
+	if (!rpc)
+		return -ENOMEM;
+
+	kref_init(&rpc->ref);
+	init_completion(&rpc->done);
+	rpc->transaction.start = iomfb_v27_sync_rpc_start;
+	rpc->transaction.release = iomfb_v27_sync_rpc_release;
+	rpc->method = dcp->v27_methods[method_id];
+	rpc->in_len = in_len;
+	rpc->out_len = out_len;
+	if (in_len)
+		memcpy(rpc->in_buf, in, in_len);
+	if (out_len && out_prefill) {
+		memcpy(rpc->prefill, out_prefill, out_len);
+		rpc->has_prefill = true;
+	}
+
+	kref_get(&rpc->ref);
+	ret = iomfb_queue(dcp, &rpc->transaction);
+	if (ret) {
+		iomfb_v27_sync_rpc_release(&rpc->transaction);
+	} else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(1000))) {
+		ret = -ETIMEDOUT;
+	} else if (rpc->send_err) {
+		ret = rpc->send_err;
+	} else if (!rpc->got_reply) {
+		ret = -EIO;
+	} else if (out_len) {
+		memcpy(out, rpc->out_buf, out_len);
+	}
+
+	kref_put(&rpc->ref, iomfb_v27_sync_rpc_free);
+	return ret;
+}
+
+/* Update and commit the firmware-27 clamshell state. */
+int iomfb_v27_set_clamshell_state(struct apple_dcp *dcp,
+				  enum dcp_v27_clamshell_state state)
+{
+	__le32 prefill = cpu_to_le32(DCP_V27_CLAMSHELL_COMMIT_PREFILL);
+	__le32 state_le = cpu_to_le32((u32)state);
+	__le32 status_le = prefill;
+	int ret;
+
+	if (state > DCP_V27_CLAMSHELL_CLOSED)
+		return -EINVAL;
+
+	ret = iomfb_v27_sync_rpc(dcp, dcpep_pipe_set_476, &state_le,
+				 sizeof(state_le), NULL, 0, NULL);
+	if (ret)
+		return ret;
+
+	ret = iomfb_v27_sync_rpc(dcp, dcpep_v27_clamshell_commit, NULL, 0,
+				 &status_le, sizeof(status_le), &prefill);
+	if (ret)
+		return ret;
+
+	if (le32_to_cpu(status_le) != 0)
+		return -EREMOTEIO;
+
+	WRITE_ONCE(dcp->v27_clamshell_state, (u8)state);
+	return 0;
+}
+
+/* Query whether this firmware-27 display pipe is shared. */
+int iomfb_v27_query_shared_pipe(struct apple_dcp *dcp, bool *shared)
+{
+	u8 out[4] = {};
+	int ret;
+
+	if (!shared)
+		return -EINVAL;
+
+	ret = iomfb_v27_sync_rpc(dcp, dcpep_pipe_query_478, NULL, 0,
+				 out, sizeof(out), NULL);
+	if (ret)
+		return ret;
+
+	*shared = !!(out[0] & BIT(0));
+	WRITE_ONCE(dcp->v27_shared_pipe, *shared);
+	return 0;
+}
+
+/* Export and apply the firmware-27 backlight power-gating property. */
+int iomfb_v27_set_blm_powergate(struct apple_dcp *dcp, bool enable)
+{
+	struct dcp_v27_runtime_prop_req req = {
+		.prop_id = cpu_to_le32(DCP_V27_PROP_BLM_POWERGATE_ENABLE),
+		.value = cpu_to_le32(enable ? 1U : 0U),
+	};
+	__le32 status_le = cpu_to_le32(~0U);
+	int ret;
+
+	if (!dcp_v27_blm_powergate_supported(dcp))
+		return -EOPNOTSUPP;
+
+	ret = iomfb_v27_sync_rpc(dcp, dcpep_v27_export_runtime_prop,
+				 &req, sizeof(req), NULL, 0, NULL);
+	if (ret)
+		return ret;
+
+	ret = iomfb_v27_sync_rpc(dcp, dcpep_v27_apply_runtime_prop,
+				 &req, sizeof(req), &status_le,
+				 sizeof(status_le), NULL);
+	if (ret)
+		return ret;
+
+	if (le32_to_cpu(status_le) != 0) {
+		WRITE_ONCE(dcp->v27_blm_powergate_refused, true);
+		dev_warn(dcp->dev,
+			 "v27 backlight powergate (prop %u) refused: %#x\n",
+			 DCP_V27_PROP_BLM_POWERGATE_ENABLE,
+			 le32_to_cpu(status_le));
+		return -EREMOTEIO;
+	}
+
+	WRITE_ONCE(dcp->v27_blm_powergate_enabled, enable);
+	return 0;
+}
+
 #define DCP_V27_IDLE_CACHING_METHOD		138
 #define DCP_V27_IDLE_CACHING_METHOD_REPLAY	2
 #define DCP_V27_SWAP_INTENT_IDLE_CACHE		8

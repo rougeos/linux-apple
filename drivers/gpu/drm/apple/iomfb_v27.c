@@ -95,20 +95,12 @@ void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 	wire->unknown_output_null = request->unknown_output_null;
 }
 
-struct dcp_h17p_hotplug_request {
-	__le64 connected;
-	u8 tiled_display[0x4c];
-	u8 tiled_display_null;
-	u8 padding[3];
-} __packed;
-
 struct dcp_h17p_swap_info_request {
 	u8 swap_info[0xe0];
 	u8 swap_info_null;
 	u8 padding[3];
 } __packed;
 
-static_assert(sizeof(struct dcp_h17p_hotplug_request) == 0x58);
 static_assert(sizeof(struct dcp_h17p_swap_info_request) == 0xe4);
 
 static_assert(sizeof(struct dc_swap_complete_resp_h17p) == 0x730);
@@ -182,6 +174,9 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
 	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A449", dcpep_v27_peer_a449),
+	IOMFB_METHOD("A488", dcpep_v27_clamshell_commit),
+	IOMFB_METHOD("A476", dcpep_v27_export_runtime_prop),
+	IOMFB_METHOD("A477", dcpep_v27_apply_runtime_prop),
 };
 
 /*
@@ -265,6 +260,10 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	/* Block set/get: dcp_panel_clear_layer0_curve(). */
 	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
 	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
+	/* Clamshell commit and runtime property export/apply. */
+	IOMFB_METHOD("A538", dcpep_v27_clamshell_commit),
+	IOMFB_METHOD("A526", dcpep_v27_export_runtime_prop),
+	IOMFB_METHOD("A527", dcpep_v27_apply_runtime_prop),
 };
 
 /*
@@ -339,6 +338,9 @@ static const struct dcp_method_entry dcp_methods_27_2_h17p[dcpep_num_methods] = 
 	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
 	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
 	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
+	IOMFB_METHOD("A538", dcpep_v27_clamshell_commit),
+	IOMFB_METHOD("A526", dcpep_v27_export_runtime_prop),
+	IOMFB_METHOD("A527", dcpep_v27_apply_runtime_prop),
 };
 
 /*
@@ -679,48 +681,66 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-/*
- * D572, as on H17P: the firmware powers the display DART's streams with it, 0 when it's done
- * with the display. Only a sleep's stop acts on it (dcp_s2r_dart_power()).
- */
+/* Toggle display DART streams on request from firmware-27. */
 static bool trampoline_dart_power_v27(struct apple_dcp *dcp, int tag,
 				      void *out, void *in)
 {
 	const struct dcp_packet_header *header = in - sizeof(*header);
+	u32 status = 0;
 
-	if (header->in_len >= sizeof(u32))
-		dcp_s2r_dart_power(dcp, get_unaligned_le32(in));
+	trace_iomfb_callback(dcp, tag, __func__);
+	if (header->in_len >= sizeof(struct dcp_v27_dart_power_req)) {
+		const struct dcp_v27_dart_power_req *req = in;
 
-	return trampoline_zero(dcp, tag, out, in);
+		status = dcp_v27_dart_power(dcp, req->enable, req->v2_assertion_mode);
+	}
+	if (header->out_len >= sizeof(__le32))
+		put_unaligned_le32(status, out);
+	return true;
 }
 
-static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
-				    void *out, void *in)
+void dcp_v27_handle_d575(struct apple_dcp *dcp,
+			 const struct dcp_v27_hotplug_request *request, void *out)
 {
-	const struct dcp_h17p_hotplug_request *request = in;
+	u64 hpd_state = le64_to_cpu(request->connected);
+	bool second_ext = !!(request->second_external_display_state & BIT(0));
+	bool tiled_null = !!(request->tiled_display_null & BIT(0));
+
+	WRITE_ONCE(dcp->v27_hpd_state, !!hpd_state);
+	WRITE_ONCE(dcp->v27_second_external_active, second_ext);
 
 	/* The opt-in peer allocator needs the firmware's tiling metadata to verify
 	 * the VFTG relationship before implementing its framebuffer lifecycle.
 	 * Keep both halves: the endpoint IDs are at the end of this payload.
 	 */
 	if (dcp->peer_reserved || dcp->peer_owner) {
-		dev_info(dcp->dev, "peer HPD connected=%llu null=%u head=%*ph\n",
-			 le64_to_cpu(request->connected), request->tiled_display_null,
+		dev_info(dcp->dev, "peer HPD connected=%llu second_ext=%u null=%u head=%*ph\n",
+			 hpd_state, second_ext, tiled_null,
 			 40, request->tiled_display);
-		dev_info(dcp->dev, "peer HPD tail=%*ph\n", 36,
+		dev_info(dcp->dev, "peer HPD tail=%*ph\n", 35,
 			 request->tiled_display + 40);
 	}
-	if (!(request->tiled_display_null & 1) && request->connected &&
+	if (!tiled_null && hpd_state &&
 	    !(get_unaligned_le32(request->tiled_display + 0xc) & BIT(3)))
 		dcp_peer_display_ids_v27(dcp,
 			get_unaligned_le32(request->tiled_display + 0x3b),
 			get_unaligned_le32(request->tiled_display + 0x47));
-	if (!(request->tiled_display_null & 1))
-		memcpy(out, request->tiled_display,
-		       sizeof(request->tiled_display));
+
+	memset(out, 0, DCP_V27_D575_OUT_SIZE);
+	if (!tiled_null)
+		memcpy(out, request->tiled_display, sizeof(request->tiled_display));
+
 	/* The V27 wake's mode set waits for the firmware's report of the panel */
-	if (request->connected && (dcp->v27_j714s || dcp->hw.v27_early_stop))
+	if (hpd_state && (dcp->v27_j714s || dcp->hw.v27_early_stop))
 		complete(&dcp->v27_wake_hotplug);
+}
+
+static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
+				    void *out, void *in)
+{
+	const struct dcp_v27_hotplug_request *request = in;
+
+	dcp_v27_handle_d575(dcp, request, out);
 	return trampoline_hotplug(dcp, tag, out, in);
 }
 

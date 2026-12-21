@@ -173,6 +173,70 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
 #define DCP_V27_IDLE_STATE_ACTIVE		4
 #define DCP_V27_IDLE_FENCE_REFRESH		6
 
+/* Firmware-27 clamshell states. */
+enum dcp_v27_clamshell_state {
+	DCP_V27_CLAMSHELL_ABSENT = 0,
+	DCP_V27_CLAMSHELL_OPEN = 1,
+	DCP_V27_CLAMSHELL_CLOSED = 2,
+};
+
+static inline enum dcp_v27_clamshell_state dcp_v27_clamshell_from_lid(int lid_closed)
+{
+	if (lid_closed < 0)
+		return DCP_V27_CLAMSHELL_ABSENT;
+	return lid_closed ? DCP_V27_CLAMSHELL_CLOSED : DCP_V27_CLAMSHELL_OPEN;
+}
+
+#define DCP_V27_CLAMSHELL_COMMIT_PREFILL	0xAAAAAAAAU
+
+/* Firmware-27 runtime property IDs. */
+#define DCP_V27_PROP_IDLE_CACHING_METHOD	138U
+#define DCP_V27_PROP_BLM_POWERGATE_ENABLE	206U
+
+struct dcp_v27_runtime_prop_req {
+	__le32 prop_id;
+	__le32 value;
+} __packed;
+static_assert(sizeof(struct dcp_v27_runtime_prop_req) == 8);
+
+/* Firmware-27 display DART power request. */
+struct dcp_v27_dart_power_req {
+	u8 enable;
+	u8 v2_assertion_mode;
+	u8 padding[2];
+} __packed;
+static_assert(sizeof(struct dcp_v27_dart_power_req) == 4);
+
+/* Firmware-27 hotplug notification payload. */
+#define DCP_V27_TILED_DISPLAY_INFO_SIZE		0x4b
+#define DCP_V27_D575_OUT_SIZE			0x4c
+
+struct dcp_v27_hotplug_request {
+	__le64 connected;
+	u8 tiled_display[DCP_V27_TILED_DISPLAY_INFO_SIZE];
+	u8 second_external_display_state;
+	u8 tiled_display_null;
+	u8 padding[3];
+} __packed;
+static_assert(sizeof(struct dcp_v27_hotplug_request) == 0x58);
+static_assert(offsetof(struct dcp_v27_hotplug_request, connected) == 0x00);
+static_assert(offsetof(struct dcp_v27_hotplug_request, tiled_display) == 0x08);
+static_assert(offsetof(struct dcp_v27_hotplug_request, second_external_display_state) == 0x53);
+static_assert(offsetof(struct dcp_v27_hotplug_request, tiled_display_null) == 0x54);
+
+int iomfb_v27_set_clamshell_state(struct apple_dcp *dcp,
+				  enum dcp_v27_clamshell_state state);
+int iomfb_v27_query_shared_pipe(struct apple_dcp *dcp, bool *shared);
+bool dcp_v27_blm_powergate_supported(struct apple_dcp *dcp);
+int iomfb_v27_set_blm_powergate(struct apple_dcp *dcp, bool enable);
+u32 dcp_v27_dart_power(struct apple_dcp *dcp, u8 enable_byte, u8 mode_byte);
+void dcp_v27_handle_d575(struct apple_dcp *dcp,
+			 const struct dcp_v27_hotplug_request *req, void *out);
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcp_v27_get_blm_powergate_param(void);
+void dcp_v27_set_blm_powergate_param(bool enable);
+#endif
+
 void iomfb_v27_idle_cache_work(struct work_struct *work);
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_retry(struct apple_dcp *dcp);
