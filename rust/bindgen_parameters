@@ -40,6 +40,11 @@
 # https://github.com/rust-lang/rust-bindgen/issues/3549
 --opaque-type sched_statistics
 
+# efi_guid_t is a 4-byte-aligned typedef over 1-byte-aligned guid_t;
+# Rust type aliases cannot carry alignment, so make it opaque to keep
+# its C alignment in containing structs (e.g. efi_signature_data_t).
+--opaque-type efi_guid_t
+
 # enums that appear in indirect function calls should specify a cfi type
 --newtype-enum fwctl_rpc_scope
 --with-attribute-custom-enum=fwctl_rpc_scope='#[cfi_encoding="15fwctl_rpc_scope"]'
