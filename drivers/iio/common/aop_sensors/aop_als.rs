@@ -440,30 +440,30 @@ impl Control {
     }
 
     /// Retries a calibration load that failed at probe, at most once per
-    /// idle window. Called with the stream locked from direct reads only, so
-    /// wake and resume paths never touch the filesystem. Reads that keep the
-    /// reports running also retry, so a reader polling faster than the idle
-    /// window cannot pin an uncalibrated stream. A blob found here is sent
-    /// by the start that follows; running reports are stopped first so the
-    /// blob goes out before the interval, as at probe.
-    fn retry_calibration(&self, stream: &mut Stream<Instant<Monotonic>>) {
+    /// idle window. Returns `true` when the sensor is calibrated (or does not
+    /// require a calibration blob, as on CT817) and `false` while still
+    /// uncalibrated. Called with the stream locked from direct reads only, so
+    /// wake and resume paths never touch the filesystem. A blob found here is
+    /// sent by the start that follows; running reports are stopped first so
+    /// the blob goes out before the interval, as at probe.
+    fn retry_calibration(&self, stream: &mut Stream<Instant<Monotonic>>) -> bool {
         if self.ct817 {
-            return;
+            return true;
         }
         let mut cal = self.calibration.lock();
         if cal.is_some() {
-            return;
+            return true;
         }
         let now = Instant::<Monotonic>::now();
         if stream
             .cal_retry_after
             .is_some_and(|after| (after - now).as_millis_ceil() > 0)
         {
-            return;
+            return false;
         }
         stream.cal_retry_after = Some(now + Delta::from_millis(DIRECT_IDLE_MS));
         let Ok(blob) = Self::load_calibration(&self.dev) else {
-            return;
+            return false;
         };
         dev_info!(self.dev, "loaded apple/aop-als-cal.bin after probe\n");
         *cal = Some(blob);
@@ -475,6 +475,7 @@ impl Control {
                 Err(_) => RunState::Unknown,
             };
         }
+        true
     }
 
     fn new(
@@ -1029,8 +1030,10 @@ impl State {
                     return Err(e);
                 }
             }
+            if !self.control.retry_calibration(&mut s) {
+                return Err(ENODATA);
+            }
             s.direct_readers += 1;
-            self.control.retry_calibration(&mut s);
             let was_running = s.run_state == RunState::Running;
             if let Err(e) = s.sync_with(self.control.as_ref(), || self.invalidate_samples()) {
                 s.direct_readers = s.direct_readers.saturating_sub(1);
