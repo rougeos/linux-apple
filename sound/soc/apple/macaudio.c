@@ -25,6 +25,7 @@
 #include <linux/module.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -36,6 +37,8 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
 #include <sound/core.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
@@ -481,6 +484,24 @@ struct macaudio_snd_data {
 static int please_blow_up_my_speakers;
 module_param(please_blow_up_my_speakers, int, 0644);
 MODULE_PARM_DESC(please_blow_up_my_speakers, "Deprecated: cannot bypass speaker admission or protection");
+
+static int speaker_protection_uid = -1;
+module_param(speaker_protection_uid, int, 0444);
+MODULE_PARM_DESC(speaker_protection_uid,
+		 "Numeric UID in init_user_ns allowed to lock and write speaker protection controls in addition to CAP_SYS_ADMIN (-1 disables)");
+
+static bool macaudio_spk_caller_allowed(void)
+{
+	kuid_t allowed;
+
+	if (capable(CAP_SYS_ADMIN))
+		return true;
+	if (speaker_protection_uid < 0)
+		return false;
+
+	allowed = make_kuid(&init_user_ns, (uid_t)speaker_protection_uid);
+	return uid_valid(allowed) && uid_eq(current_euid(), allowed);
+}
 
 /* "Speaker Protection" owns the speakers, not "Speaker Volume Unlock" */
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma)
@@ -2255,7 +2276,7 @@ static void macaudio_slk_select(struct macaudio_snd_data *ma, bool selected)
 	mutex_lock(&ma->volume_lock_mutex);
 	if (ma->spk_legacy_selected != selected) {
 		ma->spk_legacy_selected = selected;
-		dev_info(ma->card.dev, "Speaker Volume Unlock %s by the administrator\n",
+		dev_info(ma->card.dev, "Speaker Volume Unlock %s\n",
 			 selected ? "selected" : "deselected");
 		macaudio_vlimit_update(ma);
 	}
@@ -2291,8 +2312,14 @@ static int macaudio_spk_iface_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	if (ma->cfg->spk_v2_only && item != MACAUDIO_SPK_IFACE_LEASE)
 		return -EOPNOTSUPP;
-	/* The speakers are not a seat user's to hand over */
-	if (!capable(CAP_SYS_ADMIN))
+	/*
+	 * The speakers are not a seat user's to hand over. Selecting the lease
+	 * interface moves only toward silence/safe-floor until leased, so the
+	 * configured protection UID may enter it; switching back to legacy
+	 * Speaker Volume Unlock always requires CAP_SYS_ADMIN.
+	 */
+	if (item == MACAUDIO_SPK_IFACE_LEASE ? !macaudio_spk_caller_allowed()
+					     : !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
@@ -2347,7 +2374,7 @@ static int macaudio_spk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	if (ms != 0 && (ms < SPEAKER_LEASE_MIN_MS || ms > SPEAKER_LEASE_MAX_MS))
 		return -EINVAL;
 	/* The owner's file may have been handed on: each write is checked */
-	if (!capable(CAP_SYS_ADMIN))
+	if (!macaudio_spk_caller_allowed())
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
@@ -2439,7 +2466,7 @@ static int macaudio_spk_lock(struct snd_kcontrol *kcontrol, struct snd_ctl_file 
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 
 	/* The protection supervisor, not whoever has the seat's control device */
-	if (!capable(CAP_SYS_ADMIN))
+	if (!macaudio_spk_caller_allowed())
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
@@ -2500,7 +2527,7 @@ static int macaudio_spk_xover_put(struct snd_kcontrol *kcontrol,
 
 	if (val != 0 && val != 1)
 		return -EINVAL;
-	if (!capable(CAP_SYS_ADMIN))
+	if (!macaudio_spk_caller_allowed())
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
@@ -2524,7 +2551,7 @@ static int macaudio_spk_xover_lock(struct snd_kcontrol *kcontrol, struct snd_ctl
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	int ret = 0;
 
-	if (!capable(CAP_SYS_ADMIN))
+	if (!macaudio_spk_caller_allowed())
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
@@ -4801,6 +4828,9 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	if (val == 0 || val == 1)
 		return 0;
 
+	if (!macaudio_spk_caller_allowed())
+		return -EPERM;
+
 	if (val != SPEAKER_MAGIC_VALUE)
 		return -EINVAL;
 
@@ -4868,6 +4898,9 @@ static int macaudio_slk_lock(struct snd_kcontrol *kcontrol, struct snd_ctl_file 
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	if (!macaudio_spk_caller_allowed())
+		return -EPERM;
 
 	mutex_lock(&ma->volume_lock_mutex);
 
