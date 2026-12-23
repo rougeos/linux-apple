@@ -6911,7 +6911,6 @@ impl SepData {
     }
 
     fn bio_prepare_enrol(&self, arg: usize) -> Result<bio::Handled> {
-        bio::require_admin()?;
         bio::validate_enrol_start_arg(arg)?;
         self.require_linux_bio_lane()?;
         {
@@ -7042,7 +7041,6 @@ impl SepData {
             None
         };
         if cmd == bio::IOC_ENROL_START {
-            bio::require_admin()?;
             bio::validate_enrol_start_arg(arg)?;
             self.preflight_enrol(live_identity_count)?;
         }
@@ -7066,7 +7064,6 @@ impl SepData {
         // there; without this the request reported success and the print
         // kept matching.
         if cmd == bio::IOC_DELETE && self.touchid_started.load(Relaxed) {
-            bio::require_admin()?;
             let request: bio::Delete =
                 kernel::uaccess::UserSlice::new(kernel::uaccess::UserPtr::from_addr(arg), core::mem::size_of::<bio::Delete>())
                     .reader()
