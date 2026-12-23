@@ -1013,6 +1013,10 @@ static u64 reset_actlr(struct kvm_vcpu *vcpu, const struct sys_reg_desc *r)
 {
 	u64 actlr = read_sysreg(actlr_el1);
 
+	/* The guest turns TSO on itself, per thread */
+	if (cpus_have_final_cap(ARM64_HAS_TSO_APPLE))
+		actlr &= ~ACTLR_APPLE_TSO;
+
 	/* The guest turns the x86 flags on itself, per thread */
 	if (cpus_have_final_cap(ARM64_HAS_APFLG_APPLE))
 		actlr &= ~ACTLR_APPLE_APFLG;
