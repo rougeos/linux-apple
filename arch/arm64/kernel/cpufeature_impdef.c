@@ -48,12 +48,14 @@ static bool has_apple_tso(const struct arm64_cpu_capabilities *entry, int scope)
 
 	val = read_sysreg(actlr_el1);
 	write_sysreg(val ^ ACTLR_APPLE_TSO, actlr_el1);
+	isb();
 	if (!((val ^ read_sysreg(actlr_el1)) & ACTLR_APPLE_TSO)) {
 		pr_info_once("CPU advertises Apple TSO but it is broken, ignoring\n");
 		return false;
 	}
 
 	write_sysreg(val, actlr_el1);
+	isb();
 	return true;
 }
 
