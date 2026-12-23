@@ -1040,6 +1040,9 @@ impl State {
                     }
                 }
             }
+            if !self.control.ct817 && self.control.calibration.lock().is_none() {
+                return Err(ENODATA);
+            }
             s.direct_readers += 1;
             let was_running = s.run_state == RunState::Running;
             if let Err(e) = s.sync_with(self.control.as_ref(), || self.invalidate_samples()) {
