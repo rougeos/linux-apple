@@ -911,7 +911,6 @@ mod enrol_request_tests {
 }
 
 fn enrol_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    require_admin()?;
     let request: EnrolStart = UserSlice::new(user, core::mem::size_of::<EnrolStart>())
         .reader()
         .read()?;
@@ -1393,7 +1392,6 @@ pub(crate) fn idle_for_mutation(session: &Session) -> bool {
 }
 
 fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    require_admin()?;
     if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
@@ -1425,7 +1423,6 @@ fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 }
 
 fn delete_all(ctx: &mut Context<'_>) -> Result<Handled> {
-    require_admin()?;
     if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
