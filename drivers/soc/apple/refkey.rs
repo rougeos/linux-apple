@@ -415,19 +415,36 @@ impl SepData {
         // class 9 and key type 5.
         let (protection_class, key_type) = (9, refkey_key_type(self.profile.key_store));
 
+        // On a first boot where machine-secret runs before Touch ID, continue
+        // the bounded first-activation setup window across the initial
+        // designate/unlock; on later boots with an existing identity bag and
+        // missing machine ref-key, use the boot's one policy window instead.
+        // Drop both before creating the ref-key so a newly created key belongs
+        // strictly to the current boot policy.
+        let prepared = {
+            let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
+            if self.profile.key_store == profile::KeyStore::Variant5 {
+                // On variant 5 the ref-key is bound to the unlocked identity bag.
+                crate::xart_guard::policy_window(|| {
+                    if let Some(healthy) = self.sks_health_check(c"ref-key create") {
+                        let _ = self.sks_send(self.sks_req_change_lock_state(
+                            handle,
+                            LockState::Unlocked,
+                            secret,
+                            healthy,
+                        ));
+                    }
+                });
+                true
+            } else {
+                crate::xart_guard::policy_window(|| {
+                    self.sks_prepare_identity_refkey(handle, secret)
+                })
+            }
+        };
         // A ref-key created this boot belongs to the current boot policy.
         crate::xart_guard::close_policy_window();
-        if self.profile.key_store == profile::KeyStore::Variant5 {
-            // On variant 5 the ref-key is bound to the unlocked identity bag.
-            if let Some(healthy) = self.sks_health_check(c"ref-key create") {
-                let _ = self.sks_send(self.sks_req_change_lock_state(
-                    handle,
-                    LockState::Unlocked,
-                    secret,
-                    healthy,
-                ));
-            }
-        } else if !self.sks_prepare_identity_refkey(handle, secret) {
+        if !prepared {
             return None;
         }
 
@@ -799,21 +816,24 @@ impl SepData {
             return Err(ENODEV);
         };
         let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
-        let unlocked = crate::xart_guard::policy_window(|| {
-            if self.profile.key_store == profile::KeyStore::Variant5 {
-                if let Some(healthy) = self.sks_health_check(c"sep-key unlock") {
-                    let _ = self.sks_send(self.sks_req_change_lock_state(
-                        handle,
-                        LockState::Unlocked,
-                        stored.secret(),
-                        healthy,
-                    ));
+        let unlocked = {
+            let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
+            crate::xart_guard::policy_window(|| {
+                if self.profile.key_store == profile::KeyStore::Variant5 {
+                    if let Some(healthy) = self.sks_health_check(c"sep-key unlock") {
+                        let _ = self.sks_send(self.sks_req_change_lock_state(
+                            handle,
+                            LockState::Unlocked,
+                            stored.secret(),
+                            healthy,
+                        ));
+                    }
+                    true
+                } else {
+                    self.sks_prepare_identity_refkey(handle, stored.secret())
                 }
-                true
-            } else {
-                self.sks_prepare_identity_refkey(handle, stored.secret())
-            }
-        });
+            })
+        };
         let result = if unlocked {
             op(handle, stored.secret())
         } else {
@@ -1261,19 +1281,32 @@ impl SepData {
 
             // Designate and unlock the identity bag so OP_SKS_CHANGE_SECRET
             // and sks_create_refkey_at run against an authenticated session.
-            if self.profile.key_store == profile::KeyStore::Variant5 {
-                if !self.keybag_designated.load(Relaxed) {
-                    self.sks_designate_user_keybag(handle, stored.secret());
+            // Continue a pending first-activation setup window or open the
+            // boot's policy window if clear is the first operation this boot.
+            let prepared = {
+                let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
+                if self.profile.key_store == profile::KeyStore::Variant5 {
+                    crate::xart_guard::policy_window(|| {
+                        if !self.keybag_designated.load(Relaxed) {
+                            self.sks_designate_user_keybag(handle, stored.secret());
+                        }
+                        if let Some(healthy) = self.sks_health_check(c"sep-key clear") {
+                            let _ = self.sks_send(self.sks_req_change_lock_state(
+                                handle,
+                                LockState::Unlocked,
+                                stored.secret(),
+                                healthy,
+                            ));
+                        }
+                    });
+                    true
+                } else {
+                    crate::xart_guard::policy_window(|| {
+                        self.sks_prepare_identity_refkey(handle, stored.secret())
+                    })
                 }
-                if let Some(healthy) = self.sks_health_check(c"sep-key clear") {
-                    let _ = self.sks_send(self.sks_req_change_lock_state(
-                        handle,
-                        LockState::Unlocked,
-                        stored.secret(),
-                        healthy,
-                    ));
-                }
-            } else if !self.sks_prepare_identity_refkey(handle, stored.secret()) {
+            };
+            if !prepared {
                 return Err(EIO);
             }
 
