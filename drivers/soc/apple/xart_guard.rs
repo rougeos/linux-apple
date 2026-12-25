@@ -1806,6 +1806,76 @@ mod tests {
     }
 
     #[test]
+    fn refkey_create_window_ordering() {
+        // Case 1: Fresh boot where machine-secret creates a ref-key before
+        // Touch ID activates. FirstActivationWindow opens KeybagSetup across
+        // identity preparation and closes before ref-key creation.
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+        {
+            let mut w = KeybagSetupWindow::open().unwrap();
+            w.enter_copy_phase();
+            w.arm_first_activation();
+        }
+        {
+            let _first_setup = FirstActivationWindow::enter();
+            policy_window(|| assert_eq!(open_window(), Some(Rewrite::KeybagSetup)));
+        }
+        close_policy_window();
+        assert_eq!(open_window(), None);
+        {
+            let _late_touchid = FirstActivationWindow::enter();
+            assert_eq!(open_window(), None);
+        }
+
+        // Case 2: Fresh boot where Touch ID enters FirstActivationWindow first
+        // and calls sks_machine_refkey() while active. The inner enter() is a
+        // no-op and does not prematurely close the outer window on drop.
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+        {
+            let mut w = KeybagSetupWindow::open().unwrap();
+            w.enter_copy_phase();
+            w.arm_first_activation();
+        }
+        {
+            let _outer = FirstActivationWindow::enter();
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+            {
+                let _inner = FirstActivationWindow::enter();
+                policy_window(|| assert_eq!(open_window(), Some(Rewrite::KeybagSetup)));
+            }
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+            close_policy_window();
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+        }
+        assert_eq!(open_window(), None);
+
+        // Case 3: Recovery boot with an existing identity keybag and missing
+        // machine ref-key. FirstActivationWindow is a no-op; policy_window()
+        // opens PolicyChange for identity preparation and closes before
+        // ref-key creation, keeping later policy_window() calls closed.
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+        {
+            let _first_setup = FirstActivationWindow::enter();
+            assert_eq!(open_window(), None);
+            policy_window(|| assert_eq!(open_window(), Some(Rewrite::PolicyChange)));
+            assert_eq!(open_window(), None);
+        }
+        close_policy_window();
+        assert_eq!(open_window(), None);
+        policy_window(|| assert_eq!(open_window(), None));
+
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+    }
+
+    #[test]
     fn initrd_reads_survive_reopen_into_setup_window() -> Result<()> {
         let bytes = RefCell::new(KVec::new());
         let (a, b, c, d, unread, gone) = (
