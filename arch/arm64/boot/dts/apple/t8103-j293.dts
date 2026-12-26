@@ -336,6 +336,11 @@
 	};
 };
 
+&gpu {
+	apple,perf-base-pstate = <3>;
+	apple,idle-off-delay-ms = <16>;
+};
+
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
 #include "isp-imx248.dtsi"
