@@ -1928,9 +1928,10 @@ static inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
 	}
 }
 
-static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags)
+static inline bool uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags)
 {
 	enum uclamp_id clamp_id;
+	unsigned int old_min;
 
 	/*
 	 * Avoid any overhead until uclamp is actually used by the userspace.
@@ -1939,14 +1940,16 @@ static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags
 	 * sched_uclamp_used is disabled.
 	 */
 	if (!uclamp_is_used())
-		return;
+		return false;
 
 	if (unlikely(!p->sched_class->uclamp_enabled))
-		return;
+		return false;
 
 	/* Only inc the delayed task which being woken up. */
 	if (p->se.sched_delayed && !(flags & ENQUEUE_DELAYED))
-		return;
+		return false;
+
+	old_min = uclamp_rq_get(rq, UCLAMP_MIN);
 
 	for_each_clamp_id(clamp_id)
 		uclamp_rq_inc_id(rq, p, clamp_id);
@@ -1954,6 +1957,9 @@ static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags
 	/* Reset clamp idle holding when there is one RUNNABLE task */
 	if (rq->uclamp_flags & UCLAMP_FLAG_IDLE)
 		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
+
+	return p->sched_class == &fair_sched_class &&
+	       uclamp_rq_get(rq, UCLAMP_MIN) > old_min;
 }
 
 static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p)
@@ -2327,7 +2333,7 @@ static void __init init_uclamp(void)
 }
 
 #else /* !CONFIG_UCLAMP_TASK: */
-static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags) { }
+static inline bool uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags) { return false; }
 static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p) { }
 static inline void uclamp_fork(struct task_struct *p) { }
 static inline void uclamp_post_fork(struct task_struct *p) { }
@@ -2360,6 +2366,8 @@ unsigned long get_wchan(struct task_struct *p)
 
 void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 {
+	bool uclamp_raised;
+
 	if (!(flags & ENQUEUE_NOCLOCK))
 		update_rq_clock(rq);
 
@@ -2368,9 +2376,12 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * ENQUEUE_DELAYED task before its ->sched_delayed gets cleared
 	 * in ->enqueue_task().
 	 */
-	uclamp_rq_inc(rq, p, flags);
+	uclamp_raised = uclamp_rq_inc(rq, p, flags);
 
 	p->sched_class->enqueue_task(rq, p, flags);
+
+	if (unlikely(uclamp_raised))
+		cpufreq_update_util(rq, SCHED_CPUFREQ_UCLAMP_MIN);
 
 	psi_enqueue(p, flags);
 
