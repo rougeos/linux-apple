@@ -96,7 +96,8 @@ static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
 	sugov_update_rate_limit_us(sg_policy);
 }
 
-static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
+static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time,
+				     unsigned int flags)
 {
 	s64 delta_ns;
 
@@ -137,6 +138,9 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 		/* ignore_dl_rate_limit() wants a new frequency to be found. */
 		return true;
 	}
+
+	if (flags & SCHED_CPUFREQ_UCLAMP_MIN)
+		return true;
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
@@ -502,7 +506,7 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 
 	ignore_dl_rate_limit(sg_cpu);
 
-	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
+	if (!sugov_should_update_freq(sg_cpu->sg_policy, time, flags))
 		return false;
 
 	boost = sugov_iowait_apply(sg_cpu, time, max_cap);
@@ -623,7 +627,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 
 	ignore_dl_rate_limit(sg_cpu);
 
-	if (sugov_should_update_freq(sg_policy, time)) {
+	if (sugov_should_update_freq(sg_policy, time, flags)) {
 		next_f = sugov_next_freq_shared(sg_cpu, time);
 
 		if (!sugov_update_next_freq(sg_policy, time, next_f))
