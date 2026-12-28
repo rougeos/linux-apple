@@ -17,7 +17,7 @@
 static void *wkdm_alloc_ctx(void)
 {
 	/* Holds compressed data. An allocation of this size is page aligned. */
-	void *buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	void *buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
 
 	return buf ?: ERR_PTR(-ENOMEM);
 }
@@ -57,7 +57,7 @@ static int wkdm_sdecompress(struct crypto_scomp *tfm, const u8 *src,
 {
 	int ret;
 
-	if (slen > PAGE_SIZE || *dlen < PAGE_SIZE || !PAGE_ALIGNED(dst))
+	if (!slen || slen > PAGE_SIZE || *dlen < PAGE_SIZE || !PAGE_ALIGNED(dst))
 		return -EINVAL;
 
 	/*
@@ -65,6 +65,8 @@ static int wkdm_sdecompress(struct crypto_scomp *tfm, const u8 *src,
 	 * end of damaged data.
 	 */
 	memcpy(ctx, src, slen);
+	if (slen < PAGE_SIZE)
+		memset((u8 *)ctx + slen, 0, PAGE_SIZE - slen);
 	ret = apple_wkdm_decompress(ctx, dst);
 	if (ret)
 		return ret;

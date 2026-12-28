@@ -3,6 +3,7 @@
 #define pr_fmt(fmt) "wkdm: " fmt
 
 #include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <asm/apple_wkdm.h>
@@ -34,7 +35,7 @@ static void wkdm_destroy(struct zcomp_ctx *ctx)
 static int wkdm_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
 	/* Holds compressed data. An allocation of this size is page aligned. */
-	ctx->context = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	ctx->context = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!ctx->context)
 		return -ENOMEM;
 	return 0;
@@ -53,11 +54,17 @@ static int wkdm_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 static int wkdm_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 			   struct zcomp_req *req)
 {
+	if (!req->src_len || req->src_len > PAGE_SIZE || !PAGE_ALIGNED(req->dst))
+		return -EINVAL;
+
 	/*
 	 * zsmalloc does not align its objects, and the CPU may read past the
 	 * end of damaged data.
 	 */
 	memcpy(ctx->context, req->src, req->src_len);
+	if (req->src_len < PAGE_SIZE)
+		memset((u8 *)ctx->context + req->src_len, 0,
+		       PAGE_SIZE - req->src_len);
 	return apple_wkdm_decompress(ctx->context, req->dst);
 }
 
