@@ -137,9 +137,9 @@ static WINDOW_OPEN: Atomic<u32> = Atomic::new(0);
 static SETUP_AWAITING_ACTIVATION: Atomic<bool> = Atomic::new(false);
 
 /// The most pre-Linux kind-4 rewrites first-time identity keybag setup
-/// (`CREATE_KEYBAG`, `COPY_KEYBAG`, and the first Touch ID activation) lets
+/// (`CREATE_KEYBAG`, `COPY_KEYBAG`, and the first activation) lets
 /// through in one boot.
-pub(crate) const MAX_KEYBAG_SETUP_REWRITES: u32 = 3;
+pub(crate) const MAX_KEYBAG_SETUP_REWRITES: u32 = 6;
 
 /// The window open now.
 fn open_window() -> Option<Rewrite> {
@@ -187,8 +187,8 @@ impl KeybagSetupWindow {
     }
 
     /// Advances the setup window past `CREATE_KEYBAG` to `COPY_KEYBAG` and
-    /// unload, where only pre-Linux kind-4 lockers read since probe may be
-    /// rewritten.
+    /// unload, where only pre-Linux kind-4 lockers read since probe or already
+    /// rewritten during `CREATE_KEYBAG` may be rewritten.
     pub(crate) fn enter_copy_phase(&mut self) {
         WINDOW_OPEN.store(Rewrite::KeybagSetup as u32, Relaxed);
     }
@@ -654,10 +654,9 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     /// This boot's window rewrite is used.
     window_used: bool,
     /// Pre-Linux kind-4 record already rewritten during `Rewrite::KeybagCreate`.
-    /// On M1 Sepos13, CREATE_KEYBAG updates the same locker record twice
-    /// (before and after creating Linux's new session record); allowing a
-    /// repeat rewrite of that exact key within `MAX_KEYBAG_SETUP_REWRITES`
-    /// keeps every other pre-Linux macOS record strictly refused.
+    /// Allowing repeat rewrites of that exact key within
+    /// `MAX_KEYBAG_SETUP_REWRITES` across `KeybagCreate` and `KeybagSetup`
+    /// keeps every other unread pre-Linux record strictly refused.
     create_rewritten: Option<Key>,
     /// Pre-Linux kind-4 rewrites used during this boot's window/setup.
     setup_rewrites: u32,
@@ -950,7 +949,9 @@ impl<F: ListFile> Guard<F> {
                 }
             }
             Rewrite::KeybagSetup => {
-                if self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES || !self.was_read(key) {
+                if self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES
+                    || (!self.was_read(key) && self.create_rewritten != Some(*key))
+                {
                     return None;
                 }
                 self.window_used = true;
@@ -1536,9 +1537,11 @@ mod tests {
         assert_eq!(guard.check(&attach, true), Ok(()));
         assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
         assert_eq!(guard.check(&other, true), Err(EPERM));
-        // Still bounded by MAX_KEYBAG_SETUP_REWRITES (3 total).
-        assert_eq!(guard.check(&attach, true), Ok(()));
-        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        // Still bounded by MAX_KEYBAG_SETUP_REWRITES total.
+        for _ in 2..MAX_KEYBAG_SETUP_REWRITES {
+            assert_eq!(guard.check(&attach, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        }
         assert_eq!(guard.check(&attach, true), Err(EPERM));
         // Only the new record is Linux's.
         assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
@@ -1689,11 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn first_setup_allows_three_read_kind_4_rewrites_only() -> Result<()> {
-        // Models J313 (M1, 13.5 sepOS) first Touch ID setup: three pre-Linux
-        // kind-4 lockers read after probe (two rewritten during COPY_KEYBAG,
-        // one during first activation), plus an unread locker and a 4th read
-        // locker that must both be refused.
+    fn first_setup_allows_bounded_read_kind_4_rewrites_only() -> Result<()> {
         let bytes = RefCell::new(KVec::new());
         let (a, b, c, d, unread) = (session(1), session(2), session(3), session(4), session(5));
         let kind3 = Key::new(3, [6; 16]);
@@ -1719,14 +1718,15 @@ mod tests {
         assert_eq!(guard.check(&new, true), Ok(()));
         assert_eq!(guard.take_save_previous(), None);
 
-        // Up to three read pre-Linux kind-4 lockers are allowed, saving
-        // previous values and adopting none of them.
-        for locker in [a, b, c] {
-            assert_eq!(guard.check(&locker, true), Ok(()));
+        // Up to MAX_KEYBAG_SETUP_REWRITES read pre-Linux kind-4 lockers are
+        // allowed, saving previous values and adopting none of them.
+        let lockers = [a, b, c];
+        for i in 0..MAX_KEYBAG_SETUP_REWRITES as usize {
+            assert_eq!(guard.check(&lockers[i % lockers.len()], true), Ok(()));
             assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
         }
 
-        // A 4th rewrite (even of a read locker) and any later PolicyChange are refused.
+        // Past the cap, even a read locker and any later PolicyChange are refused.
         assert_eq!(guard.check(&d, true), Err(EPERM));
         guard.window = || Some(Rewrite::PolicyChange);
         assert_eq!(guard.check(&d, true), Err(EPERM));
@@ -1743,18 +1743,101 @@ mod tests {
         guard.note_read(&k3);
         guard.note_read(&k4);
 
-        // CREATE_KEYBAG rewrite uses 1 of the 3 total setup rewrites.
+        // CREATE_KEYBAG rewrite uses 1 of the MAX_KEYBAG_SETUP_REWRITES total.
         guard.window = || Some(Rewrite::KeybagCreate);
         assert_eq!(guard.check(&k1, true), Ok(()));
         assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
 
-        // COPY_KEYBAG / first activation gets only the remaining 2.
+        // COPY_KEYBAG / first activation gets only the remaining budget.
         guard.window = || Some(Rewrite::KeybagSetup);
-        assert_eq!(guard.check(&k2, true), Ok(()));
-        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
-        assert_eq!(guard.check(&k3, true), Ok(()));
-        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        let read_lockers = [k2, k3];
+        for i in 0..(MAX_KEYBAG_SETUP_REWRITES - 1) as usize {
+            assert_eq!(
+                guard.check(&read_lockers[i % read_lockers.len()], true),
+                Ok(())
+            );
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        }
         assert_eq!(guard.check(&k4, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn keybag_setup_allows_create_rewritten_across_copy_and_activation() -> Result<()> {
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+
+        let bytes = RefCell::new(KVec::new());
+        let (create_locker, read_locker, other_unread, linux_new) =
+            (session(30), session(31), session(32), session(33));
+        let kind3 = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(
+            1,
+            keys(&[create_locker, read_locker, other_unread, kind3])?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_read(&read_locker);
+        guard.note_read(&kind3);
+
+        // Create phase: accept repeated rewrites of the single tracked record
+        // while still adopting Linux's new record.
+        let mut window = KeybagSetupWindow::open().unwrap();
+        assert_eq!(guard.check(&create_locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        assert_eq!(guard.check(&linux_new, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+        assert_eq!(guard.check(&create_locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        assert_eq!(guard.check(&other_unread, true), Err(EPERM));
+        assert_eq!(guard.check(&create_locker, false), Err(EPERM));
+
+        // Phase 2 (COPY_KEYBAG): enter KeybagSetup. The same unread record
+        // rewritten during CREATE_KEYBAG is allowed, while a different unread
+        // kind-4 record, non-kind-4 records, and deletes remain refused.
+        window.enter_copy_phase();
+        assert_eq!(guard.check(&create_locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        assert_eq!(guard.check(&other_unread, true), Err(EPERM));
+        assert_eq!(guard.check(&kind3, true), Err(EPERM));
+        assert_eq!(guard.check(&create_locker, false), Err(EPERM));
+        assert_eq!(guard.check(&read_locker, false), Err(EPERM));
+        window.arm_first_activation();
+        drop(window);
+
+        // Between provisioning and first activation, the window is closed.
+        assert_eq!(guard.check(&create_locker, true), Err(EPERM));
+        assert_eq!(guard.check(&read_locker, true), Err(EPERM));
+
+        // Phase 3 (FirstActivationWindow): read lockers and the same
+        // create_rewritten locker remain allowed up to MAX_KEYBAG_SETUP_REWRITES;
+        // another unread record, deletes, and writes past the cap are refused.
+        {
+            let _activation = FirstActivationWindow::enter();
+            assert_eq!(guard.check(&read_locker, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+            assert_eq!(guard.check(&other_unread, true), Err(EPERM));
+            assert_eq!(guard.check(&create_locker, false), Err(EPERM));
+
+            for i in 4..MAX_KEYBAG_SETUP_REWRITES {
+                let target = if i % 2 == 0 {
+                    &create_locker
+                } else {
+                    &read_locker
+                };
+                assert_eq!(guard.check(target, true), Ok(()));
+                assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+            }
+            assert_eq!(guard.check(&create_locker, true), Err(EPERM));
+            assert_eq!(guard.check(&read_locker, true), Err(EPERM));
+        }
+
+        // Only the new Linux record was adopted; no pre-Linux record was listed.
+        assert_eq!(listed(&bytes).as_slice(), &[Some(linux_new)]);
+
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
         Ok(())
     }
 
@@ -1920,12 +2003,13 @@ mod tests {
         guard.note_reads(reopened_reads.as_slice());
         guard.window = || Some(Rewrite::KeybagSetup);
 
-        // Unread key and delete are still refused; the three initrd-read
-        // lockers pass and the 4th hits the budget cap.
+        // Unread key and delete are still refused; initrd-read lockers pass
+        // up to MAX_KEYBAG_SETUP_REWRITES and the next hits the budget cap.
         assert_eq!(guard.check(&unread, true), Err(EPERM));
         assert_eq!(guard.check(&a, false), Err(EPERM));
-        for locker in [a, b, c] {
-            assert_eq!(guard.check(&locker, true), Ok(()));
+        let lockers = [a, b, c];
+        for i in 0..MAX_KEYBAG_SETUP_REWRITES as usize {
+            assert_eq!(guard.check(&lockers[i % lockers.len()], true), Ok(()));
             assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
         }
         assert_eq!(guard.check(&d, true), Err(EPERM));
