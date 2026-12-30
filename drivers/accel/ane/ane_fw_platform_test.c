@@ -120,7 +120,7 @@ static void ane_platform_staged_bind_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_path(&h17), ANE_SLEEP_FW_BACKEND);
 }
 
-#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_T6021) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 /* M3 (T8122) H15: three reg windows, five DAPF records at DART0 + 0x4000, cold sleep. */
 static void ane_t8122_platform_test(struct kunit *test)
 {
@@ -545,7 +545,7 @@ static void ane_t8152_platform_test(struct kunit *test)
 #endif
 
 static struct kunit_case ane_fw_platform_cases[] = {
-#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_T6021) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
 	KUNIT_CASE(ane_t6030_platform_test),
 	KUNIT_CASE(ane_t6031_platform_test),

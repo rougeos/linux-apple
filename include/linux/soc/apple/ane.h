@@ -40,7 +40,7 @@ struct apple_ane_peer {
 
 struct apple_ane;
 
-#if IS_REACHABLE(CONFIG_DRM_ACCEL_ANE)
+#if IS_REACHABLE(CONFIG_DRM_ACCEL_ANE_T6021)
 /*
  * The Neural Engine of the "apple,ane" phandle of dev, once its firmware
  * serves requests: NULL without the phandle or with the engine disabled,

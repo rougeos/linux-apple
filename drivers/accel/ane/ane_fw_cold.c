@@ -2105,7 +2105,7 @@ static int ane_fw_retain(struct ane_fw_backend *b)
 	 * The kexec blocker takes built-in users only. A module, like the H16
 	 * backend, pins itself and refuses system sleep, but cannot veto kexec.
 	 */
-	if (IS_BUILTIN(CONFIG_DRM_ACCEL_ANE)) {
+	if (IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_T6021)) {
 		ret = kexec_block(&ane_fw_kexec);
 		if (ret)
 			return ret;

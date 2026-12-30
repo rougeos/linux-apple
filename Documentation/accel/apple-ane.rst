@@ -10,7 +10,8 @@ or A18 Pro chip. The engine is a DRM accel node, normally
 compiled for the engine. It does not compile models, and no compiled program
 comes with the kernel. The interface is in ``include/uapi/drm/ane_accel.h``.
 
-``CONFIG_DRM_ACCEL_ANE`` builds two modules, ``ane`` and ``ane_t6021``. Which
+``CONFIG_DRM_ACCEL_ANE`` builds ``ane`` (M1 family) and
+``CONFIG_DRM_ACCEL_ANE_T6021`` builds ``ane_t6021`` (M2 and later). Which
 one drives an engine, and how, depends on the chip:
 
 ========  ===============================  =============  ===  ================

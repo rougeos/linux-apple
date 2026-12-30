@@ -1804,7 +1804,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	if (isp->hw->meta_exposure)
 		isp_init_exposure_ctrls(isp);
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && isp->hw->peer_doorbell &&
-	    IS_REACHABLE(CONFIG_DRM_ACCEL_ANE) &&
+	    IS_REACHABLE(CONFIG_DRM_ACCEL_ANE_T6021) &&
 	    of_property_present(isp->dev->of_node, "apple,ane"))
 		isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler,
 							&isp_face_detect_ctrl, NULL);
