@@ -2726,6 +2726,7 @@ int iommu_map_nosync(struct iommu_domain *domain, unsigned long iova,
 	}
 	return 0;
 }
+EXPORT_SYMBOL_GPL(iommu_map_nosync);
 
 int iommu_map(struct iommu_domain *domain, unsigned long iova,
 	      phys_addr_t paddr, size_t size, int prot, gfp_t gfp)
