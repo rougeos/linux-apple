@@ -2,6 +2,9 @@
 /* Copyright 2022 Eileen Yoon <eyn@gmx.com> */
 
 #include <kunit/visibility.h>
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/static_stub.h>
+#endif
 #include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/iommu.h>
@@ -101,8 +104,12 @@ MODULE_PARM_DESC(map_batch,
 
 static struct ane_bo *bo_lookup(struct drm_file *file, u32 handle)
 {
-	struct drm_gem_object *gem = drm_gem_object_lookup(file, handle);
+	struct drm_gem_object *gem;
 
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(bo_lookup, file, handle);
+#endif
+	gem = drm_gem_object_lookup(file, handle);
 	if (!gem)
 		return NULL;
 	return to_bo(gem);
@@ -818,6 +825,7 @@ EXPORT_SYMBOL_IF_KUNIT(ane_submit_check_sizes);
 static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
+	struct ane_file *fpriv = file->driver_priv;
 	struct drm_ane_submit *args = data;
 	struct drm_gem_object *gem[DRM_ANE_TILE_COUNT] = { 0 };
 	struct drm_gem_object *btsp = NULL;
@@ -836,6 +844,13 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	    !args->handles[CMD_BUF_BDX] || args->handles[KRN_BUF_BDX] ||
 	    !args->btsp_handle) {
 		return -EINVAL;
+	}
+
+	if (fpriv && ane_client_fault_limit_reached(READ_ONCE(fpriv->faults))) {
+		dev_err_ratelimited(ane->dev,
+				    "client %llu exceeded fault limit; refusing submit\n",
+				    file->client_id);
+		return -ECANCELED;
 	}
 
 	/* Fail closed: never queue work behind a wedged engine. */
@@ -904,6 +919,13 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		err = -ENODEV;
 		goto unlock;
 	}
+	if (fpriv && ane_client_fault_limit_reached(fpriv->faults)) {
+		dev_err_ratelimited(ane->dev,
+				    "client %llu exceeded fault limit; refusing submit\n",
+				    file->client_id);
+		err = -ECANCELED;
+		goto unlock;
+	}
 	if (atomic_read(&ane->wedged)) {
 		dev_err_ratelimited(ane->dev, "wedged: refusing submit\n");
 		err = -ECANCELED;
@@ -934,6 +956,15 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 
 	err = ane_tm_execute(ane, &req);
 	ane_perf_end(ane);
+
+	if (err < 0 && fpriv) {
+		if (fpriv->faults < ANE_CLIENT_FAULTS_MAX)
+			WRITE_ONCE(fpriv->faults, fpriv->faults + 1);
+		if (ane_client_fault_limit_reached(fpriv->faults))
+			dev_err_ratelimited(ane->dev,
+					    "client %llu reached fault limit (%u); further submits refused\n",
+					    file->client_id, fpriv->faults);
+	}
 
 	if (ane->stats_slots)
 		ane_stats_complete(&ane->stats_ctrs, &ane->stats_ring,
@@ -1091,7 +1122,12 @@ static const struct attribute_group *ane_dev_groups[] = {
 static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
+	struct ane_file *fpriv;
 	int err;
+
+	fpriv = kzalloc_obj(*fpriv);
+	if (!fpriv)
+		return -ENOMEM;
 
 	/* Bring up power while the file context is created. A failed
 	 * resume propagates; nothing is released that was not acquired.
@@ -1102,13 +1138,22 @@ static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 		pm_runtime_put_autosuspend(ane->dev);
 
 	mutex_unlock(&ane->pm_lock);
-	return err < 0 ? err : 0;
+	if (err < 0) {
+		kfree(fpriv);
+		return err;
+	}
+	file->driver_priv = fpriv;
+	return 0;
 }
 
 /* Retry recovery on close, retaining quarantine if DMA cannot be quiesced. */
 static void ane_drm_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
+	struct ane_file *fpriv = file->driver_priv;
+
+	file->driver_priv = NULL;
+	kfree(fpriv);
 
 	mutex_lock(&ane->engine_lock);
 	if (ane->removed) {
@@ -1735,7 +1780,42 @@ struct ane_remove_test_ctx {
 	struct ane_device *ane;
 	int perf_exit_ret;
 	unsigned int perf_exit_calls;
+	int recover_ret;
+	unsigned int recover_calls;
+	int recover_usage_count;
+	u32 *dart_regs;
+	struct ane_bo *lookup_bo;
 };
+
+static struct ane_bo *ane_remove_test_bo_lookup_stub(struct drm_file *file,
+						     u32 handle)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_remove_test_ctx *ctx = test->priv;
+
+	if (!ctx->lookup_bo || handle != 1)
+		return NULL;
+	drm_gem_object_get(&ctx->lookup_bo->base);
+	return ctx->lookup_bo;
+}
+
+static int ane_remove_test_recover_stub(struct ane_device *ane)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_remove_test_ctx *ctx = test->priv;
+
+	lockdep_assert_held(&ane->pm_lock);
+	lockdep_assert_held(&ane->engine_lock);
+	ctx->recover_calls++;
+	ctx->recover_usage_count = atomic_read(&ane->dev->power.usage_count);
+	if (!ctx->recover_ret) {
+		if (atomic_xchg(&ane->wedged, 0) && ctx->dart_regs)
+			module_put(THIS_MODULE);
+		if (ctx->dart_regs)
+			ctx->dart_regs[0x40 / 4] = 0;
+	}
+	return ctx->recover_ret;
+}
 
 static int ane_remove_test_perf_exit_stub(struct ane_device *ane)
 {
@@ -1995,12 +2075,113 @@ static void ane_system_suspend_unmaps_mapped_bos_test(struct kunit *test)
 	pm_runtime_disable(&ctx->pdev->dev);
 }
 
+/* A client that reached ANE_CLIENT_FAULTS_MAX is refused before BO lookup. */
+static void ane_submit_client_fault_limit_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_file *file;
+	struct ane_file *fpriv;
+	struct drm_ane_submit args = {
+		.tsk_size = 16,
+		.td_count = 1,
+		.td_size = 16,
+		.handles = { [0] = 1 },
+		.btsp_handle = 2,
+	};
+
+	file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	fpriv = kunit_kzalloc(test, sizeof(*fpriv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	KUNIT_ASSERT_NOT_NULL(test, fpriv);
+
+	ane->drm.dev_private = ane;
+	file->driver_priv = fpriv;
+	file->client_id = 42;
+
+	KUNIT_EXPECT_FALSE(test, ane_client_fault_limit_reached(0));
+	KUNIT_EXPECT_FALSE(test,
+			   ane_client_fault_limit_reached(ANE_CLIENT_FAULTS_MAX - 1));
+	KUNIT_EXPECT_TRUE(test,
+			  ane_client_fault_limit_reached(ANE_CLIENT_FAULTS_MAX));
+
+	/* At threshold, ane_submit() refuses with -ECANCELED immediately. */
+	fpriv->faults = ANE_CLIENT_FAULTS_MAX;
+	KUNIT_EXPECT_EQ(test, ane_submit(&ane->drm, &args, file), -ECANCELED);
+}
+
+/*
+ * A pre-existing latched DART fault discovered during ane_tm_enqueue() must
+ * enter the wedge/recovery path without charging the discovering client's
+ * fault counter.
+ */
+static void ane_submit_enqueue_prelatched_fault_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_file *file;
+	struct ane_file *fpriv;
+	struct ane_bo *bo;
+	u32 *dart_regs;
+	struct drm_ane_submit args = {
+		.tsk_size = 16,
+		.td_count = 1,
+		.td_size = 16,
+		.handles = { [0] = 1 },
+		.btsp_handle = 1,
+	};
+
+	file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	fpriv = kunit_kzalloc(test, sizeof(*fpriv), GFP_KERNEL);
+	bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	dart_regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	KUNIT_ASSERT_NOT_NULL(test, fpriv);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+	KUNIT_ASSERT_NOT_NULL(test, dart_regs);
+
+	ane->drm.dev_private = ane;
+	mutex_init(&ane->perf.lock);
+	ane->dart_count = 1;
+	ane->darts[0].regs = (__force void __iomem *)dart_regs;
+	ane->darts[0].masked = false;
+	dart_regs[0x40 / 4] = BIT(31);
+	ctx->dart_regs = dart_regs;
+
+	kref_init(&bo->base.refcount);
+	bo->base.size = PAGE_SIZE;
+	bo->iova = PAGE_SIZE;
+	bo->mapped = true;
+	bo->client_id = 42;
+	INIT_LIST_HEAD(&bo->node);
+	INIT_LIST_HEAD(&bo->mapped_node);
+
+	file->driver_priv = fpriv;
+	file->client_id = 42;
+	ctx->lookup_bo = bo;
+
+	kunit_activate_static_stub(test, bo_lookup,
+				   ane_remove_test_bo_lookup_stub);
+	kunit_activate_static_stub(test, ane_tm_recover,
+				   ane_remove_test_recover_stub);
+
+	mutex_lock(&ane->pm_lock);
+	KUNIT_EXPECT_EQ(test, ane_submit(&ane->drm, &args, file), -EIO);
+	mutex_unlock(&ane->pm_lock);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 1U);
+	KUNIT_EXPECT_EQ(test, fpriv->faults, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ane->wedged), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
 	KUNIT_CASE(ane_ioctl_copies_unlocked_test),
 	KUNIT_CASE(ane_powered_test),
 	KUNIT_CASE(ane_system_suspend_unmaps_mapped_bos_test),
+	KUNIT_CASE(ane_submit_client_fault_limit_test),
+	KUNIT_CASE(ane_submit_enqueue_prelatched_fault_test),
 	{}
 };
 

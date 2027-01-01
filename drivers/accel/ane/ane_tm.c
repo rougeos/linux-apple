@@ -9,6 +9,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/static_stub.h>
+#endif
 #include "ane_tm.h"
 #include "ane_pm.h"
 
@@ -222,9 +225,44 @@ u32 ane_tm_status(struct ane_device *ane)
 	return tm_read32(ane, TM_STATUS);
 }
 
+static bool ane_tm_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status)
+{
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(ane_tm_dart_faulted, ane, iova, status);
+#endif
+	return ane_dart_faulted(ane, iova, status);
+}
+
+/* Check the DART error latch before each engine register read. */
+static int ane_tm_read32_checked(struct ane_device *ane, u32 off, u32 *val)
+{
+	if (ane_tm_dart_faulted(ane, NULL, NULL))
+		return -EIO;
+	*val = tm_read32(ane, off);
+	return 0;
+}
+
+static int ane_tq_read32_checked(struct ane_device *ane, u32 off, u32 *val)
+{
+	if (ane_tm_dart_faulted(ane, NULL, NULL))
+		return -EIO;
+	*val = tq_read32(ane, off);
+	return 0;
+}
+
+static void ane_tm_wedge_and_recover(struct ane_device *ane,
+				     struct ane_request *req, int err,
+				     u32 finished);
+
 int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
 {
 	int qid = req->qid;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (ane_tm_dart_faulted(ane, NULL, NULL)) {
+		ane_tm_wedge_and_recover(ane, req, -EIO, 0);
+		return -EIO;
+	}
 
 	tq_write32(ane, TQ_STATUS(qid), 0x1);
 
@@ -238,13 +276,26 @@ int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
 	return 0;
 }
 
-static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
+static int ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
 {
 	int qid = req->qid;
+	u32 addr, size;
+	int err;
 
-	tm_write32(ane, TM_ADDR, tq_read32(ane, TQ_ADDR1(qid)));
-	tm_write32(ane, TM_INFO, tq_read32(ane, TQ_SIZE1(qid)) | req->td_count);
+	err = ane_tq_read32_checked(ane, TQ_ADDR1(qid), &addr);
+	if (err)
+		return err;
+	tm_write32(ane, TM_ADDR, addr);
+
+	err = ane_tq_read32_checked(ane, TQ_SIZE1(qid), &size);
+	if (err)
+		return err;
+	tm_write32(ane, TM_INFO, size | req->td_count);
+
+	if (ane_tm_dart_faulted(ane, NULL, NULL))
+		return -EIO;
 	tm_write32(ane, TM_PUSH, TQ_PRTY_TABLE[qid] | (qid & 7) << 8); // magic
+	return 0;
 }
 
 /*
@@ -265,36 +316,61 @@ u32 ane_last_tmst;
 static int ane_tm_collect_events(struct ane_device *ane,
 				 struct ane_request *req, u32 *finished)
 {
-	for (unsigned int line = 0; line < 2; line++) {
-		u32 count = tm_read32(ane, TM_IRQ_EVTC(line));
+	u32 val;
+	int err;
 
+	for (unsigned int line = 0; line < 2; line++) {
+		u32 count;
+
+		err = ane_tm_read32_checked(ane, TM_IRQ_EVTC(line), &count);
+		if (err)
+			return err;
 		if (count > ANE_TM_EVENTS_MAX)
 			return -EIO;
 		for (u32 n = 0; n < count; n++) {
-			u32 info = tm_read32(ane, TM_IRQ_INFO(line));
+			u32 info, tmst;
 
-			tm_read32(ane, TM_IRQ_UNK1(line));
-			ane_last_tmst = tm_read32(ane, TM_IRQ_TMST(line));
-			tm_read32(ane, TM_IRQ_UNK2(line));
+			err = ane_tm_read32_checked(ane, TM_IRQ_INFO(line),
+						    &info);
+			if (err)
+				return err;
+			err = ane_tm_read32_checked(ane, TM_IRQ_UNK1(line),
+						    &val);
+			if (err)
+				return err;
+			err = ane_tm_read32_checked(ane, TM_IRQ_TMST(line),
+						    &tmst);
+			if (err)
+				return err;
+			ane_last_tmst = tmst;
+			err = ane_tm_read32_checked(ane, TM_IRQ_UNK2(line),
+						    &val);
+			if (err)
+				return err;
 			if (req && info == (0x05000000 | (req->nid << 16) |
 					    (req->td_count - 1)))
 				*finished |= BIT(line);
 		}
 	}
-	tm_write32(ane, TM_IRQ_ACK, tm_read32(ane, TM_IRQ_ACK) | 2);
-	return *finished == 3 && (tm_read32(ane, TM_STATUS) & TM_IS_IDLE);
+	err = ane_tm_read32_checked(ane, TM_IRQ_ACK, &val);
+	if (err)
+		return err;
+	tm_write32(ane, TM_IRQ_ACK, val | 2);
+	if (*finished != 3)
+		return 0;
+	err = ane_tm_read32_checked(ane, TM_STATUS, &val);
+	if (err)
+		return err;
+	return !!(val & TM_IS_IDLE);
 }
 
-/* read_poll_timeout op: consult the DART latch before any engine access.
- * Returns -EIO when a fault is latched, so a fault that clears before the
- * caller reads the latch again is still a failure. The caller handles a
- * latched fault without ever reading the wedged engine.
+/* read_poll_timeout op: ane_tm_collect_events() checks the DART error latch
+ * before every engine register read and returns -EIO immediately if a fault
+ * is latched, so the poll stops without touching the wedged engine.
  */
 static int ane_tm_poll_step(struct ane_device *ane, struct ane_request *req,
 			    u32 *finished)
 {
-	if (ane_dart_faulted(ane, NULL, NULL))
-		return -EIO;
 	return ane_tm_collect_events(ane, req, finished);
 }
 
@@ -310,20 +386,32 @@ static void ane_tm_log_queue(struct ane_device *ane, int qid, const char *when)
 		ane_ps_act(ane));
 }
 
-/* Abort-wait conditions. Each pass reads the DART latch before the engine. */
+/* Abort-wait conditions. Each engine read checks the DART latch first. */
 static int ane_tm_abort_taken(struct ane_device *ane)
 {
-	if (ane_dart_faulted(ane, NULL, NULL))
-		return -EIO;
-	return !(tm_read32(ane, TM_ABORT) & TM_ABORT_START);
+	u32 val;
+	int err;
+
+	err = ane_tm_read32_checked(ane, TM_ABORT, &val);
+	if (err)
+		return err;
+	return !(val & TM_ABORT_START);
 }
 
 static int ane_tm_queue_quiet(struct ane_device *ane, int qid)
 {
-	if (ane_dart_faulted(ane, NULL, NULL))
-		return -EIO;
-	return (tq_read32(ane, TQ_HW_STATUS(qid)) & TQ_HW_STATUS_IDLE) &&
-	       !FIELD_GET(TQ_PENDING_TDS, tq_read32(ane, TQ_PENDING(qid)));
+	u32 hw, pending;
+	int err;
+
+	err = ane_tq_read32_checked(ane, TQ_HW_STATUS(qid), &hw);
+	if (err)
+		return err;
+	if (!(hw & TQ_HW_STATUS_IDLE))
+		return 0;
+	err = ane_tq_read32_checked(ane, TQ_PENDING(qid), &pending);
+	if (err)
+		return err;
+	return !FIELD_GET(TQ_PENDING_TDS, pending);
 }
 
 /*
@@ -349,7 +437,7 @@ static int ane_tm_abort_queue(struct ane_device *ane, int qid)
 	/* pmgr reads only: no engine MMIO unless every island reads on. */
 	if (ane->ps && ane_ps_act(ane) != ANE_PS_ALL_ON)
 		return -ENODEV;
-	if (ane_dart_faulted(ane, NULL, NULL))
+	if (ane_tm_dart_faulted(ane, NULL, NULL))
 		return -EIO;
 
 	ane_tm_log_queue(ane, qid, "before");
@@ -383,9 +471,13 @@ static int ane_tm_abort_queue(struct ane_device *ane, int qid)
 		return ret;
 	}
 
-	nid = tq_read32(ane, TQ_NID1(qid));
+	ret = ane_tq_read32_checked(ane, TQ_NID1(qid), &nid);
+	if (ret)
+		return ret;
 	tq_write32(ane, TQ_NID1(qid), nid & ~TQ_NID_VALID);
-	nid = tq_read32(ane, TQ_NID2(qid));
+	ret = ane_tq_read32_checked(ane, TQ_NID2(qid), &nid);
+	if (ret)
+		return ret;
 	tq_write32(ane, TQ_NID2(qid), nid & ~TQ_NID_VALID);
 	/* Both slots are invalid before the queue is handed back. */
 	wmb();
@@ -421,6 +513,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	u32 finished = 0;
 	u32 fault_status = 0;
 	u64 fault_iova = 0;
+	u32 nid;
 	struct ane_dart_scratch *scratch = ane->scratch;
 	bool faulted = false;
 	int err, status;
@@ -429,6 +522,12 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	lockdep_assert_held(&ane->engine_lock);
 	ane_dart_mask(ane);
 
+	/* Check the DART fault latch before touching the engine for this job. */
+	if (ane_tm_dart_faulted(ane, NULL, NULL)) {
+		err = -EIO;
+		goto wedge;
+	}
+
 	err = ane_tm_collect_events(ane, NULL, &finished);
 	if (err < 0)
 		goto wedge;
@@ -436,21 +535,16 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	 * acknowledgments before the queue writes that start the engine.
 	 */
 	wmb();
-	ane_tm_push_tq(ane, req);
+	err = ane_tm_push_tq(ane, req);
+	if (err < 0)
+		goto wedge;
 
 	for (;;) {
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
 			err = -ETIMEDOUT;
 			break;
 		}
-		/* Latch-first completion poll. Engine register reads hang
-		 * the SoC (T8103) once a DART fault has landed, inside the
-		 * 1-microsecond completion poll and before any fault
-		 * handling can run, so the poll op consults the DART error
-		 * latch first and stops the poll before the engine is
-		 * touched. Residual hazard: a fault landing between one
-		 * iteration's latch read and engine read.
-		 */
+		/* Completion is polled; the engine's interrupt is not used. */
 		err = read_poll_timeout(ane_tm_poll_step, status,
 					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
 					1, 1000000, false,
@@ -459,7 +553,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 			err = status;
 		if (!err && !status)
 			err = -ETIMEDOUT;
-		if (ane_dart_faulted(ane, &fault_iova, &fault_status)) {
+		if (ane_tm_dart_faulted(ane, &fault_iova, &fault_status)) {
 			faulted = true;
 			if (ane->scratch_pages >= ANE_DART_SCRATCH_MAX) {
 				err = -EIO;
@@ -483,7 +577,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 		 * stream disable: the page tables were never changed by
 		 * the fault.
 		 */
-		if (err || ane_dart_faulted(ane, NULL, NULL)) {
+		if (err || ane_tm_dart_faulted(ane, NULL, NULL)) {
 			/* Drain failed or the drained program never reached
 			 * completion: the engine is not idle and access is
 			 * off the table. Retain scratch backing until reset.
@@ -491,14 +585,20 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 			err = err ?: -EIO;
 			goto wedge;
 		}
-		status = tq_read32(ane, TQ_NID1(req->qid));
-		tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
+		err = ane_tq_read32_checked(ane, TQ_NID1(req->qid), &nid);
+		if (err)
+			goto wedge;
+		tq_write32(ane, TQ_NID1(req->qid), nid & ~1U);
 		/* Kept from the established completion sequence (clear the
 		 * NID valid bit, then the queue status). writel() already
 		 * orders the two writes to the engine.
 		 */
 		rmb();
 		tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+		if (ane_tm_dart_faulted(ane, NULL, NULL)) {
+			err = -EIO;
+			goto wedge;
+		}
 		ane_dart_release_scratch(ane, scratch, ane->scratch_pages);
 		ane_dart_unmask(ane);
 		dev_err(ane->dev,
@@ -509,20 +609,35 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	}
 	if (err)
 		goto wedge;
-	status = tq_read32(ane, TQ_NID1(req->qid));
-	if (((status >> 8) & 0xff) != req->nid) {
+	err = ane_tq_read32_checked(ane, TQ_NID1(req->qid), &nid);
+	if (err)
+		goto wedge;
+	if (((nid >> 8) & 0xff) != req->nid) {
 		err = -EIO;
 		goto wedge;
 	}
-	tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
+	tq_write32(ane, TQ_NID1(req->qid), nid & ~1U);
 	/* Same completion sequence as the contained-fault path above. */
 	rmb();
 	tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+	if (ane_tm_dart_faulted(ane, NULL, NULL)) {
+		err = -EIO;
+		goto wedge;
+	}
 	ane_dart_unmask(ane);
 	ane->recovery_unproven = 0;
 	return 0;
 
 wedge:
+	ane_tm_wedge_and_recover(ane, req, err, finished);
+	return err;
+}
+
+static void ane_tm_wedge_and_recover(struct ane_device *ane,
+				     struct ane_request *req, int err,
+				     u32 finished)
+{
+	lockdep_assert_held(&ane->engine_lock);
 	ane_dart_unmask(ane);
 	if (atomic_xchg(&ane->wedged, 1) == 0) {
 		__module_get(THIS_MODULE);
@@ -537,7 +652,7 @@ wedge:
 		ane_tm_wedge_final(ane, ane->tm_retention ?
 				   "jobs keep hanging without an event after every recovery" :
 				   "the first job after a recovery hung without an event");
-		return err;
+		return;
 	}
 
 	/* Stop the hung queue cleanly first where the task manager still
@@ -560,7 +675,6 @@ wedge:
 	if (ane_tm_recover(ane) < 0)
 		dev_err(ane->dev,
 			"recovery failed; submissions disabled, resources retained while DMA may be active; retry reset or reboot\n");
-	return err;
 }
 
 /*
@@ -779,6 +893,9 @@ int ane_tm_recover(struct ane_device *ane)
 	u32 status;
 	int err;
 
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(ane_tm_recover, ane);
+#endif
 	lockdep_assert_held(&ane->engine_lock);
 	if (!atomic_read(&ane->wedged))
 		return 0;
@@ -848,3 +965,136 @@ int ane_tm_recover(struct ane_device *ane)
 	}
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct ane_tm_latch_test_ctx {
+	unsigned int checks;
+	unsigned int fault_on_check;
+	unsigned int recover_calls;
+};
+
+static bool ane_tm_test_dart_faulted_stub(struct ane_device *ane, u64 *iova,
+					  u32 *status)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_tm_latch_test_ctx *ctx = test->priv;
+
+	ctx->checks++;
+	return ctx->fault_on_check && ctx->checks >= ctx->fault_on_check;
+}
+
+static int ane_tm_test_enqueue_recover_stub(struct ane_device *ane)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_tm_latch_test_ctx *ctx = test->priv;
+
+	lockdep_assert_held(&ane->engine_lock);
+	ctx->recover_calls++;
+	if (atomic_xchg(&ane->wedged, 0))
+		module_put(THIS_MODULE);
+	return 0;
+}
+
+/*
+ * Every engine MMIO read while collecting events (and before job start) must
+ * consult the DART fault latch immediately beforehand and abort with -EIO the
+ * moment a fault latches.
+ */
+static void ane_tm_collect_events_checks_latch_every_read_test(struct kunit *test)
+{
+	struct ane_tm_latch_test_ctx ctx = {};
+	struct ane_device *ane;
+	struct device *dev;
+	struct ane_request req = {
+		.qid = 4,
+		.nid = DRM_ANE_FIFO_NID,
+		.td_count = 1,
+		.td_size = 16,
+		.btsp_iova = 0x4000,
+	};
+	void *engine_mem;
+	u32 finished;
+	unsigned int total_checks;
+
+	dev = kunit_device_register(test, "ane-tm-latch-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	engine_mem = kunit_kzalloc(test, 0x24000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	KUNIT_ASSERT_NOT_NULL(test, engine_mem);
+	ane->dev = dev;
+	ane->engine = (__force void __iomem *)engine_mem;
+	mutex_init(&ane->engine_lock);
+
+	/* Populate 1 completion event on each line and TM_IS_IDLE. */
+	writel(1, ane->engine + ANE_TM_BASE + TM_IRQ_EVTC(0));
+	writel(0x05000000 | (req.nid << 16) | (req.td_count - 1),
+	       ane->engine + ANE_TM_BASE + TM_IRQ_INFO(0));
+	writel(1, ane->engine + ANE_TM_BASE + TM_IRQ_EVTC(1));
+	writel(0x05000000 | (req.nid << 16) | (req.td_count - 1),
+	       ane->engine + ANE_TM_BASE + TM_IRQ_INFO(1));
+	writel(TM_IS_IDLE, ane->engine + ANE_TM_BASE + TM_STATUS);
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ane_tm_dart_faulted,
+				   ane_tm_test_dart_faulted_stub);
+	kunit_activate_static_stub(test, ane_tm_recover,
+				   ane_tm_test_enqueue_recover_stub);
+
+	/*
+	 * Full collect reads:
+	 *   line 0: EVTC + INFO + UNK1 + TMST + UNK2 (5)
+	 *   line 1: EVTC + INFO + UNK1 + TMST + UNK2 (5)
+	 *   TM_IRQ_ACK (1) + TM_STATUS (1) = 12 engine reads -> 12 latch checks.
+	 */
+	finished = 0;
+	KUNIT_EXPECT_EQ(test, ane_tm_collect_events(ane, &req, &finished), 1);
+	KUNIT_EXPECT_EQ(test, finished, 3U);
+	total_checks = ctx.checks;
+	KUNIT_EXPECT_EQ(test, total_checks, 12U);
+
+	/* Injecting a fault on any of those 12 checks must abort immediately. */
+	for (unsigned int fail_at = 1; fail_at <= total_checks; fail_at++) {
+		ctx.checks = 0;
+		ctx.fault_on_check = fail_at;
+		finished = 0;
+		KUNIT_EXPECT_EQ(test,
+				ane_tm_collect_events(ane, &req, &finished),
+				-EIO);
+		KUNIT_EXPECT_EQ(test, ctx.checks, fail_at);
+	}
+
+	/* Enqueue must wedge/recover on a pre-latched fault before touching the engine. */
+	ctx.checks = 0;
+	ctx.fault_on_check = 1;
+	mutex_lock(&ane->engine_lock);
+	KUNIT_EXPECT_EQ(test, ane_tm_enqueue(ane, &req), -EIO);
+	mutex_unlock(&ane->engine_lock);
+	KUNIT_EXPECT_EQ(test, ctx.checks, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.recover_calls, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ane->wedged), 0);
+
+	for (unsigned int fail_at = 1; fail_at <= 3; fail_at++) {
+		ctx.checks = 0;
+		ctx.fault_on_check = fail_at;
+		KUNIT_EXPECT_EQ(test, ane_tm_push_tq(ane, &req), -EIO);
+		KUNIT_EXPECT_EQ(test, ctx.checks, fail_at);
+	}
+}
+
+static struct kunit_case ane_tm_test_cases[] = {
+	KUNIT_CASE(ane_tm_collect_events_checks_latch_every_read_test),
+	{}
+};
+
+static struct kunit_suite ane_tm_test_suite = {
+	.name = "ane-tm",
+	.test_cases = ane_tm_test_cases,
+};
+
+kunit_test_suite(ane_tm_test_suite);
+#endif

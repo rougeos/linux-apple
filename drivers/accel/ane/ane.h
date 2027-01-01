@@ -21,6 +21,7 @@
 
 #define ANE_DART_MAX 3
 #define ANE_DART_SCRATCH_MAX 16
+#define ANE_CLIENT_FAULTS_MAX 3
 
 /*
  * What owns a node of ane_device.mm, kept in drm_mm_node.color (the
@@ -252,6 +253,20 @@ struct ane_boost_slot {
 	struct freq_qos_request req;
 	u32 max_freq;
 };
+
+struct ane_file {
+	/*
+	 * Job faults (DART faults and failed/timed-out executions) recorded
+	 * on this open file under engine_lock. Once it reaches
+	 * ANE_CLIENT_FAULTS_MAX, further SUBMIT ioctls on this fd are refused.
+	 */
+	unsigned int faults;
+};
+
+static inline bool ane_client_fault_limit_reached(unsigned int faults)
+{
+	return faults >= ANE_CLIENT_FAULTS_MAX;
+}
 
 struct ane_request {
 	int qid;
