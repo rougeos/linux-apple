@@ -46,6 +46,8 @@
 
 #define HEVC_SCL_DIMS	0x127ffff
 #define HEVC_DMA_CONFIG	BIT(26)
+/* V4L2 stateless HEVC sentinel for a missing reference picture. */
+#define AVD_HEVC_MISSING_REF	0xff
 
 static inline u32 mv_color_size(u32 w, u32 h)
 {
@@ -73,6 +75,8 @@ struct avd_hevc_run {
 
 	int num_entry_point_offsets;
 	int num_slices;
+	u8 total_refs;
+	u8 fallback_ref_slot;
 
 	struct run_addr {
 		dma_addr_t mv_color;
@@ -127,6 +131,126 @@ struct avd_hevc_ctx {
 	} scratch;
 };
 
+static bool avd_hevc_cap_backed(struct avd_ctx *ctx, struct vb2_buffer *vb)
+{
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(vb);
+	u32 mv_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));
+	u32 min_len = ALIGN(ctx->comp.start_offset + ctx->comp.size, AVD_ALIGN) +
+		      mv_len;
+	u32 len = vb2_plane_size(vb, 0);
+
+	if (len < min_len)
+		return false;
+	if (buf->comp.start_offset > len ||
+	    buf->comp.size > len - buf->comp.start_offset)
+		return false;
+	return true;
+}
+
+VISIBLE_IF_KUNIT bool
+avd_hevc_frame_is_intra(const struct v4l2_ctrl_hevc_slice_params *slices,
+			u32 num_slices)
+{
+	u32 s;
+
+	for (s = 0; s < num_slices; s++) {
+		if (slices[s].slice_type != V4L2_HEVC_SLICE_TYPE_I)
+			return false;
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_frame_is_intra);
+
+/*
+ * Pin and check the CAPTURE buffers that stream_refs(), stream_slice_mv(), and
+ * avd_hevc_frame_prepare() resolve from the active DPB timestamps, before
+ * programming any DMA address. A timestamp with no published buffer falls back
+ * to the destination buffer.
+ */
+VISIBLE_IF_KUNIT bool
+avd_hevc_refs_backed(struct avd_ctx *ctx,
+		     const struct v4l2_ctrl_hevc_decode_params *decode,
+		     const struct v4l2_ctrl_hevc_slice_params *slices,
+		     u32 num_slices, struct vb2_v4l2_buffer *dst)
+{
+	struct vb2_buffer *vb;
+	unsigned int i;
+
+	if (!avd_hevc_cap_backed(ctx, &dst->vb2_buf))
+		return false;
+
+	if (avd_hevc_frame_is_intra(slices, num_slices))
+		return true;
+
+	for (i = 0; i < decode->num_active_dpb_entries; i++) {
+		vb = avd_find_ref(ctx, decode->dpb[i].timestamp);
+		if (vb && !avd_hevc_cap_backed(ctx, vb))
+			return false;
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_refs_backed);
+
+static bool avd_hevc_ref_idx_valid(u8 idx, u8 active_dpb)
+{
+	return idx == AVD_HEVC_MISSING_REF || idx < active_dpb;
+}
+
+VISIBLE_IF_KUNIT bool
+avd_hevc_has_missing_ref(const struct v4l2_ctrl_hevc_slice_params *slices,
+			 u32 num_slices)
+{
+	u32 s, i;
+
+	for (s = 0; s < num_slices; s++) {
+		const struct v4l2_ctrl_hevc_slice_params *sl = &slices[s];
+
+		if (sl->slice_type != V4L2_HEVC_SLICE_TYPE_P &&
+		    sl->slice_type != V4L2_HEVC_SLICE_TYPE_B)
+			continue;
+		for (i = 0; i <= sl->num_ref_idx_l0_active_minus1; i++) {
+			if (sl->ref_idx_l0[i] == AVD_HEVC_MISSING_REF)
+				return true;
+		}
+		if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B) {
+			for (i = 0; i <= sl->num_ref_idx_l1_active_minus1; i++) {
+				if (sl->ref_idx_l1[i] == AVD_HEVC_MISSING_REF)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_has_missing_ref);
+
+/*
+ * Map 0xff missing-reference entries to a programmed DPB slot: append a
+ * destination-backed fallback slot when fewer than @max_refs active entries
+ * exist, or reuse slot 0 when all @max_refs DPB slots already hold backed
+ * references.
+ */
+VISIBLE_IF_KUNIT u8
+avd_hevc_missing_ref_slot(const struct v4l2_ctrl_hevc_decode_params *decode,
+			  bool has_missing_ref, u8 max_refs, u8 *total_refs)
+{
+	u8 active = decode->num_active_dpb_entries;
+
+	if (!has_missing_ref) {
+		*total_refs = active;
+		return 0;
+	}
+	if (active < max_refs) {
+		*total_refs = active + 1;
+		return active;
+	}
+	*total_refs = active;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_missing_ref_slot);
+
 static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
@@ -156,7 +280,7 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 					       &ref_buf->base.vb.vb2_buf, 0) +
 				       ref_buf->comp.start_offset;
 
-		push(AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+		push(AVD_REF_NUM(run->total_refs - 1) |
 			     AVD_REF_FLAG_CONST |
 			     AVD_REF_FLAG_LONG(
 				     dpb->flags &
@@ -166,6 +290,17 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 		     "hdr_d0_ref_hdr");
 
 		push_comp(ctx, comp_addr, ref_buf->comp.offsets);
+	}
+
+	if (run->total_refs > decode->num_active_dpb_entries) {
+		dma_addr_t comp_addr = vb2_dma_contig_plane_dma_addr(
+					       &dst->base.vb.vb2_buf, 0) +
+				       dst->comp.start_offset;
+
+		push(AVD_REF_NUM(run->total_refs - 1) | AVD_REF_FLAG_CONST |
+			     AVD_REF_FLAG_LONG(0) | AVD_REF_DELTA_POC(0),
+		     "hdr_d0_ref_hdr");
+		push_comp(ctx, comp_addr, dst->comp.offsets);
 	}
 }
 
@@ -329,7 +464,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	u32 dma_config = avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER ?
 			 HEVC_DMA_CONFIG : 0;
 
-	bool is_intra = run->sl[0].slice_type == V4L2_HEVC_SLICE_TYPE_I;
+	bool is_intra = avd_hevc_frame_is_intra(run->sl, run->num_slices);
 
 	push(AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
 		     AVD_OP_HDR_FLAG_INTRA(is_intra) | AVD_OP_HDR_CONST |
@@ -596,19 +731,28 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 
 	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B ||
 	    sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) {
-		for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++)
+		for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++) {
+			u8 idx = sl->ref_idx_l0[i] == AVD_HEVC_MISSING_REF ?
+				 run->fallback_ref_slot : sl->ref_idx_l0[i];
+
 			push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
 				     AVD_OP_REF_LOOP_IDX(i) |
-				     AVD_OP_REF_DBP_IDX(sl->ref_idx_l0[i]),
+				     AVD_OP_REF_DBP_IDX(idx),
 			     "reference_frames_l0");
+		}
 		if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B)
 			for (int i = 0;
-			     i < sl->num_ref_idx_l1_active_minus1 + 1; i++)
+			     i < sl->num_ref_idx_l1_active_minus1 + 1; i++) {
+				u8 idx = sl->ref_idx_l1[i] ==
+					 AVD_HEVC_MISSING_REF ?
+					 run->fallback_ref_slot :
+					 sl->ref_idx_l1[i];
+
 				push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
 					     AVD_OP_REF_LOOP_IDX(i) |
-					     AVD_OP_REF_DBP_IDX(
-						     sl->ref_idx_l1[i]),
+					     AVD_OP_REF_DBP_IDX(idx),
 				     "reference_frames_l1");
+			}
 
 		stream_weights(ctx, run, sl);
 	}
@@ -643,7 +787,7 @@ static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
 	 * DPB (0xff); there is no collocated picture to take MVs from then.
 	 */
 	col = ref_list[sl->collocated_ref_idx];
-	col_in_dpb = col < ARRAY_SIZE(decode->dpb);
+	col_in_dpb = col < decode->num_active_dpb_entries;
 	ref = col_in_dpb ?
 		avd_get_ref_buf(ctx, &dst->base.vb, decode->dpb[col].timestamp) :
 		dst;
@@ -1047,9 +1191,10 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 }
 
 static void update_dec_buf_info(struct avd_decoded_buffer *buf,
-				const struct v4l2_ctrl_hevc_slice_params *sl)
+				const struct v4l2_ctrl_hevc_slice_params *sl,
+				u32 num_slices)
 {
-	buf->hevc.is_intra = sl->slice_type == V4L2_HEVC_SLICE_TYPE_I;
+	buf->hevc.is_intra = avd_hevc_frame_is_intra(sl, num_slices);
 }
 
 static void avd_hevc_adjust_decoded_fmt(struct avd_ctx *ctx,
@@ -1169,7 +1314,8 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 	u32 width, height, ep = 0, s, i, to;
 	s64 offset = 0, seg_offset, size, next;
 
-	if (!num_slices || payload > INT_MAX)
+	if (!num_slices || payload > INT_MAX ||
+	    decode->num_active_dpb_entries > ARRAY_SIZE(decode->dpb))
 		return -EINVAL;
 	avd_hevc_pic_in_ctbs(sps, &width, &height);
 
@@ -1180,19 +1326,47 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		if (sl->slice_segment_addr >= width * height)
 			return -EINVAL;
 
-		if (sl->slice_type != V4L2_HEVC_SLICE_TYPE_I) {
+		switch (sl->slice_type) {
+		case V4L2_HEVC_SLICE_TYPE_I:
+			break;
+		case V4L2_HEVC_SLICE_TYPE_P:
+		case V4L2_HEVC_SLICE_TYPE_B: {
 			bool l0 = sl->slice_type == V4L2_HEVC_SLICE_TYPE_P ||
 				  sl->flags &
 				  V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0;
 			u8 last = l0 ? sl->num_ref_idx_l0_active_minus1 :
 				       sl->num_ref_idx_l1_active_minus1;
 
+			if (sl->num_ref_idx_l0_active_minus1 >=
+			    ARRAY_SIZE(sl->ref_idx_l0))
+				return -EINVAL;
+			for (i = 0; i <= sl->num_ref_idx_l0_active_minus1; i++) {
+				if (!avd_hevc_ref_idx_valid(sl->ref_idx_l0[i],
+							    decode->num_active_dpb_entries))
+					return -EINVAL;
+			}
+			if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B) {
+				if (sl->num_ref_idx_l1_active_minus1 >=
+				    ARRAY_SIZE(sl->ref_idx_l1))
+					return -EINVAL;
+				for (i = 0;
+				     i <= sl->num_ref_idx_l1_active_minus1;
+				     i++) {
+					if (!avd_hevc_ref_idx_valid(sl->ref_idx_l1[i],
+								    decode->num_active_dpb_entries))
+						return -EINVAL;
+				}
+			}
 			if (sl->collocated_ref_idx >= ARRAY_SIZE(sl->ref_idx_l0))
 				return -EINVAL;
 			if ((sl->flags &
 			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) &&
 			    sl->collocated_ref_idx > last)
 				return -EINVAL;
+			break;
+		}
+		default:
+			return -EINVAL;
 		}
 
 		/* Both denominators are 0 to 7 (7.4.7.3); the core does not check. */
@@ -1673,17 +1847,17 @@ EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_compute_tiles);
  * frame. Detect the absolute layout (complete and unambiguous) and rewrite
  * the run's private copy into the equivalent NAL-relative description.
  */
-static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
+VISIBLE_IF_KUNIT int
+avd_hevc_normalize_slices(struct v4l2_ctrl_hevc_slice_params *sl,
+			  u32 num_slices, u32 payload)
 {
-	struct v4l2_ctrl_hevc_slice_params *sl =
-		(struct v4l2_ctrl_hevc_slice_params *)run->sl;
 	u64 nal_end = 0, data_end = 0, prev_end = 0;
 	bool nal = true, absolute = true;
-	int i;
+	u32 i;
 
-	if (!run->num_slices || !payload)
-		return;
-	for (i = 0; i < run->num_slices; i++) {
+	if (!num_slices || !payload)
+		return 0;
+	for (i = 0; i < num_slices; i++) {
 		u64 bytes = DIV_ROUND_UP((u64)sl[i].bit_size, 8);
 		u64 start = sl[i].data_byte_offset;
 
@@ -1697,16 +1871,27 @@ static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
 	nal &= nal_end == payload;
 	absolute &= data_end == payload;
 	if (!absolute || nal)
-		return;
-	for (i = 0; i < run->num_slices; i++) {
+		return 0;
+	for (i = 0; i < num_slices; i++) {
+		u64 bytes = DIV_ROUND_UP((u64)sl[i].bit_size, 8);
+		u64 start = sl[i].data_byte_offset;
+
+		if (start - prev_end + bytes > U32_MAX / 8)
+			return -EINVAL;
+		prev_end = start + bytes;
+	}
+	prev_end = 0;
+	for (i = 0; i < num_slices; i++) {
 		u64 bytes = DIV_ROUND_UP((u64)sl[i].bit_size, 8);
 		u64 start = sl[i].data_byte_offset;
 
 		sl[i].data_byte_offset = start - prev_end;
-		sl[i].bit_size = (start - prev_end + bytes) * 8;
+		sl[i].bit_size = (u32)(start - prev_end + bytes) * 8;
 		prev_end = start + bytes;
 	}
+	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_normalize_slices);
 
 static int avd_hevc_copy_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
@@ -1796,6 +1981,8 @@ unlock:
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 	mv_color_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));
+	if (dst_len < mv_color_len)
+		return -EINVAL;
 	run->addresses.mv_color =
 		run->base.y_out + round_down(dst_len - mv_color_len, AVD_ALIGN);
 	return 0;
@@ -1844,14 +2031,27 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 		goto complete;
 
 	payload = vb2_get_plane_payload(&run.base.bufs.src->vb2_buf, 0);
-	avd_hevc_normalize_slices(&run, payload);
+	ret = avd_hevc_normalize_slices(hevc_ctx->scratch.sl, run.num_slices,
+					payload);
+	if (ret)
+		goto complete;
 	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
 				    run.num_slices, run.entry_point_offsets,
 				    run.num_entry_point_offsets, payload);
 	if (ret)
 		goto complete;
+	if (!avd_hevc_refs_backed(ctx, run.decode, run.sl, run.num_slices,
+				  run.base.bufs.dst)) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "HEVC slice references an unbacked CAPTURE buffer, dropping frame\n");
+		ret = -EINVAL;
+		goto complete;
+	}
+	run.fallback_ref_slot = avd_hevc_missing_ref_slot(run.decode,
+			avd_hevc_has_missing_ref(run.sl, run.num_slices),
+			ARRAY_SIZE(run.decode->dpb), &run.total_refs);
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
-	update_dec_buf_info(dst, &run.sl[0]);
+	update_dec_buf_info(dst, run.sl, run.num_slices);
 
 	ret = avd_hevc_pick_bank(ctx, dst);
 	if (ret)
@@ -2131,21 +2331,27 @@ static int avd_hevc_t6040_fill_slice(struct avd_ctx *ctx,
 	}
 
 	for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++) {
+		u8 idx = sl->ref_idx_l0[i] == AVD_HEVC_MISSING_REF ?
+			 run->fallback_ref_slot : sl->ref_idx_l0[i];
+
 		if (ref_pos >= 30)
 			return -EINVAL;
 		avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
 				   AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
 				   AVD_OP_REF_LOOP_IDX(i) |
-				   AVD_OP_REF_DBP_IDX(sl->ref_idx_l0[i]));
+				   AVD_OP_REF_DBP_IDX(idx));
 	}
 	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B) {
 		for (int i = 0; i < sl->num_ref_idx_l1_active_minus1 + 1; i++) {
+			u8 idx = sl->ref_idx_l1[i] == AVD_HEVC_MISSING_REF ?
+				 run->fallback_ref_slot : sl->ref_idx_l1[i];
+
 			if (ref_pos >= 30)
 				return -EINVAL;
 			avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
 					   AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
 					   AVD_OP_REF_LOOP_IDX(i) |
-					   AVD_OP_REF_DBP_IDX(sl->ref_idx_l1[i]));
+					   AVD_OP_REF_DBP_IDX(idx));
 		}
 	}
 
@@ -2162,7 +2368,7 @@ static int avd_hevc_t6040_fill_slice(struct avd_ctx *ctx,
 			(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0 ?
 			 sl->ref_idx_l0 : sl->ref_idx_l1);
 		u8 col = ref_list[sl->collocated_ref_idx];
-		bool col_in_dpb = col < ARRAY_SIZE(decode->dpb);
+		bool col_in_dpb = col < decode->num_active_dpb_entries;
 		bool tmvp = !!(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED);
 		bool dep_sl = !!(sl->flags &
 				 V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT);
@@ -2249,7 +2455,10 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 		return ret;
 
 	payload = vb2_get_plane_payload(&run.base.bufs.src->vb2_buf, 0);
-	avd_hevc_normalize_slices(&run, payload);
+	ret = avd_hevc_normalize_slices(hevc_ctx->scratch.sl, run.num_slices,
+					payload);
+	if (ret)
+		return ret;
 	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
 				    run.num_slices, run.entry_point_offsets,
 				    run.num_entry_point_offsets, payload);
@@ -2268,8 +2477,18 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 	    num_cols > 21 || num_rows > 21)
 		return -EINVAL;
 
+	if (!avd_hevc_refs_backed(ctx, run.decode, run.sl, run.num_slices,
+				  run.base.bufs.dst)) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "HEVC slice references an unbacked CAPTURE buffer, dropping frame\n");
+		return -EINVAL;
+	}
+	run.fallback_ref_slot = avd_hevc_missing_ref_slot(run.decode,
+			avd_hevc_has_missing_ref(run.sl, run.num_slices),
+			AVD_T6040_HEVC_MAX_REFS, &run.total_refs);
+
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
-	update_dec_buf_info(dst, &run.sl[0]);
+	update_dec_buf_info(dst, run.sl, run.num_slices);
 
 	ret = avd_hevc_pick_bank(ctx, dst);
 	if (ret)
@@ -2292,7 +2511,7 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 	log2_ctb = sps->log2_min_luma_coding_block_size_minus3 +
 		   sps->log2_diff_max_min_luma_coding_block_size;
 	avd_hevc_pic_in_ctbs(sps, &pic_in_ctbs_width, &pic_in_ctbs_height);
-	is_intra = run.sl[0].slice_type == V4L2_HEVC_SLICE_TYPE_I;
+	is_intra = avd_hevc_frame_is_intra(run.sl, run.num_slices);
 
 	avd_t6040_put_le32(fp, AVD_T6040_FP_CODEC, AVD_T6040_CODEC_HEVC);
 	avd_t6040_put_le32(fp, AVD_T6040_FP_FRAME_NUM, f->frame_num);
@@ -2416,7 +2635,7 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 					V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE);
 
 			avd_t6040_put_le32(bufs, 0xb8 + i * 4,
-					   AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+					   AVD_REF_NUM(run.total_refs - 1) |
 					   AVD_REF_FLAG_CONST |
 					   AVD_REF_FLAG_LONG(is_lt) |
 					   AVD_REF_DELTA_POC(run.sl[0].slice_pic_order_cnt -
@@ -2429,6 +2648,26 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 						 comp_addr + ref_buf->comp.offsets[2]);
 			avd_t6040_put_iova_split(bufs, 0x138 + i * 4, 0x244 + i * 4,
 						 comp_addr + ref_buf->comp.offsets[3]);
+		}
+		if (run.total_refs > decode->num_active_dpb_entries) {
+			dma_addr_t comp_addr =
+				vb2_dma_contig_plane_dma_addr(&dst->base.vb.vb2_buf, 0) +
+				dst->comp.start_offset;
+
+			i = decode->num_active_dpb_entries;
+			avd_t6040_put_le32(bufs, 0xb8 + i * 4,
+					   AVD_REF_NUM(run.total_refs - 1) |
+					   AVD_REF_FLAG_CONST |
+					   AVD_REF_FLAG_LONG(0) |
+					   AVD_REF_DELTA_POC(0));
+			avd_t6040_put_iova_split(bufs, 0xd8 + i * 4, 0x1e4 + i * 4,
+						 comp_addr + dst->comp.offsets[0]);
+			avd_t6040_put_iova_split(bufs, 0xf8 + i * 4, 0x204 + i * 4,
+						 comp_addr + dst->comp.offsets[1]);
+			avd_t6040_put_iova_split(bufs, 0x118 + i * 4, 0x224 + i * 4,
+						 comp_addr + dst->comp.offsets[2]);
+			avd_t6040_put_iova_split(bufs, 0x138 + i * 4, 0x244 + i * 4,
+						 comp_addr + dst->comp.offsets[3]);
 		}
 	}
 

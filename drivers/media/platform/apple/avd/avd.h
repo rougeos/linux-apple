@@ -488,6 +488,19 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 			  const struct v4l2_ctrl_hevc_slice_params *slices,
 			  u32 num_slices, const u32 *entry_points,
 			  u32 num_entry_points, u32 payload);
+bool avd_hevc_frame_is_intra(const struct v4l2_ctrl_hevc_slice_params *slices,
+			     u32 num_slices);
+bool avd_hevc_has_missing_ref(const struct v4l2_ctrl_hevc_slice_params *slices,
+			      u32 num_slices);
+u8 avd_hevc_missing_ref_slot(const struct v4l2_ctrl_hevc_decode_params *decode,
+			     bool has_missing_ref, u8 max_refs,
+			     u8 *total_refs);
+bool avd_hevc_refs_backed(struct avd_ctx *ctx,
+			  const struct v4l2_ctrl_hevc_decode_params *decode,
+			  const struct v4l2_ctrl_hevc_slice_params *slices,
+			  u32 num_slices, struct vb2_v4l2_buffer *dst);
+int avd_hevc_normalize_slices(struct v4l2_ctrl_hevc_slice_params *sl,
+			      u32 num_slices, u32 payload);
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);

@@ -4,12 +4,18 @@
  * decoder.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/dma-mapping.h>
+#include <linux/unaligned.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-core.h>
 
 #include "avd.h"
+#include "avd-apple-t6040.h"
+#include "avd-inst.h"
+#include "avd-queue.h"
 
 /* 64x64 luma samples in 16x16 CTBs: 4x4 CTBs. */
 static void avd_hevc_test_sps(struct v4l2_ctrl_hevc_sps *sps)
@@ -321,7 +327,7 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	  .bytes = 100, .payload = U32_MAX, .ret = -EINVAL },
 	{ "P slice, collocated picture in the list",
 	  .type = V4L2_HEVC_SLICE_TYPE_P, .flags = AVD_TMVP, .col_idx = 1,
-	  .l0_last = 1, .l0_ref = 15, .bytes = 100, .payload = 100 },
+	  .l0_last = 1, .l0_ref = 1, .bytes = 100, .payload = 100 },
 	{ "P slice, collocated index past the active list",
 	  .type = V4L2_HEVC_SLICE_TYPE_P, .flags = AVD_TMVP, .col_idx = 2,
 	  .l0_last = 1, .bytes = 100, .payload = 100, .ret = -EINVAL },
@@ -331,12 +337,28 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	{ "P slice, collocated index past the list array",
 	  .type = V4L2_HEVC_SLICE_TYPE_P, .col_idx = 16, .l0_last = 15,
 	  .bytes = 100, .payload = 100, .ret = -EINVAL },
-	{ "P slice, missing reference marked past the DPB",
-	  .type = V4L2_HEVC_SLICE_TYPE_P, .l0_ref = 255, .bytes = 100,
+	{ "P slice, active L0 reference index past active DPB",
+	  .type = V4L2_HEVC_SLICE_TYPE_P, .l0_ref = 2, .bytes = 100,
+	  .payload = 100, .ret = -EINVAL },
+	{ "P slice, active L0 reference index 0xfe rejected",
+	  .type = V4L2_HEVC_SLICE_TYPE_P, .l0_ref = 0xfe, .bytes = 100,
+	  .payload = 100, .ret = -EINVAL },
+	{ "P slice, missing reference sentinel 0xff accepted",
+	  .type = V4L2_HEVC_SLICE_TYPE_P, .l0_ref = 0xff, .bytes = 100,
 	  .payload = 100 },
-	{ "B slice, missing L1 reference marked past the DPB",
-	  .type = V4L2_HEVC_SLICE_TYPE_B, .l0_ref = 255, .bytes = 100,
+	{ "B slice, valid L0 and L1 references",
+	  .type = V4L2_HEVC_SLICE_TYPE_B, .l0_last = 1, .l0_ref = 1,
+	  .bytes = 100, .payload = 100 },
+	{ "B slice, missing L0/L1 reference sentinel 0xff accepted",
+	  .type = V4L2_HEVC_SLICE_TYPE_B, .l0_ref = 0xff, .bytes = 100,
 	  .payload = 100 },
+	{ "B slice, active reference index 0xfe rejected",
+	  .type = V4L2_HEVC_SLICE_TYPE_B, .l0_ref = 0xfe, .bytes = 100,
+	  .payload = 100, .ret = -EINVAL },
+	{ "invalid slice type 3",
+	  .type = 3, .bytes = 100, .payload = 100, .ret = -EINVAL },
+	{ "invalid slice type 255",
+	  .type = 255, .bytes = 100, .payload = 100, .ret = -EINVAL },
 	{ "two tiles, entry point inside the slice", .tiles = true,
 	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
 	  .num_entry_points = 1, .entry_point = 40,
@@ -451,6 +473,7 @@ static void avd_hevc_weights_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sl);
 
 	avd_hevc_test_sps(&sps);
+	decode->num_active_dpb_entries = 1;
 	sl->slice_type = c->type;
 	sl->bit_size = 100 * 8;
 	sl->pred_weight_table.luma_log2_weight_denom = c->luma;
@@ -750,6 +773,537 @@ static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+static void avd_hevc_inter_refs_and_mixed_slices_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_sps sps;
+	struct v4l2_ctrl_hevc_pps pps = {};
+	u32 ep = 0;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	avd_hevc_test_sps(&sps);
+
+	/* Inter slices with non-0xff refs require active DPB entries. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[0].bit_size = 100 * 8;
+	decode->num_active_dpb_entries = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+
+	/* Empty DPB is accepted when every active reference is 0xff. */
+	sl[0].ref_idx_l0[0] = 0xff;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), 0);
+
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[0].ref_idx_l1[0] = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+	sl[0].ref_idx_l1[0] = 0xff;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), 0);
+
+	/* Mixed valid and 0xff entries pass; out-of-range non-0xff fails. */
+	decode->num_active_dpb_entries = 2;
+	sl[0].num_ref_idx_l0_active_minus1 = 2;
+	sl[0].num_ref_idx_l1_active_minus1 = 0;
+	sl[0].ref_idx_l0[0] = 0xff;
+	sl[0].ref_idx_l0[1] = 1;
+	sl[0].ref_idx_l0[2] = 0;
+	sl[0].ref_idx_l1[0] = 0xff;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), 0);
+	sl[0].ref_idx_l0[0] = 0xfe;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+	sl[0].ref_idx_l0[0] = 0;
+	sl[0].ref_idx_l1[0] = 0xfe;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+
+	/* Excessive DPB entry count is rejected. */
+	decode->num_active_dpb_entries = V4L2_HEVC_DPB_ENTRIES_NUM_MAX + 1;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+
+	/* Active L1 index is checked independently of L0. */
+	decode->num_active_dpb_entries = 2;
+	sl[0].num_ref_idx_l0_active_minus1 = 1;
+	sl[0].num_ref_idx_l1_active_minus1 = 1;
+	sl[0].ref_idx_l0[0] = 0;
+	sl[0].ref_idx_l0[1] = 1;
+	sl[0].ref_idx_l1[0] = 1;
+	sl[0].ref_idx_l1[1] = 2;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+
+	/* Out-of-range inactive entries past active_minus1 are ignored. */
+	sl[0].ref_idx_l1[1] = 0;
+	sl[0].ref_idx_l0[2] = 0xfe;
+	sl[0].ref_idx_l1[2] = 0xfe;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), 0);
+
+	/* Active reference counts past the reference list arrays are rejected. */
+	sl[0].num_ref_idx_l0_active_minus1 = V4L2_HEVC_DPB_ENTRIES_NUM_MAX;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+	sl[0].num_ref_idx_l0_active_minus1 = 0;
+	sl[0].num_ref_idx_l1_active_minus1 = V4L2_HEVC_DPB_ENTRIES_NUM_MAX;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), -EINVAL);
+
+	/* Mixed I + P frame is non-intra and validates later inter slices. */
+	memset(sl, 0, 2 * sizeof(*sl));
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[0].bit_size = 50 * 8;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[1].slice_segment_addr = 8;
+	sl[1].bit_size = 50 * 8;
+	KUNIT_EXPECT_TRUE(test, avd_hevc_frame_is_intra(sl, 2));
+
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[1].num_ref_idx_l0_active_minus1 = 0;
+	sl[1].ref_idx_l0[0] = 0;
+	KUNIT_EXPECT_FALSE(test, avd_hevc_frame_is_intra(sl, 2));
+
+	decode->num_active_dpb_entries = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), -EINVAL);
+	decode->num_active_dpb_entries = 1;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), 0);
+	sl[1].ref_idx_l0[0] = 1;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), -EINVAL);
+}
+
+static void avd_hevc_missing_ref_slot_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	u8 total_refs = 0, slot;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	/* I-only or inter without 0xff in active lists: no missing ref. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[0].ref_idx_l0[0] = 0xff;
+	KUNIT_EXPECT_FALSE(test, avd_hevc_has_missing_ref(sl, 1));
+
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[0].num_ref_idx_l0_active_minus1 = 0;
+	sl[0].ref_idx_l0[0] = 0;
+	sl[0].ref_idx_l0[1] = 0xff; /* inactive */
+	KUNIT_EXPECT_FALSE(test, avd_hevc_has_missing_ref(sl, 1));
+
+	/* Active 0xff in L0 or L1 (including later slice) sets missing ref. */
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[1].num_ref_idx_l0_active_minus1 = 0;
+	sl[1].num_ref_idx_l1_active_minus1 = 0;
+	sl[1].ref_idx_l0[0] = 0;
+	sl[1].ref_idx_l1[0] = 0xff;
+	KUNIT_EXPECT_TRUE(test, avd_hevc_has_missing_ref(sl, 2));
+
+	/* No missing ref keeps total_refs == active_dpb. */
+	decode->num_active_dpb_entries = 3;
+	slot = avd_hevc_missing_ref_slot(decode, false,
+					 V4L2_HEVC_DPB_ENTRIES_NUM_MAX,
+					 &total_refs);
+	KUNIT_EXPECT_EQ(test, slot, 0);
+	KUNIT_EXPECT_EQ(test, total_refs, 3);
+
+	/* active_dpb = 0 with 0xff appends slot 0, total 1. */
+	decode->num_active_dpb_entries = 0;
+	slot = avd_hevc_missing_ref_slot(decode, true,
+					 V4L2_HEVC_DPB_ENTRIES_NUM_MAX,
+					 &total_refs);
+	KUNIT_EXPECT_EQ(test, slot, 0);
+	KUNIT_EXPECT_EQ(test, total_refs, 1);
+
+	/* active_dpb = 3 with 0xff appends slot 3, total 4. */
+	decode->num_active_dpb_entries = 3;
+	slot = avd_hevc_missing_ref_slot(decode, true,
+					 V4L2_HEVC_DPB_ENTRIES_NUM_MAX,
+					 &total_refs);
+	KUNIT_EXPECT_EQ(test, slot, 3);
+	KUNIT_EXPECT_EQ(test, total_refs, 4);
+
+	/* active_dpb = 16 with 0xff reuses slot 0, total 16. */
+	decode->num_active_dpb_entries = V4L2_HEVC_DPB_ENTRIES_NUM_MAX;
+	slot = avd_hevc_missing_ref_slot(decode, true,
+					 V4L2_HEVC_DPB_ENTRIES_NUM_MAX,
+					 &total_refs);
+	KUNIT_EXPECT_EQ(test, slot, 0);
+	KUNIT_EXPECT_EQ(test, total_refs, V4L2_HEVC_DPB_ENTRIES_NUM_MAX);
+
+	/* T6040 max_refs = 8 reuses slot 0 at active_dpb = 8. */
+	decode->num_active_dpb_entries = AVD_T6040_HEVC_MAX_REFS;
+	slot = avd_hevc_missing_ref_slot(decode, true,
+					 AVD_T6040_HEVC_MAX_REFS,
+					 &total_refs);
+	KUNIT_EXPECT_EQ(test, slot, 0);
+	KUNIT_EXPECT_EQ(test, total_refs, AVD_T6040_HEVC_MAX_REFS);
+}
+
+static void avd_hevc_refs_backed_test(struct kunit *test)
+{
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *frame;
+	struct avd_decoded_buffer *dst, *ref;
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	u32 min_len;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	ref = kunit_kzalloc(test, sizeof(*ref), GFP_KERNEL);
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, ref);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	ctx->dev = avd;
+	ctx->coded_fmt.fmt.pix_mp.width = 64;
+	ctx->coded_fmt.fmt.pix_mp.height = 64;
+	ctx->comp.start_offset = 64 * 64 * 3 / 2;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, 64, 64);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	frame->ctx = ctx;
+	avd->building = frame;
+
+	/* Align(comp end, 256) + mv_color_size(64, 64) = 256 */
+	min_len = ALIGN(ctx->comp.start_offset + ctx->comp.size, AVD_ALIGN) + 256;
+
+	dst->comp = ctx->comp;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].length = min_len;
+
+	ref->comp = ctx->comp;
+	ref->base.vb.vb2_buf.num_planes = 1;
+	ref->base.vb.vb2_buf.planes[0].length = min_len;
+	avd_ref_publish(ctx, ref, 1000);
+
+	decode->num_active_dpb_entries = 1;
+	decode->dpb[0].timestamp = 1000;
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+
+	KUNIT_EXPECT_TRUE(test, avd_hevc_refs_backed(ctx, decode, sl, 1,
+						     &dst->base.vb));
+	avd_frame_put_refs(frame);
+
+	/* Undersized reference CAPTURE buffer is rejected for inter frames. */
+	ref->base.vb.vb2_buf.planes[0].length = min_len - 1;
+	KUNIT_EXPECT_FALSE(test, avd_hevc_refs_backed(ctx, decode, sl, 1,
+						      &dst->base.vb));
+	avd_frame_put_refs(frame);
+
+	/* Mixed [I, P] frame also checks active DPB backing buffers. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	KUNIT_EXPECT_FALSE(test, avd_hevc_refs_backed(ctx, decode, sl, 2,
+						      &dst->base.vb));
+	avd_frame_put_refs(frame);
+
+	/* Pure I frame does not touch DPB backing buffers. */
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	KUNIT_EXPECT_TRUE(test, avd_hevc_refs_backed(ctx, decode, sl, 2,
+						     &dst->base.vb));
+	avd_frame_put_refs(frame);
+
+	/* Undersized destination buffer is rejected even for I frames. */
+	dst->base.vb.vb2_buf.planes[0].length = min_len - 1;
+	KUNIT_EXPECT_FALSE(test, avd_hevc_refs_backed(ctx, decode, sl, 1,
+						      &dst->base.vb));
+	avd_frame_put_refs(frame);
+}
+
+static void avd_hevc_normalize_slices_overflow_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_slice_params *sl;
+
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	/* Valid absolute-offset layout (FFmpeg style) rewrites to NAL-relative. */
+	sl[0].data_byte_offset = 10;
+	sl[0].bit_size = 40 * 8;
+	sl[1].data_byte_offset = 60;
+	sl[1].bit_size = 40 * 8;
+	KUNIT_EXPECT_EQ(test, avd_hevc_normalize_slices(sl, 2, 100), 0);
+	KUNIT_EXPECT_EQ(test, sl[0].data_byte_offset, 10U);
+	KUNIT_EXPECT_EQ(test, sl[0].bit_size, 50U * 8);
+	KUNIT_EXPECT_EQ(test, sl[1].data_byte_offset, 10U);
+	KUNIT_EXPECT_EQ(test, sl[1].bit_size, 50U * 8);
+
+	/* Slice whose rewritten bit_size would overflow u32 is rejected. */
+	memset(sl, 0, 2 * sizeof(*sl));
+	sl[0].data_byte_offset = 0x10000000U;
+	sl[0].bit_size = 0x10000001U * 8U;
+	KUNIT_EXPECT_EQ(test,
+			avd_hevc_normalize_slices(sl, 1, 0x20000001U),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, sl[0].data_byte_offset, 0x10000000U);
+	KUNIT_EXPECT_EQ(test, sl[0].bit_size, 0x10000001U * 8U);
+}
+
+static int avd_hevc_t6040_noop_resume(struct avd_dev *avd)
+{
+	return 0;
+}
+
+static void avd_hevc_t6040_noop_shutdown(struct avd_dev *avd)
+{
+}
+
+/*
+ * T6040 native frame prepare must classify mixed [I, P] multi-slice frames as
+ * non-intra, emit the DPB reference table (plus a destination-backed fallback
+ * slot for 0xff missing references), and classify pure [I, I] frames as intra.
+ */
+static void avd_hevc_t6040_frame_prepare_mixed_slices_test(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test-hevc-t6040",
+		.resume = avd_hevc_t6040_noop_resume,
+		.shutdown = avd_hevc_t6040_noop_shutdown,
+	};
+	static const struct avd_queue_pm_ops qops = {};
+	static const struct avd_variant variant = {};
+	static const struct avd_decoded_fmt_desc decoded_fmts[] = {
+		{
+			.fourcc = V4L2_PIX_FMT_NV12,
+			.image_fmt = AVD_IMG_FMT_420_8BIT,
+		},
+	};
+	static const struct avd_coded_fmt_desc coded_fmt_desc = {
+		.fourcc = V4L2_PIX_FMT_HEVC_SLICE,
+		.ops = &avd_hevc_fmt_ops,
+		.frame_ops = &avd_hevc_frame_ops,
+		.decoded_fmts = decoded_fmts,
+		.num_decoded_fmts = ARRAY_SIZE(decoded_fmts),
+	};
+	static const struct v4l2_ctrl_config sps_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_SPS,
+	};
+	static const struct v4l2_ctrl_config pps_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_PPS,
+	};
+	static const struct v4l2_ctrl_config dec_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
+	};
+	static const struct v4l2_ctrl_config scl_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_SCALING_MATRIX,
+	};
+	static const struct v4l2_ctrl_config slice_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+		.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+		.type = V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS,
+		.dims = { 16 },
+	};
+	static const struct v4l2_ctrl_config ep_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS,
+		.dims = { 16 },
+		.max = 0xffffffff,
+		.step = 1,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *frame;
+	struct avd_buf fp_buf = {};
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst, *ref;
+	struct vb2_queue *out_q, *cap_q;
+	struct v4l2_ctrl *c_sps, *c_pps, *c_dec, *c_scl, *c_sl, *c_ep;
+	struct v4l2_ctrl_hevc_sps *sps;
+	struct v4l2_ctrl_hevc_decode_params *dec;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	dma_addr_t src_dma = 0x220000000ULL;
+	dma_addr_t dst_dma = 0x230000000ULL;
+	dma_addr_t ref_dma = 0x240000000ULL;
+	u8 *fp_cpu;
+	u32 min_len, hdr0, ref0, ref1, sl1_ref0, sl1_ref1;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	ref = kunit_kzalloc(test, sizeof(*ref), GFP_KERNEL);
+	out_q = kunit_kzalloc(test, sizeof(*out_q), GFP_KERNEL);
+	cap_q = kunit_kzalloc(test, sizeof(*cap_q), GFP_KERNEL);
+	fp_cpu = kunit_kzalloc(test, AVD_T6040_HEVC_END, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, ref);
+	KUNIT_ASSERT_NOT_NULL(test, out_q);
+	KUNIT_ASSERT_NOT_NULL(test, cap_q);
+	KUNIT_ASSERT_NOT_NULL(test, fp_cpu);
+
+	avd->dev = kunit_device_register(test, "avd-hevc-t6040");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	KUNIT_ASSERT_EQ(test,
+			dma_coerce_mask_and_coherent(avd->dev,
+						     DMA_BIT_MASK(64)),
+			0);
+	avd->variant = &variant;
+	avd_pm_init(avd, &backend, &qops);
+	avd->pm.dart_active = true;
+
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &coded_fmt_desc;
+	ctx->image_fmt = AVD_IMG_FMT_420_8BIT;
+	ctx->coded_fmt.fmt.pix_mp.width = 64;
+	ctx->coded_fmt.fmt.pix_mp.height = 64;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 64;
+	ctx->decoded_fmt.fmt.pix_mp.height = 64;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 64;
+	ctx->comp.start_offset = 64 * 64 * 3 / 2;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, 64, 64);
+	/* Keep KUnit's coherent DMA allocation under MAX_PAGE_ORDER. */
+	ctx->fifo_size = SZ_4K;
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	KUNIT_ASSERT_EQ(test, avd_hevc_fmt_ops.start(ctx), 0);
+	ctx->fifo_size = avd_fifo_size(64, 64);
+
+	out_q->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	out_q->mem_ops = &avd_hevc_test_mem_ops;
+	cap_q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	cap_q->mem_ops = &avd_hevc_test_mem_ops;
+
+	min_len = ALIGN(ctx->comp.start_offset + ctx->comp.size, AVD_ALIGN) + 256;
+
+	src->vb.vb2_buf.vb2_queue = out_q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_dma;
+	src->vb.vb2_buf.planes[0].length = 100;
+	src->vb.vb2_buf.planes[0].bytesused = 100;
+	src->vb.vb2_buf.timestamp = 2000;
+
+	dst->comp = ctx->comp;
+	dst->base.vb.vb2_buf.vb2_queue = cap_q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_dma;
+	dst->base.vb.vb2_buf.planes[0].length = min_len;
+
+	ref->comp = ctx->comp;
+	ref->base.vb.vb2_buf.vb2_queue = cap_q;
+	ref->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	ref->base.vb.vb2_buf.num_planes = 1;
+	ref->base.vb.vb2_buf.planes[0].mem_priv = &ref_dma;
+	ref->base.vb.vb2_buf.planes[0].length = min_len;
+	avd_ref_publish(ctx, ref, 1000);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 6);
+	c_sps = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &sps_cfg, NULL);
+	c_pps = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &pps_cfg, NULL);
+	c_dec = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &dec_cfg, NULL);
+	c_scl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &scl_cfg, NULL);
+	c_sl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &slice_cfg, NULL);
+	c_ep = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &ep_cfg, NULL);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+	KUNIT_ASSERT_NOT_NULL(test, c_sps);
+	KUNIT_ASSERT_NOT_NULL(test, c_pps);
+	KUNIT_ASSERT_NOT_NULL(test, c_dec);
+	KUNIT_ASSERT_NOT_NULL(test, c_scl);
+	KUNIT_ASSERT_NOT_NULL(test, c_sl);
+	KUNIT_ASSERT_NOT_NULL(test, c_ep);
+
+	sps = c_sps->p_cur.p;
+	avd_hevc_test_sps(sps);
+	sps->chroma_format_idc = 1;
+
+	dec = c_dec->p_cur.p;
+	dec->num_active_dpb_entries = 1;
+	dec->dpb[0].timestamp = 1000;
+
+	/* Mixed [I, P] frame with valid ref 0 and missing ref 0xff. */
+	c_sl->elems = 2;
+	sl = c_sl->p_cur.p;
+	memset(sl, 0, 2 * sizeof(*sl));
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[0].bit_size = 50 * 8;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[1].slice_segment_addr = 8;
+	sl[1].bit_size = 50 * 8;
+	sl[1].num_ref_idx_l0_active_minus1 = 1;
+	sl[1].ref_idx_l0[0] = 0;
+	sl[1].ref_idx_l0[1] = 0xff;
+
+	fp_buf.cpu = fp_cpu;
+	fp_buf.size = AVD_T6040_HEVC_END;
+	frame->ctx = ctx;
+	frame->src = &src->vb;
+	frame->dst = &dst->base.vb;
+	frame->fp = &fp_buf;
+	avd->building = frame;
+
+	KUNIT_ASSERT_EQ(test, avd_hevc_frame_ops.prepare(ctx, frame), 0);
+	KUNIT_EXPECT_FALSE(test, dst->hevc.is_intra);
+	hdr0 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_HDR_OFF);
+	KUNIT_EXPECT_EQ(test, hdr0 & AVD_OP_HDR_FLAG_INTRA(1), 0U);
+	ref0 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_BUFS_OFF + 0xb8);
+	ref1 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_BUFS_OFF + 0xb8 + 4);
+	KUNIT_EXPECT_EQ(test, ref0 & (AVD_REF_NUM(15) | AVD_REF_FLAG_CONST),
+			AVD_REF_NUM(1) | AVD_REF_FLAG_CONST);
+	KUNIT_EXPECT_EQ(test, ref1 & (AVD_REF_NUM(15) | AVD_REF_FLAG_CONST),
+			AVD_REF_NUM(1) | AVD_REF_FLAG_CONST);
+	sl1_ref0 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_SLICES_OFF +
+				      AVD_T6040_HEVC_SLICE_STRIDE + 0x08);
+	sl1_ref1 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_SLICES_OFF +
+				      AVD_T6040_HEVC_SLICE_STRIDE + 0x0c);
+	KUNIT_EXPECT_EQ(test, sl1_ref0 & AVD_OP_REF_DBP_IDX(15),
+			AVD_OP_REF_DBP_IDX(0));
+	KUNIT_EXPECT_EQ(test, sl1_ref1 & AVD_OP_REF_DBP_IDX(15),
+			AVD_OP_REF_DBP_IDX(1));
+
+	avd_hevc_frame_ops.retire(ctx, frame, VB2_BUF_STATE_DONE);
+	avd_frame_put_refs(frame);
+
+	/* Pure [I, I] frame sets intra flag and skips reference table. */
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	KUNIT_ASSERT_EQ(test, avd_hevc_frame_ops.prepare(ctx, frame), 0);
+	KUNIT_EXPECT_TRUE(test, dst->hevc.is_intra);
+	hdr0 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_HDR_OFF);
+	KUNIT_EXPECT_NE(test, hdr0 & AVD_OP_HDR_FLAG_INTRA(1), 0U);
+	ref0 = get_unaligned_le32(fp_cpu + AVD_T6040_HEVC_BUFS_OFF + 0xb8);
+	KUNIT_EXPECT_EQ(test, ref0, 0U);
+
+	avd_hevc_frame_ops.retire(ctx, frame, VB2_BUF_STATE_DONE);
+	avd_frame_put_refs(frame);
+	avd->building = NULL;
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	avd_hevc_fmt_ops.stop(ctx);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -764,6 +1318,11 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
+	KUNIT_CASE(avd_hevc_inter_refs_and_mixed_slices_test),
+	KUNIT_CASE(avd_hevc_missing_ref_slot_test),
+	KUNIT_CASE(avd_hevc_refs_backed_test),
+	KUNIT_CASE(avd_hevc_normalize_slices_overflow_test),
+	KUNIT_CASE(avd_hevc_t6040_frame_prepare_mixed_slices_test),
 	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
 	{}
 };

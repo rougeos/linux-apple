@@ -992,7 +992,8 @@ def conformance(out):
 
 def check_hevc_banks(out, qfw):
     hevc = (ROOT / 'avd-hevc.c').read_text()
-    declarations = hevc[hevc.index('#define AVD_HEVC_BANKS'):hevc.index('static void stream_refs')]
+    declarations = hevc[hevc.index('#define AVD_HEVC_BANKS'):
+                        hevc.index('};\n\n', hevc.index('struct avd_hevc_ctx {')) + 3]
     wire = qfw[qfw.index('#define AVDQ_MAGIC'):qfw.index('/* Arguments of dev_dbg()')]
     code = out / 'hevc-banks.c'
     code.write_text(PRELUDE + wire + declarations +
