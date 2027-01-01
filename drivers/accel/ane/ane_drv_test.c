@@ -756,6 +756,69 @@ static void ane_gem_mmap_success_and_munmap_test(struct kunit *test)
 	__free_page(page0);
 }
 
+/*
+ * ane_gem_vm_fault() must index bo->pages[] by vmf->pgoff (not relative to
+ * vma->vm_start), so a partially unmapped/split VMA faults the right page and
+ * out-of-range pgoff returns VM_FAULT_SIGBUS.
+ */
+static void ane_gem_vm_fault_uses_pgoff_test(struct kunit *test)
+{
+	struct page *pages[2];
+	struct ane_bo *bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	struct vm_area_struct *vma;
+	struct file *filp;
+	unsigned long addr;
+
+	pages[0] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	pages[1] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, pages[0]);
+	KUNIT_ASSERT_NOT_NULL(test, pages[1]);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
+
+	kref_init(&bo->base.refcount);
+	bo->base.funcs = &ane_gem_object_funcs;
+	bo->base.size = 2 * PAGE_SIZE;
+	bo->pages = pages;
+	bo->npages = 2;
+
+	filp = anon_inode_getfile("[ane-kunit-fault]", &ane_test_gem_mmap_fops,
+				  &bo->base, O_RDWR);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(filp));
+
+	addr = vm_mmap(filp, 0, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_VALUE(addr));
+
+	/*
+	 * Unmap page 0 so the remaining VMA starts at page 1 (vm_pgoff == 1),
+	 * then check that out-of-range vmf->pgoff (2) returns VM_FAULT_SIGBUS
+	 * even though vmf.address == vma->vm_start (relative offset 0).
+	 */
+	KUNIT_ASSERT_EQ(test, vm_munmap(addr, PAGE_SIZE), 0);
+
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, addr + PAGE_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_EXPECT_EQ(test, vma->vm_pgoff, 1UL);
+	{
+		struct vm_fault vmf = {
+			.vma = vma,
+			.address = vma->vm_start,
+			.pgoff = 2,
+		};
+
+		KUNIT_EXPECT_EQ(test, ane_gem_object_funcs.vm_ops->fault(&vmf),
+				(vm_fault_t)VM_FAULT_SIGBUS);
+	}
+	mmap_read_unlock(current->mm);
+
+	KUNIT_ASSERT_EQ(test, vm_munmap(addr + PAGE_SIZE, PAGE_SIZE), 0);
+	fput(filp);
+	__free_page(pages[0]);
+	__free_page(pages[1]);
+}
+
 #define ANE_TEST_DART_STREAM_CMD	0x20
 #define ANE_TEST_DART_CMD_INV		BIT(20)
 #define ANE_TEST_DART_STREAM_SEL	0x34
@@ -1095,6 +1158,7 @@ static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_gem_mmap_subpage_enxio_refcount_test),
 	KUNIT_CASE(ane_gem_mmap_error_refcount_test),
 	KUNIT_CASE(ane_gem_mmap_success_and_munmap_test),
+	KUNIT_CASE(ane_gem_vm_fault_uses_pgoff_test),
 	{}
 };
 

@@ -315,6 +315,7 @@ void ane_release_preserved_pages(struct page **pages, u32 npages);
 int ane_reclaim_preserved(struct ane_device *ane);
 
 int ane_perf_init(struct ane_device *ane, unsigned int high_level);
+void ane_perf_stop_work(struct ane_device *ane);
 int ane_perf_exit(struct ane_device *ane);
 int ane_perf_begin(struct ane_device *ane);
 void ane_perf_end(struct ane_device *ane);

@@ -601,9 +601,10 @@ int ane_reclaim_preserved(struct ane_device *ane)
 					       iova + ((u64)i << ane->shift),
 					       1UL << ane->shift);
 			if (unmapped != 1UL << ane->shift) {
-				dev_err(ane->dev,
-					"preserved unmap short at %#llx: %zu\n",
-					iova + ((u64)i << ane->shift), unmapped);
+				dev_err_ratelimited(ane->dev,
+						    "preserved unmap short at %#llx: %zu\n",
+						    iova + ((u64)i << ane->shift),
+						    unmapped);
 				unmap_short = true;
 			}
 		}
@@ -625,9 +626,9 @@ int ane_reclaim_preserved(struct ane_device *ane)
 		count++;
 	}
 	if (count)
-		dev_info(ane->dev,
-			 "reclaimed %lu wedge-preserved mapping(s) after quiesce\n",
-			 count);
+		dev_info_ratelimited(ane->dev,
+				     "reclaimed %lu wedge-preserved mapping(s) after quiesce\n",
+				     count);
 	return scratch_err;
 }
 
@@ -637,15 +638,13 @@ static vm_fault_t ane_gem_vm_fault(struct vm_fault *vmf)
 	struct drm_gem_object *gem = vma->vm_private_data;
 	struct ane_bo *bo = to_bo(gem);
 	struct page *page;
-	pgoff_t offset;
 
 	if (!bo->pages)
 		return VM_FAULT_SIGBUS;
 
-	offset = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
-	if (offset >= bo->npages)
+	if (vmf->pgoff >= bo->npages)
 		return VM_FAULT_SIGBUS;
-	page = bo->pages[offset];
+	page = bo->pages[vmf->pgoff];
 
 	return vmf_insert_page(vma, vmf->address, page);
 }
@@ -685,7 +684,8 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 			 * the DART was not part of the job that wedged and
 			 * the engine cannot reach it, so it is freed below.
 			 */
-			dev_err(ane->dev, "wedged: preserving bo mapping\n");
+			dev_err_ratelimited(ane->dev,
+					    "wedged: preserving bo mapping\n");
 			list_del_init(&bo->node);
 			list_del_init(&bo->mapped_node);
 			ane_preserve_bo(ane, bo);
@@ -1730,6 +1730,11 @@ static void ane_platform_remove(struct platform_device *pdev)
 	mutex_lock(&ane->engine_lock);
 	ane->removed = true;
 	drm_dev_unplug(&ane->drm);
+	/*
+	 * Stop asynchronous boost and idle work before any early return so
+	 * neither delayed work nor the cpufreq notifier can outlive removal.
+	 */
+	ane_perf_stop_work(ane);
 
 	if (atomic_read(&ane->wedged)) {
 		dev_err(ane->dev,
@@ -2517,9 +2522,40 @@ static void ane_bo_cap_and_preserved_accounting_test(struct kunit *test)
 	drm_mm_takedown(&ane->mm);
 }
 
+static void ane_remove_wedged_stops_boost_and_idle_work_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+
+	KUNIT_ASSERT_EQ(test, ane_perf_init(ane, 0), 0);
+	KUNIT_ASSERT_TRUE(test, ane->perf.initialized);
+	KUNIT_ASSERT_TRUE(test, ane->perf.cpu_boost);
+	KUNIT_ASSERT_TRUE(test, ane->boost.nb_registered);
+	KUNIT_ASSERT_NOT_NULL(test, ane->boost.slots);
+
+	/* Arm both perf.idle and boost.off before wedged removal. */
+	ane_boost_begin(ane);
+	ane_boost_end(ane);
+	mod_delayed_work(system_dfl_wq, &ane->perf.idle,
+			 msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&ane->perf.idle));
+
+	atomic_set(&ane->wedged, 1);
+	ane_platform_remove(ctx->pdev);
+
+	KUNIT_EXPECT_EQ(test, ctx->perf_exit_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ane->perf.cpu_boost);
+	KUNIT_EXPECT_FALSE(test, ane->boost.nb_registered);
+	KUNIT_EXPECT_NULL(test, ane->boost.slots);
+	KUNIT_EXPECT_FALSE(test, ane->boost.on);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ane->boost.off));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ane->perf.idle));
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
+	KUNIT_CASE(ane_remove_wedged_stops_boost_and_idle_work_test),
 	KUNIT_CASE(ane_ioctl_copies_unlocked_test),
 	KUNIT_CASE(ane_powered_test),
 	KUNIT_CASE(ane_system_suspend_unmaps_mapped_bos_test),

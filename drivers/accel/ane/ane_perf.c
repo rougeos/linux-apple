@@ -310,6 +310,24 @@ int ane_perf_init(struct ane_device *ane, unsigned int high_level)
 	return 0;
 }
 
+/*
+ * Stop asynchronous performance idle work and CPU-cluster boost (including
+ * its cpufreq policy notifier) without touching hardware votes or power
+ * domains. Safe even before an early return on a wedged device removal.
+ */
+void ane_perf_stop_work(struct ane_device *ane)
+{
+	struct ane_perf *p = &ane->perf;
+
+	if (!p->initialized)
+		return;
+	if (p->cpu_boost) {
+		ane_boost_exit(ane);
+		p->cpu_boost = false;
+	}
+	disable_delayed_work_sync(&p->idle);
+}
+
 int ane_perf_exit(struct ane_device *ane)
 {
 	struct ane_perf *p = &ane->perf;
@@ -321,11 +339,7 @@ int ane_perf_exit(struct ane_device *ane)
 #endif
 	if (!p->initialized)
 		return 0;
-	if (p->cpu_boost) {
-		ane_boost_exit(ane);
-		p->cpu_boost = false;
-	}
-	disable_delayed_work_sync(&p->idle);
+	ane_perf_stop_work(ane);
 	mutex_lock(&p->lock);
 	p->busy = false;
 	ret = ane_perf_drop(ane);

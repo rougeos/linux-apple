@@ -450,8 +450,10 @@ static int ane_tm_abort_queue(struct ane_device *ane, int qid)
 	if (!ret && done < 0)
 		ret = done;
 	if (ret) {
-		dev_err(ane->dev, "q%d abort not taken: %d (abort %#x)\n", qid,
-			ret, ret == -EIO ? 0 : tm_read32(ane, TM_ABORT));
+		dev_err_ratelimited(ane->dev,
+				    "q%d abort not taken: %d (abort %#x)\n",
+				    qid, ret,
+				    ret == -EIO ? 0 : tm_read32(ane, TM_ABORT));
 		return ret;
 	}
 
@@ -462,12 +464,15 @@ static int ane_tm_abort_queue(struct ane_device *ane, int qid)
 		ret = done;
 	if (ret) {
 		if (ret == -EIO)
-			dev_err(ane->dev, "q%d abort: DART fault latched\n", qid);
+			dev_err_ratelimited(ane->dev,
+					    "q%d abort: DART fault latched\n",
+					    qid);
 		else
-			dev_err(ane->dev,
-				"q%d abort taken but queue not idle: hw %#x pending %#x\n",
-				qid, tq_read32(ane, TQ_HW_STATUS(qid)),
-				tq_read32(ane, TQ_PENDING(qid)));
+			dev_err_ratelimited(ane->dev,
+					    "q%d abort taken but queue not idle: hw %#x pending %#x\n",
+					    qid,
+					    tq_read32(ane, TQ_HW_STATUS(qid)),
+					    tq_read32(ane, TQ_PENDING(qid)));
 		return ret;
 	}
 
@@ -608,9 +613,10 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 			if (err)
 				goto wedge;
 			ane_dart_unmask(ane);
-			dev_err(ane->dev,
-				"DART fault contained: status=%#x iova=%#llx scratch=%d\n",
-				fault_status, fault_iova, scratch_pages);
+			dev_err_ratelimited(ane->dev,
+					    "DART fault contained: status=%#x iova=%#llx scratch=%d\n",
+					    fault_status, fault_iova,
+					    scratch_pages);
 		}
 		return -EIO;
 	}
@@ -647,9 +653,9 @@ static void ane_tm_wedge_and_recover(struct ane_device *ane,
 	ane_dart_unmask(ane);
 	if (atomic_xchg(&ane->wedged, 1) == 0) {
 		__module_get(THIS_MODULE);
-		dev_err(ane->dev,
-			"tm completion failed: %d, finish lines=%x (q%d nid=%#x)\n",
-			err, finished, req->qid, req->nid);
+		dev_err_ratelimited(ane->dev,
+				    "tm completion failed: %d, finish lines=%x (q%d nid=%#x)\n",
+				    err, finished, req->qid, req->nid);
 	}
 
 	/* Stop the hung queue cleanly first where the task manager still
@@ -658,11 +664,13 @@ static void ane_tm_wedge_and_recover(struct ane_device *ane,
 	 */
 	if (err == -ETIMEDOUT && ane->tm_retention && tm_abort) {
 		if (!ane_tm_abort_queue(ane, req->qid))
-			dev_info(ane->dev, "q%d hung job aborted: queue idle, nothing pending\n",
-				 req->qid);
+			dev_info_ratelimited(ane->dev,
+					     "q%d hung job aborted: queue idle, nothing pending\n",
+					     req->qid);
 		else
-			dev_info(ane->dev, "q%d abort not taken; the power cycle stops the task\n",
-				 req->qid);
+			dev_info_ratelimited(ane->dev,
+					     "q%d abort not taken; the power cycle stops the task\n",
+					     req->qid);
 	}
 
 	/* One bounded recovery attempt: stop the tm, power-cycle the engine
@@ -670,8 +678,8 @@ static void ane_tm_wedge_and_recover(struct ane_device *ane,
 	 * resources until reboot.
 	 */
 	if (ane_tm_recover(ane) < 0)
-		dev_err(ane->dev,
-			"recovery failed; submissions disabled, resources retained while DMA may be active; retry reset or reboot\n");
+		dev_err_ratelimited(ane->dev,
+				    "recovery failed; submissions disabled, resources retained while DMA may be active; retry reset or reboot\n");
 }
 
 /*
@@ -776,8 +784,9 @@ static int ane_verify_off(void *ctx)
 				100, 100000, false, ane);
 	if (err)
 		c->poweroff_failed = true;
-	dev_info(ane->dev, "recovery: engine power-off actual=%#x rc=%d\n",
-		 ane_ps_act(ane), err);
+	dev_info_ratelimited(ane->dev,
+			     "recovery: engine power-off actual=%#x rc=%d\n",
+			     ane_ps_act(ane), err);
 	return err;
 }
 
@@ -914,17 +923,20 @@ int ane_tm_recover(struct ane_device *ane)
 	if (!atomic_read(&ane->wedged))
 		return 0;
 	if (ane->wedge_final) {
-		dev_err(ane->dev, "no recovery: %s; reboot required\n",
-			ane->wedge_reason);
+		dev_err_ratelimited(ane->dev,
+				    "no recovery: %s; reboot required\n",
+				    ane->wedge_reason);
 		return -EIO;
 	}
 
-	dev_err(ane->dev, "recovering: power-cycling engine partitions\n");
+	dev_err_ratelimited(ane->dev,
+			    "recovering: power-cycling engine partitions\n");
 
 	err = ane_pd_cycle(ane, &poweroff_failed);
 	if (err) {
-		dev_err(ane->dev, "recovery: engine power cycle failed: %d\n",
-			err);
+		dev_err_ratelimited(ane->dev,
+				    "recovery: engine power cycle failed: %d\n",
+				    err);
 		if (poweroff_failed)
 			ane_tm_wedge_final(ane,
 					   "engine partitions did not power off during recovery");
@@ -934,8 +946,9 @@ int ane_tm_recover(struct ane_device *ane)
 	/* No engine MMIO before the islands read powered on. */
 	err = ane_ps_verify_on(ane);
 	if (err) {
-		dev_err(ane->dev,
-			"recovery: ane set islands not powered on: %d\n", err);
+		dev_err_ratelimited(ane->dev,
+				    "recovery: ane set islands not powered on: %d\n",
+				    err);
 		return err;
 	}
 
@@ -961,8 +974,9 @@ int ane_tm_recover(struct ane_device *ane)
 	status = ane_rec_read32(ane, "TM_STATUS tm+0x54",
 				ane->engine + ANE_TM_BASE + TM_STATUS);
 	if (err) {
-		dev_err(ane->dev, "recovery: tm not idle after reset: %#x\n",
-			status);
+		dev_err_ratelimited(ane->dev,
+				    "recovery: tm not idle after reset: %#x\n",
+				    status);
 		return err;
 	}
 
@@ -973,13 +987,16 @@ int ane_tm_recover(struct ane_device *ane)
 	 */
 	err = ane_reclaim_preserved(ane);
 	if (err) {
-		dev_err(ane->dev, "recovery: scratch release failed: %d\n", err);
+		dev_err_ratelimited(ane->dev,
+				    "recovery: scratch release failed: %d\n",
+				    err);
 		return err;
 	}
 
 	if (atomic_xchg(&ane->wedged, 0)) {
 		module_put(THIS_MODULE); /* verified reset releases the wedge pin */
-		dev_info(ane->dev, "tm recovered: idle, accepting work again\n");
+		dev_info_ratelimited(ane->dev,
+				     "tm recovered: idle, accepting work again\n");
 	}
 	return 0;
 }
