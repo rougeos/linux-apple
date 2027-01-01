@@ -331,6 +331,7 @@ static void avd_pm_perf_frame_start(struct avd_dev *d,u32 width,u32 height,
 static void avd_pm_perf_idle(struct avd_dev *d) { assert(d && !d->inflight); perf_idles++; }
 static void mod_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
 static int avd_buf_alloc(struct avd_dev *d,struct avd_buf *b,size_t n) { (void)d;(void)b;(void)n;return -ENOMEM; }
+static int avd_dev_buf_alloc(struct avd_dev *d,struct avd_buf *b,size_t n) { return avd_buf_alloc(d,b,n); }
 static void *devm_kzalloc(void *d,size_t n,int f) { (void)d;(void)f;return calloc(1,n); }
 static int transport_submit(struct avd_dev *d,struct avd_frame *f) {
  (void)d;if(!send_result)send_tags[send_count++]=f->tag;return send_result;

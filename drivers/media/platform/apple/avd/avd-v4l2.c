@@ -13,6 +13,7 @@
 
 #include <kunit/visibility.h>
 #include <linux/pm_runtime.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include <media/v4l2-event.h>
@@ -793,12 +794,18 @@ VISIBLE_IF_KUNIT int avd_try_capture_fmt(struct file *file, void *priv,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_try_capture_fmt);
 
-static int avd_try_output_fmt(struct file *file, void *priv,
-			      struct v4l2_format *f)
+static u32 avd_output_max_sizeimage(u32 width, u32 height)
+{
+	return clamp_t(u64, (u64)width * height * 3 / 2, SZ_4M, SZ_64M);
+}
+
+VISIBLE_IF_KUNIT int avd_try_output_fmt(struct file *file, void *priv,
+					struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	struct avd_ctx *ctx = file_to_ctx(file);
 	const struct avd_coded_fmt_desc *desc;
+	u32 max_size;
 
 	desc = avd_find_coded_fmt_desc(ctx, pix_mp->pixelformat);
 	if (!desc) {
@@ -813,12 +820,17 @@ static int avd_try_output_fmt(struct file *file, void *priv,
 	/* All coded formats are considered single planar for now. */
 	pix_mp->num_planes = 1;
 
+	max_size = avd_output_max_sizeimage(pix_mp->width, pix_mp->height);
 	if (!pix_mp->plane_fmt[0].sizeimage)
 		pix_mp->plane_fmt[0].sizeimage =
-			pix_mp->width * f->fmt.pix_mp.height;
+			min_t(u64, (u64)pix_mp->width * pix_mp->height,
+			      max_size);
+	else if (pix_mp->plane_fmt[0].sizeimage > max_size)
+		pix_mp->plane_fmt[0].sizeimage = max_size;
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_try_output_fmt);
 
 VISIBLE_IF_KUNIT int avd_s_capture_fmt(struct file *file, void *priv,
 				       struct v4l2_format *f)
@@ -1058,6 +1070,10 @@ static int avd_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 		for (i = 0; i < f->fmt.pix_mp.num_planes; i++) {
 			if (sizes[i] < f->fmt.pix_mp.plane_fmt[i].sizeimage)
 				return -EINVAL;
+			if (V4L2_TYPE_IS_OUTPUT(vq->type) &&
+			    sizes[i] > avd_output_max_sizeimage(f->fmt.pix_mp.width,
+								f->fmt.pix_mp.height))
+				return -EINVAL;
 		}
 	} else {
 		*num_planes = f->fmt.pix_mp.num_planes;
@@ -1204,17 +1220,20 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 
 	/*
-	 * The context's instruction FIFO is only used while OUTPUT streams.
-	 * Frames are bounded by the CAPTURE format, which can be larger than
-	 * the OUTPUT one.
+	 * The context's instruction FIFO is only used by legacy/host
+	 * transports while OUTPUT streams; open-queue and native Apple
+	 * firmware use each codec bank's own FIFO. Frames are bounded by the
+	 * CAPTURE format, which can be larger than the OUTPUT one.
 	 */
 	ctx->fifo_size = avd_fifo_size(max(ctx->coded_fmt.fmt.pix_mp.width,
 					   ctx->decoded_fmt.fmt.pix_mp.width),
 				       max(ctx->coded_fmt.fmt.pix_mp.height,
 					   ctx->decoded_fmt.fmt.pix_mp.height));
-	ret = avd_buf_alloc(ctx->dev, &ctx->inst, ctx->fifo_size);
-	if (ret)
-		goto err_return_buffers;
+	if (!avd_backend_is_qfw(ctx->dev) && !avd_backend_is_apple(ctx->dev)) {
+		ret = avd_buf_alloc(ctx->dev, &ctx->inst, ctx->fifo_size);
+		if (ret)
+			goto err_return_buffers;
+	}
 
 	if (desc->ops->start) {
 		ret = desc->ops->start(ctx);

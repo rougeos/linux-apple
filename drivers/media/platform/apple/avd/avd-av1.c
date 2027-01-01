@@ -2176,10 +2176,10 @@ static int avd_av1_run(struct avd_ctx *ctx)
 
 	set_header(ctx, &run);
 	set_tiles(ctx, &run);
-	if (av1_ctx->nbanks > 1) {
+	if (avd_backend_is_qfw(ctx->dev))
 		ctx->job_fifo = av1_ctx->b->codec.bufs.inst.addr;
+	if (av1_ctx->nbanks > 1)
 		smp_store_release(&av1_ctx->b->prepared, true);
-	}
 
 	avd_run_postamble(ctx, &run.base);
 

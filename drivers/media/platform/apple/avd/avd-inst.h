@@ -168,11 +168,14 @@
 #define AVD_FIFO_MIN_SIZE		(12 << 20)
 #define AVD_FIFO_BYTES_PER_PIXEL	3
 #define AVD_FIFO_ALIGN			(1 << 20)
+#define AVD_FIFO_MAX_SIZE		(0xffffffffU & ~(AVD_FIFO_ALIGN - 1))
 
 static inline u32 avd_fifo_size(u32 width, u32 height)
 {
 	u64 size = (u64)width * height * AVD_FIFO_BYTES_PER_PIXEL;
 
+	if (size >= AVD_FIFO_MAX_SIZE)
+		return AVD_FIFO_MAX_SIZE;
 	size = (size + AVD_FIFO_ALIGN - 1) & ~(u64)(AVD_FIFO_ALIGN - 1);
 	return size > AVD_FIFO_MIN_SIZE ? size : AVD_FIFO_MIN_SIZE;
 }

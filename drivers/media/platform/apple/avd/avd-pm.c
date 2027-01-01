@@ -79,7 +79,29 @@ struct avd_dma_release {
 	void *cpu;
 	dma_addr_t addr;
 	size_t size;
+	bool budgeted;
 };
+
+static bool avd_dma_budget_reserve(struct avd_dev *avd, size_t size)
+{
+	u64 limit = avd->dma_budget ?: AVD_DMA_BUDGET_BYTES;
+	s64 cur, next;
+
+	if ((u64)size > limit || size > S64_MAX)
+		return false;
+	cur = atomic64_read(&avd->dma_bytes);
+	do {
+		if (cur < 0 || (u64)cur > limit - size)
+			return false;
+		next = cur + (s64)size;
+	} while (!atomic64_try_cmpxchg(&avd->dma_bytes, &cur, next));
+	return true;
+}
+
+static void avd_dma_budget_release(struct avd_dev *avd, size_t size)
+{
+	atomic64_sub((s64)size, &avd->dma_bytes);
+}
 
 static void avd_dma_unmap(struct avd_dev *avd,
 			  struct avd_deferred_unmap *unmap)
@@ -88,10 +110,13 @@ static void avd_dma_unmap(struct avd_dev *avd,
 
 	release = container_of(unmap, struct avd_dma_release, unmap);
 	dma_free_coherent(avd->dev, release->size, release->cpu, release->addr);
+	if (release->budgeted)
+		avd_dma_budget_release(avd, release->size);
 	kfree(release);
 }
 
-int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
+static int avd_buf_alloc_common(struct avd_dev *avd, struct avd_buf *buf,
+				size_t size, gfp_t gfp, bool budgeted)
 {
 	struct avd_dma_release *release;
 
@@ -99,17 +124,21 @@ int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
 	if (!size)
 		return -ENOMEM;
 
-	/* Allocate the release record now: freeing must never need to allocate. */
-	release = kzalloc_obj(*release);
-	if (!release)
+	if (budgeted && !avd_dma_budget_reserve(avd, size))
 		return -ENOMEM;
+
+	/* Allocate the release record now: freeing must never need to allocate. */
+	release = kzalloc_obj(*release, gfp);
+	if (!release)
+		goto err_release_budget;
 	INIT_LIST_HEAD(&release->unmap.node);
 	release->unmap.unmap = avd_dma_unmap;
 	release->size = size;
-	release->cpu = dma_alloc_coherent(avd->dev, size, &release->addr, GFP_KERNEL);
+	release->budgeted = budgeted;
+	release->cpu = dma_alloc_coherent(avd->dev, size, &release->addr, gfp);
 	if (!release->cpu) {
 		kfree(release);
-		return -ENOMEM;
+		goto err_release_budget;
 	}
 
 	/* Payload length, not an allocation rounding, is used by codec packers. */
@@ -118,6 +147,21 @@ int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
 	buf->size = size;
 	buf->release = release;
 	return 0;
+
+err_release_budget:
+	if (budgeted)
+		avd_dma_budget_release(avd, size);
+	return -ENOMEM;
+}
+
+int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
+{
+	return avd_buf_alloc_common(avd, buf, size, GFP_KERNEL_ACCOUNT, true);
+}
+
+int avd_dev_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
+{
+	return avd_buf_alloc_common(avd, buf, size, GFP_KERNEL, false);
 }
 
 void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf)

@@ -40,7 +40,7 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	if (count > SIZE_MAX / sizeof(u32))
 		return -EOVERFLOW;
 	if (f->prog->size < count * sizeof(u32)) {
-		ret = avd_buf_alloc(avd, f->prog, count * sizeof(u32));
+		ret = avd_dev_buf_alloc(avd, f->prog, count * sizeof(u32));
 		if (ret)
 			return ret;
 	}

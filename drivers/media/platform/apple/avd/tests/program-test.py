@@ -132,6 +132,8 @@ static int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)
 { (void)d; free(b->cpu); b->cpu = calloc(1,n); b->size = n;
  b->addr=next_iova; next_iova+=(n+0xffff)&~0xffffULL; return b->cpu ? 0 : -ENOMEM; }
 static void avd_buf_free(struct avd_dev *d, struct avd_buf *b) { (void)d;free(b->cpu);memset(b,0,sizeof(*b)); }
+static int avd_dev_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)
+{ return avd_buf_alloc(d, b, n); }
 static struct avd_decoded_buffer *vb2_to_avd_decoded_buf(struct vb2_buffer *b)
 { return (void *)b; }
 static struct avd_decoded_buffer reference;

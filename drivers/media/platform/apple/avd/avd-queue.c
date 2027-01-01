@@ -705,7 +705,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	memset(f->cmd, 0, sizeof(f->cmd));
 	if (ops) {
 		if (!f->prog->cpu) {
-			ret = avd_buf_alloc(avd, f->prog, AVD_PROGRAM_SIZE);
+			ret = avd_dev_buf_alloc(avd, f->prog, AVD_PROGRAM_SIZE);
 			if (ret)
 				goto fail;
 		}
@@ -724,7 +724,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 				goto fail;
 			}
 			if (!f->fp->cpu) {
-				ret = avd_buf_alloc(avd, f->fp, avd->variant->fp_size);
+				ret = avd_dev_buf_alloc(avd, f->fp, avd->variant->fp_size);
 				if (ret)
 					goto fail;
 			}

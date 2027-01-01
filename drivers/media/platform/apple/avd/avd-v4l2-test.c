@@ -4,13 +4,17 @@
  * video decoder.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
+#include <linux/sizes.h>
 #include <linux/workqueue.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "avd.h"
+#include "avd-inst.h"
 
 static const struct avd_coded_fmt_ops avd_test_ops = {};
 
@@ -261,9 +265,163 @@ static void avd_ctrl_copy_locked_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+static void avd_test_output_fmt(struct v4l2_format *f, u32 fourcc, u32 width,
+				u32 height, u32 sizeimage)
+{
+	memset(f, 0, sizeof(*f));
+	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	f->fmt.pix_mp.pixelformat = fourcc;
+	f->fmt.pix_mp.width = width;
+	f->fmt.pix_mp.height = height;
+	f->fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
+}
+
+static void avd_try_output_fmt_sizeimage_test(struct kunit *test)
+{
+	struct avd_test_fmt t;
+	struct avd_dev *avd;
+	struct v4l2_format f;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->capabilities = AVD_CAPABILITY_H264 | AVD_CAPABILITY_HEVC;
+
+	avd_test_fmt_init(test, &t);
+	t.ctx->dev = avd;
+
+	/* Small streams clamp sizeimage to 4 MiB while preserving defaults. */
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_H264_SLICE, 64, 64, 0);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, 64U * 64U);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_H264_SLICE, 64, 64, U32_MAX);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_4M);
+
+	/* 1080p allows legitimate bitstream sizes and clamps excessive requests. */
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_H264_SLICE, 1920, 1088, 0);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage,
+			1920U * 1088U);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_H264_SLICE, 1920, 1088, SZ_2M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_2M);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_H264_SLICE, 1920, 1088, SZ_64M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_4M);
+
+	/* 4K keeps headroom up to 3/2 * w * h (~11.9 MiB). */
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 3840, 2160, SZ_8M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_8M);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 3840, 2160, SZ_64M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage,
+			3840U * 2160U * 3U / 2U);
+
+	/* 8K keeps headroom up to 3/2 * w * h (~47.5 MiB). */
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 7680, 4320, SZ_32M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_32M);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 7680, 4320, SZ_128M);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage,
+			7680U * 4320U * 3U / 2U);
+
+	/* 16K clamps both default and caller-requested sizeimage to 64 MiB. */
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 16384, 16384, 0);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_64M);
+
+	avd_test_output_fmt(&f, V4L2_PIX_FMT_HEVC_SLICE, 16384, 16384, U32_MAX);
+	KUNIT_ASSERT_EQ(test, avd_try_output_fmt(t.file, NULL, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, SZ_64M);
+
+	/* FIFO sizing covers 1080p/4K/8K and does not wrap on huge inputs. */
+	KUNIT_EXPECT_EQ(test, avd_fifo_size(1920, 1088), 12U << 20);
+	KUNIT_EXPECT_EQ(test, avd_fifo_size(3840, 2160), 24U << 20);
+	KUNIT_EXPECT_EQ(test, avd_fifo_size(7680, 4320), 95U << 20);
+	KUNIT_EXPECT_EQ(test, avd_fifo_size(65536, 65536), AVD_FIFO_MAX_SIZE);
+}
+
+static int avd_dma_budget_noop_resume(struct avd_dev *avd)
+{
+	return 0;
+}
+
+static void avd_dma_budget_noop_shutdown(struct avd_dev *avd)
+{
+}
+
+static void avd_dma_budget_test(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test-dma-budget",
+		.resume = avd_dma_budget_noop_resume,
+		.shutdown = avd_dma_budget_noop_shutdown,
+	};
+	static const struct avd_queue_pm_ops qops = {};
+	struct avd_dev *avd;
+	struct avd_buf b1 = {}, b2 = {}, b3 = {}, dev_buf = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-dma-budget");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	KUNIT_ASSERT_EQ(test,
+			dma_coerce_mask_and_coherent(avd->dev,
+						     DMA_BIT_MASK(64)),
+			0);
+
+	avd_pm_init(avd, &backend, &qops);
+	avd->pm.dart_active = true;
+	avd->dma_budget = SZ_16K;
+
+	/* Allocations up to the device budget succeed; excess fails -ENOMEM. */
+	KUNIT_ASSERT_EQ(test, avd_buf_alloc(avd, &b1, SZ_8K), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_8K);
+	KUNIT_ASSERT_EQ(test, avd_buf_alloc(avd, &b2, SZ_8K), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+	KUNIT_EXPECT_EQ(test, avd_buf_alloc(avd, &b3, SZ_4K), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, b3.cpu);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+
+	/* Device-owned slot allocations do not charge the context budget. */
+	KUNIT_ASSERT_EQ(test, avd_dev_buf_alloc(avd, &dev_buf, SZ_8K), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+	avd_buf_free(avd, &dev_buf);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+
+	/* Freeing while DART is active releases budget immediately. */
+	avd_buf_free(avd, &b1);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_8K);
+	KUNIT_ASSERT_EQ(test, avd_buf_alloc(avd, &b3, SZ_8K), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+
+	/* Deferred unmap keeps budget reserved until power-on drains unmaps. */
+	avd->pm.dart_active = false;
+	avd_buf_free(avd, &b2);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_16K);
+	KUNIT_EXPECT_EQ(test, avd_buf_alloc(avd, &b1, SZ_8K), -ENOMEM);
+
+	KUNIT_ASSERT_EQ(test, avd_pm_power_on(avd), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), (s64)SZ_8K);
+	KUNIT_ASSERT_EQ(test, avd_buf_alloc(avd, &b1, SZ_8K), 0);
+
+	avd_buf_free(avd, &b1);
+	avd_buf_free(avd, &b3);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&avd->dma_bytes), 0LL);
+}
+
 static struct kunit_case avd_v4l2_test_cases[] = {
 	KUNIT_CASE(avd_try_capture_fmt_test),
 	KUNIT_CASE(avd_s_capture_fmt_test),
+	KUNIT_CASE(avd_try_output_fmt_sizeimage_test),
+	KUNIT_CASE(avd_dma_budget_test),
 	KUNIT_CASE(avd_ctrl_copy_test),
 	KUNIT_CASE(avd_ctrl_copy_locked_test),
 	{}

@@ -14,9 +14,11 @@
 #ifndef AVD_H_
 #define AVD_H_
 
+#include <linux/atomic.h>
 #include <linux/platform_device.h>
 #include <linux/firmware.h>
 #include <linux/iommu.h>
+#include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 
@@ -75,6 +77,8 @@
 #define AVD_ALIGN	256
 /* hevc, with a b slice where all references are active and weights are sent */
 #define AVD_MAX_INST	512
+/* Device-wide cap on coherent DMA bytes held across active contexts. */
+#define AVD_DMA_BUDGET_BYTES	SZ_1G
 
 struct avd_ctx;
 struct avd_dev;
@@ -377,6 +381,11 @@ struct avd_dev {
 	unsigned int capabilities;
 	/* What the loaded image's CODECS trailer (or its absence) allows. */
 	unsigned int fw_capabilities;
+
+	/* Coherent DMA bytes allocated across contexts, bounded by dma_budget. */
+	atomic64_t dma_bytes;
+	/* Optional override for AVD_DMA_BUDGET_BYTES (0 uses default). */
+	u64 dma_budget;
 };
 
 struct avd_segment {
@@ -457,6 +466,7 @@ int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
 int avd_submit_job(struct avd_ctx *ctx);
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size);
+int avd_dev_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size);
 void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf);
 
 void avd_reset_coded_fmt(struct avd_ctx *ctx);
@@ -568,6 +578,7 @@ struct avd_h264_kunit_bank_result {
 
 int avd_h264_kunit_bank_ownership(struct device *dev,
 				  struct avd_h264_kunit_bank_result *res);
+int avd_try_output_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_try_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_s_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame);
