@@ -144,7 +144,7 @@ post += hw[hw.index('#define AVD_V3_'):hw.index('int avd_boot(')]
 post += '#define w32(r,v) writel((v),avd->ctrl+(r))\n#define m32(r,v) w32(r,(v)|readl(avd->ctrl+(r)))\n'
 post += function(hw, 't8112_configure_stream') + function(hw, 't8122_configure_stream')
 post += function(qfw, 'avd_qfw_picture_banks')
-post += function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit')
+post += function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit')
 post += '\nstatic int avd_submit_job(struct avd_ctx *ctx){return avd_open_build_program(ctx);}\n'
 
 

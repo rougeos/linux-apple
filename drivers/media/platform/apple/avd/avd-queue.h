@@ -58,6 +58,8 @@ struct avd_frame {
 	unsigned long deadline;		/* jiffies, per-frame watchdog */
 	/* True while the buffers still use m2m's held-CAPTURE completion path. */
 	bool scheduler_held;
+	/* Aborted by a reset caused elsewhere: do not blame f->ctx on retire. */
+	bool reset_aborted;
 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
 	bool vp_done;
 	bool vp_retired;

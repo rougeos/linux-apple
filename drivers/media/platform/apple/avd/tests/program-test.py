@@ -100,6 +100,7 @@ struct avd_variant { unsigned int quirks, revision, fifo_slots, vp_slots[4], vp_
  void (*configure_stream)(struct avd_dev *,dma_addr_t,u8,u32); };
 struct avd_dev { const struct avd_variant *variant; struct avd_frame *building; bool queued;
  struct avd_qfw *qfw; void *ctrl,*mbox,*dev; u32 capabilities;
+ bool reset_pending; struct avd_ctx *reset_culprit;
  struct avd_frame frames[16]; int queue_work, queue_lock; };
 struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;
  unsigned int memory; };
@@ -1064,8 +1065,9 @@ def main():
     inst = inst.replace('push(ctx, (addr + offsets[i]) >> 7);', '{ record_dma(ctx,addr+offsets[i],7,1); push(ctx, (addr + offsets[i]) >> 7); }')
     helpers = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-params.h').read_text(), flags=re.M)
     code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config +
-                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
-                    function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
+                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_fail_all') +
+                    function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
+                    function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-Wno-sign-compare', '-Wno-unused-function',

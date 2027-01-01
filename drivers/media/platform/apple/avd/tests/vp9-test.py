@@ -129,7 +129,7 @@ hw = (AVD / 'avd-hw.c').read_text()
 source += hw[hw.index('#define AVD_V3_'):hw.index('int avd_boot(')]
 source += '#define w32(r,v) writel((v),avd->ctrl+(r))\n#define m32(r,v) w32(r,(v)|readl(avd->ctrl+(r)))\n'
 source += function(hw, 't8112_configure_stream')
-source += function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit')
+source += function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit')
 source += '\nstatic int avd_submit_job(struct avd_ctx *ctx) { return avd_open_build_program(ctx); }\n'
 source += r'''
 static void write_program(const char *dir,const char *name,struct avd_frame *f) {

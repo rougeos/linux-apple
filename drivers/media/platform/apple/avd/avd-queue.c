@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <kunit/visibility.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/delay.h>
@@ -8,6 +9,7 @@
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/user_namespace.h>
 #include <linux/ww_mutex.h>
 
 #include "avd.h"
@@ -230,6 +232,79 @@ void avd_frame_signal_dst_fence(struct avd_frame *f, int status)
 	dma_fence_put(fence);
 }
 
+/* queue_mutex held. Track resets/timeouts caused by each UID per storm window. */
+VISIBLE_IF_KUNIT void avd_uid_record_timeout(struct avd_dev *avd, kuid_t uid,
+					     unsigned long now)
+{
+	struct avd_uid_timeout *slot = NULL, *oldest_unthrottled = NULL;
+	struct avd_uid_timeout *oldest = NULL;
+	unsigned int i;
+
+	for (i = 0; i < AVD_UID_TRACK_SLOTS; i++) {
+		struct avd_uid_timeout *cur = &avd->uid_timeouts[i];
+
+		if (cur->valid && uid_eq(cur->uid, uid)) {
+			if (time_after(now, cur->window_start + AVD_STORM_WINDOW)) {
+				cur->window_start = now;
+				cur->count = 1;
+			} else if (cur->count < UINT_MAX) {
+				cur->count++;
+			}
+			if (cur->count == AVD_UID_TIMEOUT_MAX)
+				dev_warn_ratelimited(avd->dev,
+						     "uid %u throttled after %u decoder timeouts\n",
+						     from_kuid(&init_user_ns, uid),
+						     cur->count);
+			return;
+		}
+		if (!cur->valid ||
+		    time_after(now, cur->window_start + AVD_STORM_WINDOW)) {
+			if (!slot)
+				slot = cur;
+		} else {
+			if (cur->count < AVD_UID_TIMEOUT_MAX &&
+			    (!oldest_unthrottled ||
+			     time_before(cur->window_start,
+					 oldest_unthrottled->window_start)))
+				oldest_unthrottled = cur;
+			if (!oldest ||
+			    time_before(cur->window_start, oldest->window_start))
+				oldest = cur;
+		}
+	}
+
+	if (!slot)
+		slot = oldest_unthrottled ?: oldest;
+	slot->valid = true;
+	slot->uid = uid;
+	slot->window_start = now;
+	slot->count = 1;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_uid_record_timeout);
+
+/* queue_mutex held. True while @uid has reached its timeout limit in window. */
+VISIBLE_IF_KUNIT bool avd_uid_is_throttled(struct avd_dev *avd, kuid_t uid,
+					   unsigned long now)
+{
+	unsigned int i;
+
+	for (i = 0; i < AVD_UID_TRACK_SLOTS; i++) {
+		struct avd_uid_timeout *cur = &avd->uid_timeouts[i];
+
+		if (!cur->valid || !uid_eq(cur->uid, uid))
+			continue;
+		if (time_after(now, cur->window_start + AVD_STORM_WINDOW)) {
+			cur->valid = false;
+			cur->count = 0;
+			return false;
+		}
+		return cur->count >= AVD_UID_TIMEOUT_MAX;
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_uid_is_throttled);
+
 /* queue_mutex excludes callbacks and context destruction from retirement. */
 static void avd_retire(struct avd_dev *avd)
 {
@@ -256,7 +331,8 @@ static void avd_retire(struct avd_dev *avd)
 			state = f->status ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
 			if (!f->status && !f->scheduler_held) {
 				ctx->hw_errors = 0;
-			} else if (f->status && ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
+			} else if (f->status && !f->reset_aborted &&
+				   ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
 				   !ctx->broken) {
 				ctx->broken = true;
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
@@ -303,6 +379,7 @@ static void avd_retire(struct avd_dev *avd)
 			f->ctx = NULL;
 			f->src = NULL;
 			f->dst = NULL;
+			f->reset_aborted = false;
 			f->state = AVD_FRAME_FREE;
 			avd->inflight--;
 			if (!avd->inflight) {
@@ -319,8 +396,14 @@ static void avd_retire(struct avd_dev *avd)
 	} while (progress);
 }
 
-/* A reset invalidates every firmware-owned slot, including other clients. */
-static void avd_reset_queue(struct avd_dev *avd, int status)
+/*
+ * A reset invalidates every firmware-owned slot, including other clients.
+ * Only @culprit (when identified) accounts the failure against its context
+ * error budget and per-UID timeout window; unaffected contexts have in-flight
+ * frames aborted cleanly without marking them broken.
+ */
+static void avd_reset_queue(struct avd_dev *avd, int status,
+			    struct avd_ctx *culprit)
 {
 	struct avd_ctx *ctx;
 	unsigned long flags;
@@ -338,6 +421,35 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 	if (avd->faulted) {
 		ret = -ENODEV;
 	} else {
+		if (status != -ESHUTDOWN) {
+			bool have_uid = false, single_uid = true;
+			kuid_t sole_uid = INVALID_UID;
+
+			if (culprit) {
+				have_uid = true;
+				sole_uid = culprit->uid;
+			} else {
+				spin_lock_irqsave(&avd->queue_lock, flags);
+				for (i = 0; i < AVD_MAX_FRAMES; i++) {
+					struct avd_frame *f = &avd->frames[i];
+
+					if (f->state != AVD_FRAME_SUBMITTED ||
+					    !f->ctx)
+						continue;
+					if (!have_uid) {
+						sole_uid = f->ctx->uid;
+						have_uid = true;
+					} else if (!uid_eq(sole_uid,
+							   f->ctx->uid)) {
+						single_uid = false;
+						break;
+					}
+				}
+				spin_unlock_irqrestore(&avd->queue_lock, flags);
+			}
+			if (have_uid && single_uid)
+				avd_uid_record_timeout(avd, sole_uid, jiffies);
+		}
 		if (!avd->storm_count ||
 		    time_after(jiffies, avd->storm_start + AVD_STORM_WINDOW)) {
 			avd->storm_start = jiffies;
@@ -371,8 +483,12 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 	list_for_each_entry(ctx, &avd->contexts, queue_node)
 		ctx->session_started = false;
 	spin_lock_irqsave(&avd->queue_lock, flags);
+	/* Clear after park/recover disabled IRQs and before re-enabling them. */
+	avd->reset_pending = false;
+	avd->reset_culprit = NULL;
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
+		bool unaffected = f->ctx != culprit;
 
 		if (f->state == AVD_FRAME_FREE)
 			continue;
@@ -383,18 +499,30 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		 * queue_mutex.
 		 */
 		if (f->state == AVD_FRAME_PREPARING) {
-			if (!f->status)
-				f->status = status;
+			if (!f->status) {
+				f->status = unaffected && status != -ESHUTDOWN ?
+					    -EAGAIN : status;
+				f->reset_aborted = unaffected;
+			}
 			continue;
 		}
 		/*
-		 * A copied partial slice has no firmware ownership. Keep its
-		 * successful completion and CAPTURE hold while the stream
-		 * handles any failure from the older picture.
+		 * Frames already in AVD_FRAME_DONE with their own error status
+		 * keep that error and its context error accounting, and copied
+		 * partial slices keep their successful completion and CAPTURE
+		 * hold while the stream handles any failure from the older
+		 * picture.
 		 */
-		if (f->state == AVD_FRAME_DONE && f->scheduler_held && !f->status)
+		if (f->state == AVD_FRAME_DONE &&
+		    (f->status || f->scheduler_held))
 			continue;
-		f->status = status;
+		if (unaffected) {
+			f->status = status == -ESHUTDOWN ? -ESHUTDOWN : -EAGAIN;
+			f->reset_aborted = true;
+		} else {
+			f->status = status;
+			f->reset_aborted = false;
+		}
 		f->state = AVD_FRAME_DONE;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -436,44 +564,66 @@ static void avd_queue_worker(struct work_struct *work)
 {
 	struct avd_dev *avd = container_of(to_delayed_work(work),
 					 struct avd_dev, queue_work);
-	struct avd_ctx *ctx;
+	struct avd_ctx *ctx, *reset_culprit;
 	unsigned long flags;
 	unsigned int i;
-	bool pending;
+	bool pending, reset_pending;
 	unsigned long delay = AVD_FRAME_TIMEOUT;
 
 	mutex_lock(&avd->queue_mutex);
 	if (avd->stopping)
 		goto unlock;
-	for (i = 0; i < AVD_MAX_FRAMES; i++) {
-		bool expired;
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	reset_pending = avd->reset_pending;
+	reset_culprit = avd->reset_culprit;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	if (reset_pending) {
+		avd_reset_queue(avd, -EIO, reset_culprit);
+	} else {
+		struct avd_frame *t = NULL;
+		unsigned long now = jiffies;
 
 		spin_lock_irqsave(&avd->queue_lock, flags);
-		expired = avd_slot_expired(&avd->frames[i], jiffies);
-		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		if (expired) {
-			struct avd_frame *t = &avd->frames[i];
+		for (i = 0; i < AVD_MAX_FRAMES; i++) {
+			struct avd_frame *f = &avd->frames[i];
 
+			if (!avd_slot_expired(f, now))
+				continue;
+			if (!t || time_before(f->deadline, t->deadline) ||
+			    (f->deadline == t->deadline && f->seq < t->seq))
+				t = f;
+		}
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		if (t) {
 			dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
 				t->tag, t->ctx ? &t->ctx->coded_fmt_desc->fourcc : &(u32){0},
 				t->state, avd->inflight, avd->backend->name);
 			avd_qfw_debug(avd, t, "timeout");
-			avd_reset_queue(avd, -ETIMEDOUT);
-			break;
+			avd_reset_queue(avd, -ETIMEDOUT, t->ctx);
 		}
 	}
 	avd_retire_vp(avd);
 	avd_retire(avd);
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
+		bool throttled = false;
 		int ret;
 
 		if (f->state != AVD_FRAME_RESERVED)
 			continue;
-		ret = f->ctx->broken ? -ECANCELED : avd_send_frame(avd, f);
+		if (f->ctx->broken) {
+			ret = -ECANCELED;
+		} else if (avd_uid_is_throttled(avd, f->ctx->uid, jiffies)) {
+			throttled = true;
+			ret = -ECANCELED;
+		} else {
+			ret = avd_send_frame(avd, f);
+		}
 		if (ret && ret != -EBUSY) {
 			spin_lock_irqsave(&avd->queue_lock, flags);
 			f->status = ret;
+			if (throttled)
+				f->reset_aborted = true;
 			f->state = AVD_FRAME_DONE;
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
 		}
@@ -609,7 +759,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct avd_frame *f = NULL;
 	unsigned long flags;
 	unsigned int i, n_dbufs;
-	bool dst_pinned;
+	bool dst_pinned, uid_throttled;
 	int ret;
 
 	mutex_lock(&avd->queue_mutex);
@@ -628,10 +778,12 @@ static void avd_queue_submit_work(struct work_struct *work)
 	if (dst && ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE)
 		vb2_to_avd_decoded_buf(&dst->vb2_buf)->h264_intra = false;
 	dst_pinned = dst && avd_dst_reuse_waits(ctx, dst);
+	uid_throttled = avd_uid_is_throttled(avd, ctx->uid, jiffies);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	if (avd->deferred_ctx == ctx)
 		avd->deferred_ctx = NULL;
-	if (avd->stopping || ctx->draining || READ_ONCE(avd->faulted) || ctx->broken ||
+	if (avd->stopping || ctx->draining || READ_ONCE(avd->faulted) ||
+	    ctx->broken || uid_throttled ||
 	    (avd->rest_until && time_before(jiffies, avd->rest_until))) {
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		goto fail_finish;
@@ -783,14 +935,25 @@ static void avd_queue_submit_work(struct work_struct *work)
 
 		mutex_lock(&avd->queue_mutex);
 		f->dst_fence = fence;
+		uid_throttled = avd_uid_is_throttled(avd, ctx->uid, jiffies);
 		spin_lock_irqsave(&avd->queue_lock, flags);
 		if (f->status || avd->stopping || ctx->draining ||
-		    READ_ONCE(avd->faulted) || ctx->broken ||
+		    READ_ONCE(avd->faulted) || ctx->broken || uid_throttled ||
 		    (avd->rest_until && time_before(jiffies, avd->rest_until)) ||
 		    avd->fw_generation != saved_gen ||
 		    f->state != AVD_FRAME_PREPARING) {
+			bool throttle_only = uid_throttled && !f->status &&
+				!avd->stopping && !ctx->draining &&
+				!READ_ONCE(avd->faulted) && !ctx->broken &&
+				!(avd->rest_until &&
+				  time_before(jiffies, avd->rest_until)) &&
+				avd->fw_generation == saved_gen &&
+				f->state == AVD_FRAME_PREPARING;
+
 			if (!f->status)
 				f->status = avd->stopping ? -ESHUTDOWN : -ECANCELED;
+			if (throttle_only)
+				f->reset_aborted = true;
 			f->state = AVD_FRAME_DONE;
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
 			if (!f->scheduler_held)
@@ -986,7 +1149,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
 			dev_warn(avd->dev, "stream close: frames still owned by the decoder, resetting\n");
 			if (avd->backend->abort)
 				avd->backend->abort(ctx);
-			avd_reset_queue(avd, -ECANCELED);
+			avd_reset_queue(avd, -ECANCELED, ctx);
 			break;
 		}
 	}
@@ -1038,12 +1201,19 @@ void avd_queue_add_ctx(struct avd_ctx *ctx)
 
 void avd_queue_del_ctx(struct avd_ctx *ctx)
 {
+	struct avd_dev *avd = ctx->dev;
+	unsigned long flags;
+
 	avd_queue_drain(ctx);
-	mutex_lock(&ctx->dev->queue_mutex);
-	if (ctx->dev->compat_ctx == ctx)
-		ctx->dev->compat_ctx = NULL;
+	mutex_lock(&avd->queue_mutex);
+	if (avd->compat_ctx == ctx)
+		avd->compat_ctx = NULL;
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	if (avd->reset_culprit == ctx)
+		avd->reset_culprit = NULL;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	list_del_init(&ctx->queue_node);
-	mutex_unlock(&ctx->dev->queue_mutex);
+	mutex_unlock(&avd->queue_mutex);
 }
 
 int avd_queue_init(struct avd_dev *avd)
@@ -1072,7 +1242,7 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	mutex_lock(&avd->queue_mutex);
 	WRITE_ONCE(avd->stopping, true);
 	if (avd->inflight) {
-		avd_reset_queue(avd, -ESHUTDOWN);
+		avd_reset_queue(avd, -ESHUTDOWN, NULL);
 		avd_retire(avd);
 	}
 	mutex_unlock(&avd->queue_mutex);

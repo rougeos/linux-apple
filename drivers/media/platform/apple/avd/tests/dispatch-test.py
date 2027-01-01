@@ -43,6 +43,21 @@ PRELUDE = r'''
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
+#define AVD_UID_TRACK_SLOTS 16
+#define AVD_UID_TIMEOUT_MAX 2
+#define VISIBLE_IF_KUNIT
+#define EXPORT_SYMBOL_IF_KUNIT(s)
+typedef unsigned int kuid_t;
+#define INVALID_UID (~0U)
+static inline bool uid_eq(kuid_t a, kuid_t b) { return a == b; }
+static int __attribute__((unused)) init_user_ns;
+static inline unsigned int from_kuid(void *ns, kuid_t uid) { (void)ns; return uid; }
+struct avd_uid_timeout {
+ bool valid;
+ kuid_t uid;
+ unsigned long window_start;
+ unsigned int count;
+};
 #define msecs_to_jiffies(x) (x)
 #define AVD_CTX_MAX_HW_ERRORS 1
 #define AVD_PROGRAM_SIZE 4096
@@ -70,6 +85,7 @@ static inline void fake_mutex_unlock(pthread_mutex_t *l) { assert(tls_queue_mute
 #define dev_err(d,...) ((void)(d))
 #define dev_warn(d,...) ((void)(d))
 #define dev_warn_once(d,...) ((void)(d))
+#define dev_warn_ratelimited(d,...) ((void)(d))
 static unsigned long jiffies=1;
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
 struct device { int unused; };
@@ -248,6 +264,7 @@ struct avd_ctx {
  u64 fence_context, fence_seqno;
  u32 width,height;
  int ctrl_hdl;
+ kuid_t uid;
  struct avd_ctx *queue_node;
 };
 struct avd_variant { size_t fp_size; };
@@ -259,9 +276,11 @@ struct avd_dev {
  const struct avd_variant *variant;
  const struct avd_backend_ops *backend; u64 fw_generation;
  struct avd_frame frames[AVD_MAX_FRAMES]; struct avd_buf *frame_fp[AVD_MAX_FRAMES];
- struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
- unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
+ struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx, *reset_culprit;
+ struct avd_frame *building;
+ unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted,reset_pending;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
+ struct avd_uid_timeout uid_timeouts[AVD_UID_TRACK_SLOTS];
  struct { const void *perf_ops; } pm;
  struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
 };
@@ -392,7 +411,7 @@ static void check_held_reset(void)
  m.src=&next_src;m.dst=&next_dst;submit(&c);
  assert(d.inflight==2&&pm_refs==2&&d.frames[1].state==AVD_FRAME_DONE);
  assert(!next_src.done&&!next_dst.done);
- avd_reset_queue(&d,-ETIMEDOUT);
+ avd_reset_queue(&d,-ETIMEDOUT,&c);
  avd_retire(&d);
  assert(previous_src.done==1&&previous_src.result==VB2_BUF_STATE_ERROR);
  assert(previous_dst.done==1&&previous_dst.result==VB2_BUF_STATE_ERROR);
@@ -421,7 +440,7 @@ static void preparing_race_hook(void)
  assert(f->state == AVD_FRAME_PREPARING);
  if (hook_mode == 1) {
   mutex_lock(&hook_dev->queue_mutex);
-  avd_reset_queue(hook_dev, -ETIMEDOUT);
+  avd_reset_queue(hook_dev, -ETIMEDOUT, hook_ctx);
   avd_retire(hook_dev);
   assert(f->state == AVD_FRAME_PREPARING && f->status == -ETIMEDOUT);
   mutex_unlock(&hook_dev->queue_mutex);
@@ -434,7 +453,7 @@ static void preparing_race_hook(void)
  } else if (hook_mode == 3) {
   mutex_lock(&hook_dev->queue_mutex);
   WRITE_ONCE(hook_dev->stopping, true);
-  avd_reset_queue(hook_dev, -ESHUTDOWN);
+  avd_reset_queue(hook_dev, -ESHUTDOWN, NULL);
   avd_retire(hook_dev);
   assert(f->state == AVD_FRAME_PREPARING && f->status == -ESHUTDOWN);
   mutex_unlock(&hook_dev->queue_mutex);
@@ -977,6 +996,8 @@ def main():
                     function(source, 'avd_lock_dst_resvs') +
                     function(source, 'avd_create_dst_fence') +
                     function(source, 'avd_frame_signal_dst_fence') +
+                    function(source, 'avd_uid_record_timeout') +
+                    function(source, 'avd_uid_is_throttled') +
                     function(source, 'avd_reset_queue') +
                     function(source, 'avd_send_frame') +
                     function(source, 'avd_retire') +

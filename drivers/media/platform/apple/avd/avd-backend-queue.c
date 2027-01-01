@@ -292,17 +292,38 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 	return min_t(unsigned int, AVD_MAX_FRAMES, avd->qfw->fifo_slots);
 }
 
-static void avd_qfw_fail_all(struct avd_dev *avd)
+static void avd_qfw_fail_all(struct avd_dev *avd, struct avd_ctx *culprit)
 {
+	struct avd_ctx *sole = NULL;
+	bool culprit_active = false, multiple = false;
 	unsigned long flags;
 	unsigned int i;
 
 	/* ABI: any fatal word or I/O status needs a whole-queue reset. */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	avd->qfw->failed = true;
-	for (i = 0; i < AVD_MAX_FRAMES; i++)
-		if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
-			avd->frames[i].deadline = jiffies;
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		if (avd->frames[i].state != AVD_FRAME_SUBMITTED)
+			continue;
+		avd->frames[i].deadline = jiffies;
+		if (culprit && avd->frames[i].ctx == culprit)
+			culprit_active = true;
+		if (!culprit && !multiple) {
+			if (!sole)
+				sole = avd->frames[i].ctx;
+			else if (sole != avd->frames[i].ctx)
+				multiple = true;
+		}
+	}
+	if (culprit) {
+		if (!culprit_active)
+			culprit = NULL;
+	} else if (!multiple) {
+		culprit = sole;
+	}
+	avd->reset_pending = true;
+	if (culprit)
+		avd->reset_culprit = culprit;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 }
@@ -453,13 +474,9 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 		dev_err_ratelimited(avd->dev, "queue: program stream failed: %d\n", ret);
 		/* The descriptor is already posted: only a reset releases it. */
 		spin_lock_irqsave(&avd->queue_lock, flags);
-		q->failed = true;
 		f->deadline = jiffies;
-		for (i = 0; i < AVD_MAX_FRAMES; i++)
-			if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
-				avd->frames[i].deadline = jiffies;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		avd_qfw_fail_all(avd, NULL);
 	}
 	return 0;
 }
@@ -478,6 +495,7 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 
 	/* At most one VP and PP token per slot, plus one fatal token. */
 	for (n = 0; n < 2 * AVDQ_COUNT + 1 && avd_qfw_pop(avd, &word); n++) {
+		struct avd_ctx *culprit = NULL;
 		struct avd_frame *f;
 		void __iomem *d;
 		u32 state, status, ctag;
@@ -508,7 +526,7 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		if ((word & AVDQ_NOTIFY_MASK) != AVDQ_NOTIFY) {
 			dev_err_ratelimited(avd->dev,
 					    "queue: firmware reported %#x, resetting\n", word);
-			avd_qfw_fail_all(avd);
+			avd_qfw_fail_all(avd, NULL);
 			failed = true;
 			continue;
 		}
@@ -531,8 +549,11 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 			continue;
 		}
 		match = f->state == AVD_FRAME_SUBMITTED && ctag == f->tag;
-		if (match && status <= 1)
-			writel(0, d + D_STATE);
+		if (match) {
+			culprit = f->ctx;
+			if (status <= 1)
+				writel(0, d + D_STATE);
+		}
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		if (!match) {
 			dev_warn_ratelimited(avd->dev, "queue: stale completion %#x (state %u tag %#x)\n",
@@ -541,7 +562,7 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		}
 		if (status > 1) {
 			/* An I/O error is not proof of quiescence, even for one frame. */
-			avd_qfw_fail_all(avd);
+			avd_qfw_fail_all(avd, culprit);
 			failed = true;
 			continue;
 		}

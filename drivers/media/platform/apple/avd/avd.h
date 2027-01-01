@@ -20,6 +20,7 @@
 #include <linux/iommu.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
+#include <linux/uidgid.h>
 #include <linux/wait.h>
 
 #include "avd-pm.h"
@@ -79,6 +80,16 @@
 #define AVD_MAX_INST	512
 /* Device-wide cap on coherent DMA bytes held across active contexts. */
 #define AVD_DMA_BUDGET_BYTES	SZ_1G
+/* Bounded per-UID timeout tracker table size and threshold per storm window. */
+#define AVD_UID_TRACK_SLOTS	16
+#define AVD_UID_TIMEOUT_MAX	2
+
+struct avd_uid_timeout {
+	bool valid;
+	kuid_t uid;
+	unsigned long window_start;
+	unsigned int count;
+};
 
 struct avd_ctx;
 struct avd_dev;
@@ -361,6 +372,11 @@ struct avd_dev {
 	unsigned int storm_count;
 	/* Out of recovery budget: keep DMA parked until the window ends. */
 	unsigned long rest_until;
+	/* Backend-requested fatal reset and culprit (NULL if indeterminate). */
+	bool reset_pending;
+	struct avd_ctx *reset_culprit;
+	/* Per-UID timeout tracker, protected by queue_mutex. */
+	struct avd_uid_timeout uid_timeouts[AVD_UID_TRACK_SLOTS];
 	u64 fw_generation;
 	const struct avd_backend_ops *backend;
 	void *backend_priv;
@@ -429,6 +445,7 @@ struct avd_ctx {
 	u64 session_generation;
 	enum avd_frame_dep next_dep;
 	u32 client_id;
+	kuid_t uid;
 
 	void *priv;
 

@@ -6,7 +6,10 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/kthread.h>
+#include <linux/pm_runtime.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 
 #include "avd.h"
 #include "avd-apple-protocol.h"
@@ -1040,6 +1043,807 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
 }
 
+struct avd_iso_ctx_state {
+	bool auto_complete;
+	bool return_ebusy;
+	unsigned int submits;
+	unsigned int done_ok;
+	unsigned int done_err;
+};
+
+struct avd_iso_fixture {
+	struct avd_dev avd;
+	unsigned int boots;
+	unsigned int shutdowns;
+	unsigned int submits;
+	bool rearm_reset_on_shutdown;
+	struct avd_ctx *rearm_culprit;
+};
+
+static struct avd_iso_fixture *avd_iso_from_dev(struct avd_dev *avd)
+{
+	return container_of(avd, struct avd_iso_fixture, avd);
+}
+
+static int avd_iso_boot(struct avd_dev *avd)
+{
+	avd_iso_from_dev(avd)->boots++;
+	return 0;
+}
+
+static void avd_iso_shutdown(struct avd_dev *avd)
+{
+	struct avd_iso_fixture *fix = avd_iso_from_dev(avd);
+
+	fix->shutdowns++;
+	if (fix->rearm_reset_on_shutdown) {
+		unsigned long flags;
+
+		fix->rearm_reset_on_shutdown = false;
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		avd->reset_pending = true;
+		avd->reset_culprit = fix->rearm_culprit;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+	}
+}
+
+static unsigned int avd_iso_max_inflight(struct avd_dev *avd)
+{
+	return 4;
+}
+
+static int avd_iso_submit(struct avd_dev *avd, struct avd_frame *f)
+{
+	struct avd_iso_ctx_state *st = f->ctx->priv;
+
+	if (st->return_ebusy)
+		return -EBUSY;
+	avd_iso_from_dev(avd)->submits++;
+	st->submits++;
+	if (st->auto_complete)
+		avd_frame_complete(avd, f->tag, 0);
+	return 0;
+}
+
+static const struct avd_backend_ops avd_iso_backend = {
+	.name = "test-iso",
+	.boot = avd_iso_boot,
+	.shutdown = avd_iso_shutdown,
+	.max_inflight = avd_iso_max_inflight,
+	.submit = avd_iso_submit,
+};
+
+static int avd_iso_codec_run(struct avd_ctx *ctx)
+{
+	return 0;
+}
+
+static void avd_iso_codec_done(struct avd_ctx *ctx,
+			       struct vb2_v4l2_buffer *src,
+			       struct vb2_v4l2_buffer *dst,
+			       enum vb2_buffer_state result)
+{
+	struct avd_iso_ctx_state *st = ctx->priv;
+
+	if (result == VB2_BUF_STATE_DONE)
+		st->done_ok++;
+	else
+		st->done_err++;
+}
+
+static const struct avd_coded_fmt_ops avd_iso_codec_ops = {
+	.run = avd_iso_codec_run,
+	.done = avd_iso_codec_done,
+};
+
+static const struct avd_coded_fmt_desc avd_iso_fmt_desc = {
+	.fourcc = V4L2_PIX_FMT_H264_SLICE,
+	.ops = &avd_iso_codec_ops,
+};
+
+static int avd_iso_vb2_queue_setup(struct vb2_queue *q,
+				   unsigned int *num_buffers,
+				   unsigned int *num_planes,
+				   unsigned int sizes[],
+				   struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void avd_iso_vb2_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops avd_iso_vb2_ops = {
+	.queue_setup = avd_iso_vb2_queue_setup,
+	.buf_queue = avd_iso_vb2_buf_queue,
+};
+
+static int avd_iso_m2m_queue_init(void *priv, struct vb2_queue *src_vq,
+				  struct vb2_queue *dst_vq)
+{
+	struct avd_ctx *ctx = priv;
+	int ret;
+
+	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src_vq->io_modes = VB2_MMAP;
+	src_vq->drv_priv = ctx;
+	src_vq->ops = &avd_iso_vb2_ops;
+	src_vq->mem_ops = &vb2_dma_contig_memops;
+	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src_vq->lock = &ctx->dev->vdev_lock;
+	src_vq->dev = ctx->dev->dev;
+	ret = vb2_queue_init(src_vq);
+	if (ret)
+		return ret;
+
+	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst_vq->io_modes = VB2_MMAP;
+	dst_vq->drv_priv = ctx;
+	dst_vq->ops = &avd_iso_vb2_ops;
+	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->buf_struct_size = sizeof(struct avd_decoded_buffer);
+	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst_vq->lock = &ctx->dev->vdev_lock;
+	dst_vq->dev = ctx->dev->dev;
+	return vb2_queue_init(dst_vq);
+}
+
+static const struct v4l2_m2m_ops avd_iso_m2m_ops = {
+	.device_run = avd_queue_run,
+	.job_ready = avd_queue_ready,
+	.job_abort = avd_queue_abort,
+};
+
+static struct avd_iso_fixture *avd_iso_init(struct kunit *test, const char *name)
+{
+	struct avd_iso_fixture *fix;
+	struct avd_dev *avd;
+
+	fix = kunit_kzalloc(test, sizeof(*fix), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix);
+	avd = &fix->avd;
+	avd->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(avd->dev), 0);
+	pm_runtime_enable(avd->dev);
+	pm_runtime_forbid(avd->dev);
+	mutex_init(&avd->vdev_lock);
+
+	avd_pm_init(avd, &avd_iso_backend, &avd_pm_queue_ops);
+	avd->pm.dart_active = true;
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+
+	avd->m2m_dev = v4l2_m2m_init(&avd_iso_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(avd->m2m_dev));
+	return fix;
+}
+
+static struct avd_ctx *avd_iso_add_ctx(struct kunit *test, struct avd_dev *avd,
+				       kuid_t uid, bool auto_complete)
+{
+	struct avd_iso_ctx_state *st;
+	struct avd_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	st->auto_complete = auto_complete;
+	ctx->dev = avd;
+	ctx->uid = uid;
+	ctx->priv = st;
+	ctx->coded_fmt_desc = &avd_iso_fmt_desc;
+	ctx->next_dep = AVD_DEP_NONE;
+	spin_lock_init(&ctx->ref_lock);
+	init_waitqueue_head(&ctx->ref_wait);
+	INIT_LIST_HEAD(&ctx->refs);
+
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(avd->m2m_dev, ctx,
+					    avd_iso_m2m_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	ctx->fh.m2m_ctx->out_q_ctx.q.streaming = 1;
+	ctx->fh.m2m_ctx->cap_q_ctx.q.streaming = 1;
+	avd_queue_add_ctx(ctx);
+	return ctx;
+}
+
+static void avd_iso_del_ctx(struct avd_ctx *ctx)
+{
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+
+	avd_queue_del_ctx(ctx);
+	cancel_work_sync(&ctx->submit_work);
+	m2m->out_q_ctx.q.streaming = 0;
+	m2m->cap_q_ctx.q.streaming = 0;
+	INIT_LIST_HEAD(&m2m->out_q_ctx.q.done_list);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.q.done_list);
+	v4l2_m2m_ctx_release(m2m);
+}
+
+static void avd_iso_queue_frame(struct avd_ctx *ctx,
+				struct v4l2_m2m_buffer *src,
+				struct avd_decoded_buffer *dst)
+{
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+
+	memset(src, 0, sizeof(*src));
+	memset(dst, 0, sizeof(*dst));
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.state = VB2_BUF_STATE_ACTIVE;
+	atomic_inc(&m2m->out_q_ctx.q.owned_by_drv_count);
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.state = VB2_BUF_STATE_ACTIVE;
+	atomic_inc(&m2m->cap_q_ctx.q.owned_by_drv_count);
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+	v4l2_m2m_try_schedule(m2m);
+	flush_work(&ctx->submit_work);
+}
+
+static void avd_iso_expire_ctx(struct avd_dev *avd, struct avd_ctx *ctx)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		if (avd->frames[i].state == AVD_FRAME_SUBMITTED &&
+		    avd->frames[i].ctx == ctx)
+			avd->frames[i].deadline = jiffies - 1;
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+}
+
+/*
+ * A timeout in context A marks A broken while an innocent concurrent context B
+ * has its in-flight frame aborted cleanly, stays healthy, and decodes its next
+ * frame after the reset.
+ */
+static void avd_reset_isolates_unaffected_context(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-iso-reset");
+	struct avd_dev *avd = &fix->avd;
+	struct avd_ctx *ctx_a, *ctx_b;
+	struct avd_iso_ctx_state *st_a, *st_b;
+	struct v4l2_m2m_buffer *src_a1, *src_a2, *src_b1, *src_b2;
+	struct avd_decoded_buffer *dst_a1, *dst_a2, *dst_b1, *dst_b2;
+
+	ctx_a = avd_iso_add_ctx(test, avd, KUIDT_INIT(1000), false);
+	ctx_b = avd_iso_add_ctx(test, avd, KUIDT_INIT(1001), false);
+	st_a = ctx_a->priv;
+	st_b = ctx_b->priv;
+
+	src_a1 = kunit_kzalloc(test, sizeof(*src_a1), GFP_KERNEL);
+	src_a2 = kunit_kzalloc(test, sizeof(*src_a2), GFP_KERNEL);
+	src_b1 = kunit_kzalloc(test, sizeof(*src_b1), GFP_KERNEL);
+	src_b2 = kunit_kzalloc(test, sizeof(*src_b2), GFP_KERNEL);
+	dst_a1 = kunit_kzalloc(test, sizeof(*dst_a1), GFP_KERNEL);
+	dst_a2 = kunit_kzalloc(test, sizeof(*dst_a2), GFP_KERNEL);
+	dst_b1 = kunit_kzalloc(test, sizeof(*dst_b1), GFP_KERNEL);
+	dst_b2 = kunit_kzalloc(test, sizeof(*dst_b2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src_a1);
+	KUNIT_ASSERT_NOT_NULL(test, src_a2);
+	KUNIT_ASSERT_NOT_NULL(test, src_b1);
+	KUNIT_ASSERT_NOT_NULL(test, src_b2);
+	KUNIT_ASSERT_NOT_NULL(test, dst_a1);
+	KUNIT_ASSERT_NOT_NULL(test, dst_a2);
+	KUNIT_ASSERT_NOT_NULL(test, dst_b1);
+	KUNIT_ASSERT_NOT_NULL(test, dst_b2);
+
+	/* Both contexts have one frame in flight concurrently. */
+	avd_iso_queue_frame(ctx_a, src_a1, dst_a1);
+	avd_iso_queue_frame(ctx_b, src_b1, dst_b1);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 2U);
+
+	/* Only ctx_a's frame expires; the reset must blame ctx_a alone. */
+	avd_iso_expire_ctx(avd, ctx_a);
+
+	KUNIT_EXPECT_EQ(test, avd->inflight, 0U);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 1U);
+	KUNIT_EXPECT_FALSE(test, avd->faulted);
+	KUNIT_EXPECT_EQ(test, avd->rest_until, 0UL);
+
+	KUNIT_EXPECT_TRUE(test, ctx_a->broken);
+	KUNIT_EXPECT_EQ(test, ctx_a->hw_errors, 1U);
+	KUNIT_EXPECT_EQ(test, dst_a1->base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+
+	KUNIT_EXPECT_FALSE(test, ctx_b->broken);
+	KUNIT_EXPECT_EQ(test, ctx_b->hw_errors, 0U);
+	KUNIT_EXPECT_EQ(test, dst_b1->base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+
+	/* Context B decodes its next frame cleanly after recovery. */
+	st_b->auto_complete = true;
+	avd_iso_queue_frame(ctx_b, src_b2, dst_b2);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, dst_b2->base.vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, st_b->done_ok, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx_b->broken);
+	KUNIT_EXPECT_EQ(test, ctx_b->hw_errors, 0U);
+
+	/* Context A rejects further submissions before touching hardware. */
+	avd_iso_queue_frame(ctx_a, src_a2, dst_a2);
+	KUNIT_EXPECT_EQ(test, dst_a2->base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, st_a->submits, 1U);
+
+	avd_iso_del_ctx(ctx_b);
+	avd_iso_del_ctx(ctx_a);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
+/*
+ * Repeated timeouts from UID 1 throttle UID 1 across new contexts before the
+ * global storm park can trip, while UID 2 continues decoding unaffected.
+ */
+static void avd_uid_timeout_throttle_isolates_other_uids(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-uid-throttle");
+	struct avd_dev *avd = &fix->avd;
+	kuid_t uid1 = KUIDT_INIT(1000), uid2 = KUIDT_INIT(2000);
+	struct avd_ctx *ctx_a1, *ctx_a2, *ctx_a3, *ctx_b;
+	struct avd_iso_ctx_state *st_a3, *st_b;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+
+	src = kunit_kcalloc(test, 5, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kcalloc(test, 5, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx_a1 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_a2 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_a3 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_b = avd_iso_add_ctx(test, avd, uid2, true);
+	st_a3 = ctx_a3->priv;
+	st_b = ctx_b->priv;
+
+	/* First timeout from UID 1 on ctx_a1. */
+	avd_iso_queue_frame(ctx_a1, &src[0], &dst[0]);
+	avd_iso_expire_ctx(avd, ctx_a1);
+	KUNIT_EXPECT_TRUE(test, ctx_a1->broken);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 1U);
+	mutex_lock(&avd->queue_mutex);
+	KUNIT_EXPECT_FALSE(test, avd_uid_is_throttled(avd, uid1, jiffies));
+	mutex_unlock(&avd->queue_mutex);
+
+	/* Second timeout from UID 1 on a fresh context ctx_a2 hits UID cap. */
+	avd_iso_queue_frame(ctx_a2, &src[1], &dst[1]);
+	avd_iso_expire_ctx(avd, ctx_a2);
+	KUNIT_EXPECT_TRUE(test, ctx_a2->broken);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 2U);
+	KUNIT_EXPECT_EQ(test, avd->rest_until, 0UL);
+	mutex_lock(&avd->queue_mutex);
+	KUNIT_EXPECT_TRUE(test, avd_uid_is_throttled(avd, uid1, jiffies));
+	KUNIT_EXPECT_FALSE(test, avd_uid_is_throttled(avd, uid2, jiffies));
+	mutex_unlock(&avd->queue_mutex);
+
+	/* Third context of UID 1 is rejected without submitting or storm-parking. */
+	avd_iso_queue_frame(ctx_a3, &src[2], &dst[2]);
+	KUNIT_EXPECT_EQ(test, dst[2].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, st_a3->submits, 0U);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 2U);
+	KUNIT_EXPECT_EQ(test, avd->rest_until, 0UL);
+
+	/* UID 2 continues decoding cleanly. */
+	avd_iso_queue_frame(ctx_b, &src[3], &dst[3]);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, dst[3].base.vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, st_b->done_ok, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx_b->broken);
+
+	/* Once the storm window expires, UID 1 is no longer throttled. */
+	mutex_lock(&avd->queue_mutex);
+	KUNIT_EXPECT_FALSE(test,
+			   avd_uid_is_throttled(avd, uid1,
+						jiffies + msecs_to_jiffies(60001)));
+	mutex_unlock(&avd->queue_mutex);
+
+	avd_iso_del_ctx(ctx_b);
+	avd_iso_del_ctx(ctx_a3);
+	avd_iso_del_ctx(ctx_a2);
+	avd_iso_del_ctx(ctx_a1);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
+static void avd_uid_tracker_table_bounds(struct kunit *test)
+{
+	struct avd_dev *avd;
+	unsigned long base = 1000;
+	unsigned int i;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-uid-table");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	mutex_init(&avd->queue_mutex);
+
+	mutex_lock(&avd->queue_mutex);
+	/* Throttle UID 100, then fill the remaining slots with other UIDs. */
+	avd_uid_record_timeout(avd, KUIDT_INIT(100), base);
+	avd_uid_record_timeout(avd, KUIDT_INIT(100), base + 1);
+	KUNIT_EXPECT_TRUE(test,
+			  avd_uid_is_throttled(avd, KUIDT_INIT(100), base + 2));
+
+	for (i = 0; i < AVD_UID_TRACK_SLOTS + 4; i++)
+		avd_uid_record_timeout(avd, KUIDT_INIT(200 + i), base + 10 + i);
+
+	/* Single-timeout UIDs evict each other before evicting a throttled UID. */
+	KUNIT_EXPECT_TRUE(test,
+			  avd_uid_is_throttled(avd, KUIDT_INIT(100),
+					       base + 10 + AVD_UID_TRACK_SLOTS + 5));
+	KUNIT_EXPECT_FALSE(test,
+			   avd_uid_is_throttled(avd, KUIDT_INIT(200),
+						base + 10 + AVD_UID_TRACK_SLOTS + 5));
+	mutex_unlock(&avd->queue_mutex);
+}
+
+/*
+ * Deleting a context clears any stale reset_culprit pointing to it under
+ * queue_lock, and a reset_pending re-armed before shutdown completes is
+ * cleared before IRQs reopen so it cannot trigger a spurious second reset.
+ */
+static void avd_reset_clears_pending_and_del_ctx_clears_culprit(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-reset-pending");
+	struct avd_dev *avd = &fix->avd;
+	struct avd_ctx *ctx_a, *ctx_b;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+	unsigned long flags;
+
+	ctx_a = avd_iso_add_ctx(test, avd, KUIDT_INIT(1000), false);
+	ctx_b = avd_iso_add_ctx(test, avd, KUIDT_INIT(1001), false);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	/* avd_queue_del_ctx() clears reset_culprit only for the deleted ctx. */
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->reset_culprit = ctx_b;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+
+	avd_iso_del_ctx(ctx_a);
+	KUNIT_EXPECT_PTR_EQ(test, avd->reset_culprit, ctx_b);
+
+	avd_iso_del_ctx(ctx_b);
+	KUNIT_EXPECT_NULL(test, avd->reset_culprit);
+
+	/*
+	 * Re-arm reset_pending during shutdown (modeling a late IRQ before
+	 * disable_irq); avd_reset_queue() must clear it before IRQs reopen so
+	 * a subsequent worker run does not fire a second reset.
+	 */
+	ctx_a = avd_iso_add_ctx(test, avd, KUIDT_INIT(1002), false);
+	avd_iso_queue_frame(ctx_a, src, dst);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 1U);
+
+	fix->rearm_reset_on_shutdown = true;
+	fix->rearm_culprit = ctx_a;
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->reset_pending = true;
+	avd->reset_culprit = ctx_a;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+
+	KUNIT_EXPECT_FALSE(test, avd->reset_pending);
+	KUNIT_EXPECT_NULL(test, avd->reset_culprit);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->boots, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx_a->broken);
+
+	/* A second worker run must not trigger a spurious second reset. */
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, avd->storm_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->boots, 1U);
+
+	avd_iso_del_ctx(ctx_a);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
+/*
+ * An unaffected context's frame already in AVD_FRAME_DONE with its own error
+ * status must not be overwritten with reset_aborted during another context's
+ * reset, so its own error accounting still runs on retirement.
+ */
+static void avd_reset_preserves_done_error_accounting(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-done-err");
+	struct avd_dev *avd = &fix->avd;
+	struct avd_ctx *ctx_a, *ctx_b;
+	struct avd_iso_ctx_state *st_b;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+	struct avd_frame *f_b2 = NULL;
+	unsigned long flags;
+	unsigned int i;
+
+	src = kunit_kcalloc(test, 3, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kcalloc(test, 3, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx_a = avd_iso_add_ctx(test, avd, KUIDT_INIT(1000), false);
+	ctx_b = avd_iso_add_ctx(test, avd, KUIDT_INIT(1001), false);
+	ctx_b->max_frames = 2;
+	st_b = ctx_b->priv;
+
+	/* Submit A1, B1, and B2 concurrently. */
+	avd_iso_queue_frame(ctx_a, &src[0], &dst[0]);
+	avd_iso_queue_frame(ctx_b, &src[1], &dst[1]);
+	avd_iso_queue_frame(ctx_b, &src[2], &dst[2]);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 3U);
+
+	/* Complete B2 with its own -EIO while B1 stays SUBMITTED (holds retire). */
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		if (avd->frames[i].state == AVD_FRAME_SUBMITTED &&
+		    avd->frames[i].ctx == ctx_b &&
+		    (!f_b2 || avd->frames[i].seq > f_b2->seq))
+			f_b2 = &avd->frames[i];
+	}
+	KUNIT_ASSERT_NOT_NULL(test, f_b2);
+	KUNIT_ASSERT_TRUE(test, avd_slot_complete(f_b2, f_b2->tag, -EIO));
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+
+	/* Expire only ctx_a's frame; reset must preserve B2's -EIO accounting. */
+	avd_iso_expire_ctx(avd, ctx_a);
+
+	KUNIT_EXPECT_EQ(test, avd->inflight, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx_a->broken);
+	KUNIT_EXPECT_EQ(test, ctx_a->hw_errors, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx_b->broken);
+	KUNIT_EXPECT_EQ(test, ctx_b->hw_errors, 1U);
+	KUNIT_EXPECT_EQ(test, st_b->done_err, 2U);
+	KUNIT_EXPECT_EQ(test, dst[1].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, dst[2].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+
+	avd_iso_del_ctx(ctx_b);
+	avd_iso_del_ctx(ctx_a);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
+static void avd_iso_expire_uid_window(struct avd_dev *avd, kuid_t uid)
+{
+	unsigned int i;
+
+	mutex_lock(&avd->queue_mutex);
+	for (i = 0; i < AVD_UID_TRACK_SLOTS; i++) {
+		if (avd->uid_timeouts[i].valid &&
+		    uid_eq(avd->uid_timeouts[i].uid, uid))
+			avd->uid_timeouts[i].window_start =
+				jiffies - msecs_to_jiffies(60001);
+	}
+	mutex_unlock(&avd->queue_mutex);
+}
+
+/*
+ * Throttling a UID fails frames on healthy peer contexts of the same UID
+ * (both on new submission and on already-RESERVED slots in avd_queue_worker)
+ * without setting ctx->broken, so the healthy stream resumes decoding once
+ * the throttle window expires without needing STREAMON.
+ */
+static void avd_uid_throttle_preserves_healthy_same_uid_stream(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-uid-peer");
+	struct avd_dev *avd = &fix->avd;
+	kuid_t uid1 = KUIDT_INIT(1000);
+	struct avd_ctx *ctx_bad1, *ctx_bad2, *ctx_good;
+	struct avd_iso_ctx_state *st_good;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+
+	src = kunit_kcalloc(test, 5, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kcalloc(test, 5, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx_bad1 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_bad2 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_good = avd_iso_add_ctx(test, avd, uid1, true);
+	st_good = ctx_good->priv;
+
+	/* Two timeouts from peer contexts throttle uid1. */
+	avd_iso_queue_frame(ctx_bad1, &src[0], &dst[0]);
+	avd_iso_expire_ctx(avd, ctx_bad1);
+	avd_iso_queue_frame(ctx_bad2, &src[1], &dst[1]);
+	avd_iso_expire_ctx(avd, ctx_bad2);
+
+	KUNIT_EXPECT_TRUE(test, ctx_bad1->broken);
+	KUNIT_EXPECT_TRUE(test, ctx_bad2->broken);
+	KUNIT_EXPECT_FALSE(test, ctx_good->broken);
+	KUNIT_EXPECT_EQ(test, ctx_good->hw_errors, 0U);
+
+	/* New submission on ctx_good fails during throttle without breaking it. */
+	avd_iso_queue_frame(ctx_good, &src[2], &dst[2]);
+	KUNIT_EXPECT_EQ(test, dst[2].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, st_good->submits, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx_good->broken);
+	KUNIT_EXPECT_EQ(test, ctx_good->hw_errors, 0U);
+
+	/*
+	 * Also verify the avd_queue_worker() RESERVED-slot throttle path:
+	 * park a frame in RESERVED via -EBUSY, trip the UID throttle, and
+	 * flush queue_work; ctx_good must stay unbroken.
+	 */
+	avd_iso_expire_uid_window(avd, uid1);
+	st_good->return_ebusy = true;
+	avd_iso_queue_frame(ctx_good, &src[3], &dst[3]);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 1U);
+
+	mutex_lock(&avd->queue_mutex);
+	avd_uid_record_timeout(avd, uid1, jiffies);
+	avd_uid_record_timeout(avd, uid1, jiffies);
+	mutex_unlock(&avd->queue_mutex);
+
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, avd->inflight, 0U);
+	KUNIT_EXPECT_EQ(test, dst[3].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, st_good->submits, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx_good->broken);
+	KUNIT_EXPECT_EQ(test, ctx_good->hw_errors, 0U);
+
+	/* After the window expires, ctx_good decodes again without STREAMON. */
+	avd_iso_expire_uid_window(avd, uid1);
+	st_good->return_ebusy = false;
+	avd_iso_queue_frame(ctx_good, &src[4], &dst[4]);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, dst[4].base.vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, st_good->done_ok, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx_good->broken);
+	KUNIT_EXPECT_EQ(test, ctx_good->hw_errors, 0U);
+
+	avd_iso_del_ctx(ctx_good);
+	avd_iso_del_ctx(ctx_bad2);
+	avd_iso_del_ctx(ctx_bad1);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
+/*
+ * A fatal firmware error with indeterminate culprit (reset_culprit == NULL)
+ * while multiple contexts of the same UID are in flight still counts that UID
+ * against its timeout limit, preventing a single user from bypassing the
+ * per-UID throttle by running two streams. When multiple distinct UIDs are in
+ * flight, neither UID is falsely counted.
+ */
+static void avd_fatal_reset_multi_ctx_same_uid_counts_uid(struct kunit *test)
+{
+	struct avd_iso_fixture *fix = avd_iso_init(test, "avd-fatal-same-uid");
+	struct avd_dev *avd = &fix->avd;
+	kuid_t uid1 = KUIDT_INIT(1000), uid2 = KUIDT_INIT(2000);
+	kuid_t uid3 = KUIDT_INIT(3000);
+	struct avd_ctx *ctx_a1, *ctx_a2, *ctx_b, *ctx_c;
+	struct avd_iso_ctx_state *st_a1, *st_b;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+	unsigned long flags;
+	unsigned int submits_before;
+
+	src = kunit_kcalloc(test, 8, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kcalloc(test, 8, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx_a1 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_a2 = avd_iso_add_ctx(test, avd, uid1, false);
+	ctx_b = avd_iso_add_ctx(test, avd, uid2, true);
+	ctx_c = avd_iso_add_ctx(test, avd, uid3, false);
+	st_a1 = ctx_a1->priv;
+	st_b = ctx_b->priv;
+
+	/* Round 1: two contexts of uid1 in flight when fatal reset fires. */
+	avd_iso_queue_frame(ctx_a1, &src[0], &dst[0]);
+	avd_iso_queue_frame(ctx_a2, &src[1], &dst[1]);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 2U);
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->reset_pending = true;
+	avd->reset_culprit = NULL;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+
+	KUNIT_EXPECT_EQ(test, avd->inflight, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx_a1->broken);
+	KUNIT_EXPECT_FALSE(test, ctx_a2->broken);
+	mutex_lock(&avd->queue_mutex);
+	KUNIT_EXPECT_FALSE(test, avd_uid_is_throttled(avd, uid1, jiffies));
+	mutex_unlock(&avd->queue_mutex);
+
+	/* Round 2: second multi-ctx fatal reset from uid1 trips uid1 throttle. */
+	avd_iso_queue_frame(ctx_a1, &src[2], &dst[2]);
+	avd_iso_queue_frame(ctx_a2, &src[3], &dst[3]);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 2U);
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->reset_pending = true;
+	avd->reset_culprit = NULL;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+
+	KUNIT_EXPECT_EQ(test, avd->inflight, 0U);
+	KUNIT_EXPECT_EQ(test, avd->rest_until, 0UL);
+	mutex_lock(&avd->queue_mutex);
+	KUNIT_EXPECT_TRUE(test, avd_uid_is_throttled(avd, uid1, jiffies));
+	KUNIT_EXPECT_FALSE(test, avd_uid_is_throttled(avd, uid2, jiffies));
+	mutex_unlock(&avd->queue_mutex);
+
+	/* Further submissions from uid1 are blocked; uid2 decodes cleanly. */
+	submits_before = st_a1->submits;
+	avd_iso_queue_frame(ctx_a1, &src[4], &dst[4]);
+	KUNIT_EXPECT_EQ(test, dst[4].base.vb.vb2_buf.state, VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, st_a1->submits, submits_before);
+	KUNIT_EXPECT_EQ(test, avd->rest_until, 0UL);
+
+	avd_iso_queue_frame(ctx_b, &src[5], &dst[5]);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, dst[5].base.vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, st_b->done_ok, 1U);
+
+	/*
+	 * Control: indeterminate fatal reset with two distinct UIDs (uid2 and
+	 * uid3) in flight must not charge either UID.
+	 */
+	avd->storm_count = 0;
+	st_b->auto_complete = false;
+	avd_iso_queue_frame(ctx_b, &src[6], &dst[6]);
+	avd_iso_queue_frame(ctx_c, &src[7], &dst[7]);
+	KUNIT_ASSERT_EQ(test, avd->inflight, 2U);
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->reset_pending = true;
+	avd->reset_culprit = NULL;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_delayed_work(&avd->queue_work);
+
+	mutex_lock(&avd->queue_mutex);
+	for (unsigned int i = 0; i < AVD_UID_TRACK_SLOTS; i++) {
+		if (!avd->uid_timeouts[i].valid)
+			continue;
+		KUNIT_EXPECT_FALSE(test, uid_eq(avd->uid_timeouts[i].uid, uid2));
+		KUNIT_EXPECT_FALSE(test, uid_eq(avd->uid_timeouts[i].uid, uid3));
+	}
+	mutex_unlock(&avd->queue_mutex);
+
+	avd_iso_del_ctx(ctx_c);
+	avd_iso_del_ctx(ctx_b);
+	avd_iso_del_ctx(ctx_a2);
+	avd_iso_del_ctx(ctx_a1);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_allow(avd->dev);
+	pm_runtime_disable(avd->dev);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1059,6 +1863,13 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),
+	KUNIT_CASE(avd_reset_isolates_unaffected_context),
+	KUNIT_CASE(avd_uid_timeout_throttle_isolates_other_uids),
+	KUNIT_CASE(avd_uid_tracker_table_bounds),
+	KUNIT_CASE(avd_reset_clears_pending_and_del_ctx_clears_culprit),
+	KUNIT_CASE(avd_reset_preserves_done_error_accounting),
+	KUNIT_CASE(avd_uid_throttle_preserves_healthy_same_uid_stream),
+	KUNIT_CASE(avd_fatal_reset_multi_ctx_same_uid_counts_uid),
 	{}
 };
 

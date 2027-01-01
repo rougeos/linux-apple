@@ -21,6 +21,7 @@ PRELUDE = r'''
 #define AVD_FRAME_FREE 0
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
+#define AVD_FRAME_PREPARING 4
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -39,9 +40,12 @@ PRELUDE = r'''
 #define dev_err(d,...) ((void)(d))
 #define list_for_each_entry(c,h,n) for((void)(h),(c)=NULL;(c);(c)=NULL)
 typedef int irqreturn_t;
+typedef unsigned int kuid_t;
+#define INVALID_UID (~0U)
+static inline bool uid_eq(kuid_t a, kuid_t b) { return a == b; }
 struct avd_dev;
-struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status; bool scheduler_held; };
+struct avd_ctx { bool session_started; kuid_t uid; };
+struct avd_frame { int state,status; bool scheduler_held,reset_aborted; struct avd_ctx *ctx; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -61,9 +65,14 @@ struct avd_dev {
   int irq,hw_lock,lock;unsigned int irq_gen;
   const struct queue *queue;
  } pm;
- bool faulted;unsigned int storm_count;unsigned long storm_start,last_recover,rest_until;
+ bool faulted,compat_pp_kicked,reset_pending;
+ struct avd_ctx *compat_ctx,*reset_culprit;
+ unsigned int storm_count;unsigned long storm_start,last_recover,rest_until;
  struct avd_frame frames[AVD_MAX_FRAMES];int queue_lock,contexts;
 };
+static void avd_uid_record_timeout(struct avd_dev *avd, unsigned int uid,
+				   unsigned long now)
+{ (void)avd; (void)uid; (void)now; }
 static struct avd_dev d;
 static unsigned long jiffies=100;
 static void *attached;
@@ -173,9 +182,11 @@ int main(void) {
  assert(attaches == 1 && !resets && !boots && !detaches && perf_suspends == 1);
  assert(d.pm.dma_parked && !d.pm.irq_enabled && attached == d.empty_domain);
  init();reset_error=-EIO;
+ struct avd_ctx culprit = {};
  d.frames[0].state=AVD_FRAME_SUBMITTED;
+ d.frames[0].ctx=&culprit;
  d.frames[1]=(struct avd_frame){.state=AVD_FRAME_DONE,.scheduler_held=true};
- avd_reset_queue(&d,-ETIMEDOUT);
+ avd_reset_queue(&d,-ETIMEDOUT,&culprit);
  assert(d.faulted&&resets==1&&!boots&&!detaches&&d.pm.dma_parked&&attached==d.empty_domain&&perf_suspends==1);
  assert(d.frames[0].state==AVD_FRAME_DONE&&d.frames[0].status==-ETIMEDOUT&&!d.pm.irq_enabled);
  assert(d.frames[1].state==AVD_FRAME_DONE&&!d.frames[1].status);
@@ -183,10 +194,10 @@ int main(void) {
  d.frames[1].state=AVD_FRAME_FREE;
  assert(!avd_pm_power_off(&d)&&!avd_pm_power_on(&d));
  assert(!boots&&!resubmits&&!d.pm.irq_enabled&&attached==d.empty_domain&&perf_suspends==2);
- init();boot_error=-ETIMEDOUT;avd_reset_queue(&d,-ETIMEDOUT);
+ init();boot_error=-ETIMEDOUT;avd_reset_queue(&d,-ETIMEDOUT,NULL);
  assert(d.faulted&&resets==1&&boots==1&&attaches==2&&detaches==1&&d.pm.dma_parked&&perf_suspends==2);
  assert(attached==d.empty_domain&&!d.pm.irq_enabled);
- init();avd_reset_queue(&d,-EIO);avd_reset_queue(&d,-EIO);avd_reset_queue(&d,-EIO);
+ init();avd_reset_queue(&d,-EIO,NULL);avd_reset_queue(&d,-EIO,NULL);avd_reset_queue(&d,-EIO,NULL);
  assert(resets==2&&boots==2&&attaches==3&&detaches==2&&!d.faulted&&d.rest_until&&perf_suspends==3);
  assert(d.pm.dma_parked&&attached==d.empty_domain&&!d.pm.irq_enabled);
  unsigned int old_boots=boots,old_resets=resets;

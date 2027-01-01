@@ -412,6 +412,7 @@ static int avd_open(struct file *filp)
 		return -ENOMEM;
 
 	ctx->dev = avd;
+	ctx->uid = current_uid();
 
 	INIT_LIST_HEAD(&ctx->queue_node);
 	ctx->next_dep = AVD_DEP_PREV_DONE;

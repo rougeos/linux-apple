@@ -36,6 +36,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->state = AVD_FRAME_RESERVED;
 	f->dep = AVD_DEP_NONE;
 	f->status = 0;
+	f->reset_aborted = false;
 	f->vp_done = false;
 	f->vp_retired = false;
 	f->skip_vp_done = false;
@@ -151,6 +152,11 @@ struct dma_fence *avd_create_dst_fence(struct device *dev,
 				       unsigned int n_dbufs, u64 fence_context,
 				       u64 fence_seqno);
 void avd_frame_signal_dst_fence(struct avd_frame *f, int status);
+#if IS_ENABLED(CONFIG_KUNIT)
+void avd_uid_record_timeout(struct avd_dev *avd, kuid_t uid,
+			    unsigned long now);
+bool avd_uid_is_throttled(struct avd_dev *avd, kuid_t uid, unsigned long now);
+#endif
 #endif
 
 #endif /* AVD_QUEUE_INTERNAL_H_ */
