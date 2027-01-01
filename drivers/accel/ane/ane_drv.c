@@ -1420,6 +1420,11 @@ struct ane_soc {
 	 * retention and recovery must drain it (see ane_tm_drain_retained).
 	 */
 	bool tm_retention;
+	/*
+	 * Required number of armed DART containment instances at probe;
+	 * 0 when DART containment is not used on this SoC.
+	 */
+	int required_darts;
 	unsigned int high_level;
 };
 
@@ -1428,6 +1433,7 @@ static const struct ane_soc ane_soc_t8103 = {
 	 * powered-on guard.
 	 */
 	.ps_base = 0x23b70c000ULL,
+	.required_darts = ANE_DART_MAX,
 };
 
 static const struct ane_soc ane_soc_t6000 = {
@@ -1446,6 +1452,13 @@ static const struct of_device_id ane_of_match[] = {
 };
 
 MODULE_DEVICE_TABLE(of, ane_of_match);
+
+static int ane_dart_check_armed(int required_darts, int dart_count)
+{
+	if (required_darts && dart_count != required_darts)
+		return -ENODEV;
+	return 0;
+}
 
 static int ane_platform_probe(struct platform_device *pdev)
 {
@@ -1568,6 +1581,12 @@ static int ane_platform_probe(struct platform_device *pdev)
 	err = ane_dart_init(ane);
 	if (err < 0)
 		goto put_pm;
+	err = ane_dart_check_armed(soc->required_darts, ane->dart_count);
+	if (err < 0) {
+		dev_err(dev, "expected %d armed DARTs, got %d\n",
+			soc->required_darts, ane->dart_count);
+		goto put_pm;
+	}
 
 	if (ane->stats_slots)
 		drm_debugfs_add_file(drm, "ane_timeline",
@@ -2247,6 +2266,27 @@ static void ane_retained_host_range_stays_reserved_test(struct kunit *test)
 	drm_mm_takedown(&ane->mm);
 }
 
+/* Probe on t8103 requires all three DART containment instances armed. */
+static void ane_t8103_required_darts_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, ane_soc_t8103.required_darts, ANE_DART_MAX);
+	KUNIT_EXPECT_EQ(test, ANE_DART_MAX, 3);
+	KUNIT_EXPECT_EQ(test, ane_soc_t6000.required_darts, 0);
+
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t8103.required_darts, 0),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t8103.required_darts, 1),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t8103.required_darts, 2),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t8103.required_darts, 3),
+			0);
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t8103.required_darts, 4),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_dart_check_armed(ane_soc_t6000.required_darts, 0),
+			0);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
@@ -2256,6 +2296,7 @@ static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_submit_client_fault_limit_test),
 	KUNIT_CASE(ane_submit_enqueue_prelatched_fault_test),
 	KUNIT_CASE(ane_retained_host_range_stays_reserved_test),
+	KUNIT_CASE(ane_t8103_required_darts_test),
 	{}
 };
 
