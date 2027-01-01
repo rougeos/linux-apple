@@ -364,6 +364,21 @@ static void ane_bo_dart_unmap(struct ane_device *ane, struct ane_bo *bo)
 	bo->mapped = false;
 }
 
+/*
+ * Take every currently mapped BO out of the DART while keeping each BO's
+ * IOVA range reserved. Called under engine_lock before system suspend when
+ * the engine is not wedged, so a BO freed by a kernel worker while the DARTs
+ * are asleep never invokes iommu_unmap().
+ */
+static void ane_dart_unmap_all(struct ane_device *ane)
+{
+	struct ane_bo *bo, *tmp;
+
+	lockdep_assert_held(&ane->engine_lock);
+	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
+		ane_bo_dart_unmap(ane, bo);
+}
+
 /* Unmap a BO and give its range back to the allocator. */
 static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 {
@@ -1648,12 +1663,17 @@ static int __maybe_unused ane_system_suspend(struct device *dev)
 
 	mutex_lock(&ane->engine_lock);
 	ane->sleep_wedged = atomic_read(&ane->wedged);
+	if (!ane->sleep_wedged && !ane->removed)
+		ane_dart_unmap_all(ane);
 	mutex_unlock(&ane->engine_lock);
 	if (ane->sleep_wedged)
 		dev_info(dev, "engine wedged; its partitions go off with the sleep\n");
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
+		mutex_lock(&ane->engine_lock);
 		ane->sleep_wedged = false;
+		mutex_unlock(&ane->engine_lock);
+	}
 	return ret;
 }
 
@@ -1876,11 +1896,111 @@ static void ane_powered_test(struct kunit *test)
 	pm_runtime_disable(&ctx->pdev->dev);
 }
 
+struct ane_drv_test_iommu_domain {
+	struct iommu_domain domain;
+	unsigned int unmap_calls;
+};
+
+static size_t ane_drv_test_iommu_unmap_pages(struct iommu_domain *domain,
+					     unsigned long iova, size_t pgsize,
+					     size_t pgcount,
+					     struct iommu_iotlb_gather *gather)
+{
+	struct ane_drv_test_iommu_domain *td =
+		container_of(domain, struct ane_drv_test_iommu_domain, domain);
+
+	td->unmap_calls++;
+	return pgsize * pgcount;
+}
+
+static const struct iommu_domain_ops ane_drv_test_iommu_ops = {
+	.unmap_pages = ane_drv_test_iommu_unmap_pages,
+};
+
+/*
+ * Before forced system suspend, all mapped BOs leave the DART when the engine
+ * is healthy so a deferred BO free during sleep cannot call iommu_unmap().
+ * When wedged, mapped BOs stay untouched until recovery quiesces DMA.
+ */
+static void ane_system_suspend_unmaps_mapped_bos_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct ane_drv_test_iommu_domain *td;
+	struct drm_mm_node *mm0, *mm1;
+	struct ane_bo *bo0, *bo1;
+
+	td = kunit_kzalloc(test, sizeof(*td), GFP_KERNEL);
+	mm0 = kunit_kzalloc(test, sizeof(*mm0), GFP_KERNEL);
+	mm1 = kunit_kzalloc(test, sizeof(*mm1), GFP_KERNEL);
+	bo0 = kunit_kzalloc(test, sizeof(*bo0), GFP_KERNEL);
+	bo1 = kunit_kzalloc(test, sizeof(*bo1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, td);
+	KUNIT_ASSERT_NOT_NULL(test, mm0);
+	KUNIT_ASSERT_NOT_NULL(test, mm1);
+	KUNIT_ASSERT_NOT_NULL(test, bo0);
+	KUNIT_ASSERT_NOT_NULL(test, bo1);
+
+	td->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	td->domain.pgsize_bitmap = PAGE_SIZE;
+	td->domain.ops = &ane_drv_test_iommu_ops;
+	ane->domain = &td->domain;
+	ane->shift = PAGE_SHIFT;
+
+	mm0->start = PAGE_SIZE;
+	mm0->size = PAGE_SIZE;
+	mm0->color = ANE_MM_BO_MAPPED;
+	bo0->mm = mm0;
+	bo0->iova = mm0->start;
+	bo0->npages = 1;
+	bo0->mapped = true;
+	INIT_LIST_HEAD(&bo0->mapped_node);
+	list_add_tail(&bo0->mapped_node, &ane->mapped_list);
+
+	mm1->start = 2 * PAGE_SIZE;
+	mm1->size = PAGE_SIZE;
+	mm1->color = ANE_MM_BO_MAPPED;
+	bo1->mm = mm1;
+	bo1->iova = mm1->start;
+	bo1->npages = 1;
+	bo1->mapped = true;
+	INIT_LIST_HEAD(&bo1->mapped_node);
+	list_add_tail(&bo1->mapped_node, &ane->mapped_list);
+
+	pm_runtime_enable(&ctx->pdev->dev);
+	KUNIT_EXPECT_EQ(test, ane_system_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, td->unmap_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ane->mapped_list));
+	KUNIT_EXPECT_FALSE(test, bo0->mapped);
+	KUNIT_EXPECT_FALSE(test, bo1->mapped);
+	KUNIT_EXPECT_EQ(test, mm0->color, (unsigned long)ANE_MM_BO_UNMAPPED);
+	KUNIT_EXPECT_EQ(test, mm1->color, (unsigned long)ANE_MM_BO_UNMAPPED);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_resume(&ctx->pdev->dev), 0);
+
+	/* Wedged: mapped BOs must remain mapped through system suspend. */
+	td->unmap_calls = 0;
+	mm0->color = ANE_MM_BO_MAPPED;
+	bo0->mapped = true;
+	list_add_tail(&bo0->mapped_node, &ane->mapped_list);
+	atomic_set(&ane->wedged, 1);
+
+	KUNIT_EXPECT_EQ(test, ane_system_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, td->unmap_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, bo0->mapped);
+	KUNIT_EXPECT_EQ(test, mm0->color, (unsigned long)ANE_MM_BO_MAPPED);
+	KUNIT_EXPECT_TRUE(test, ane->sleep_wedged);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_resume(&ctx->pdev->dev), 0);
+	ane->sleep_wedged = false;
+	atomic_set(&ane->wedged, 0);
+	pm_runtime_disable(&ctx->pdev->dev);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
 	KUNIT_CASE(ane_ioctl_copies_unlocked_test),
 	KUNIT_CASE(ane_powered_test),
+	KUNIT_CASE(ane_system_suspend_unmaps_mapped_bos_test),
 	{}
 };
 
