@@ -113,52 +113,47 @@ static struct kunit_suite ane_submit_test_suite = {
 	.test_cases = ane_submit_test_cases,
 };
 
-struct ane_recoverable_case {
-	const char *desc;
-	bool tm_retention;
-	unsigned int unproven;
-	int err;
-	u32 finished;
-	bool recoverable;
-};
-
-static const struct ane_recoverable_case ane_recoverable_cases[] = {
-	{ "T8103 timeout without events", false, 0, -ETIMEDOUT, 0, true },
-	{ "T8103 timeout without events after a recovery", false, 1,
-	  -ETIMEDOUT, 0, false },
-	{ "T600x timeout without events", true, 0, -ETIMEDOUT, 0, true },
-	{ "T600x timeout after a recovery", true, 1, -ETIMEDOUT, 0, true },
-	{ "T600x timeout, last recovery allowed", true,
-	  ANE_TM_RECOVERIES_MAX - 1, -ETIMEDOUT, 0, true },
-	{ "T600x timeout, too many recoveries in a row", true,
-	  ANE_TM_RECOVERIES_MAX, -ETIMEDOUT, 0, false },
-	{ "T600x timeout with one finish line", true, 0, -ETIMEDOUT, 1, true },
-	{ "T600x task error with one finish line", true, 0, -EIO, 1, true },
-	{ "T600x bad event count", true, 0, -EIO, 0, true },
-	{ "T600x task error after a recovery", true, 1, -EIO, 2, true },
-};
-
-KUNIT_ARRAY_PARAM_DESC(ane_recoverable, ane_recoverable_cases, desc);
-
-static void ane_recoverable_test(struct kunit *test)
+/*
+ * Device-wide BO byte cap: overflow-safe accounting stays well under 4 GiB,
+ * rejects over-cap and overflowing requests, and balances accurately on sub.
+ */
+static void ane_bo_bytes_cap_test(struct kunit *test)
 {
-	const struct ane_recoverable_case *c = test->param_value;
+	atomic64_t total = ATOMIC64_INIT(0);
+	const u64 cap = ANE_BO_TOTAL_MAX;
 
-	KUNIT_EXPECT_EQ(test, ane_tm_failure_recoverable(c->tm_retention,
-							 c->unproven, c->err,
-							 c->finished),
-			c->recoverable);
+	/* Device cap must stay well under the 32-bit 4 GiB IOVA space. */
+	KUNIT_EXPECT_LT(test, cap, (u64)SZ_4G);
+	KUNIT_EXPECT_LE(test, cap, 2ULL * SZ_1G);
+
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, 0, cap), -EINVAL);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), 0LL);
+
+	/* Reserve half the cap, then the second half to reach the exact cap. */
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, cap / 2, cap), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), (s64)(cap / 2));
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, cap / 2 + 1, cap),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), (s64)(cap / 2));
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, cap / 2, cap), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), (s64)cap);
+
+	/* One more byte past the cap fails without mutating total. */
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, 1, cap), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), (s64)cap);
+
+	/* Overflowing sizes and limits past S64_MAX fail closed. */
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, U64_MAX, cap),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, ane_bo_bytes_try_add(&total, SZ_16K, U64_MAX),
+			-ENOSPC);
+
+	/* Release halves cleanly back to zero. */
+	ane_bo_bytes_sub(&total, cap / 2);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), (s64)(cap / 2));
+	ane_bo_bytes_sub(&total, cap / 2);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&total), 0LL);
 }
-
-static struct kunit_case ane_recovery_test_cases[] = {
-	KUNIT_CASE_PARAM(ane_recoverable_test, ane_recoverable_gen_params),
-	{}
-};
-
-static struct kunit_suite ane_recovery_test_suite = {
-	.name = "ane-tm-recovery",
-	.test_cases = ane_recovery_test_cases,
-};
 
 /* SUBMIT: only another client's buffer that the job does not name leaves. */
 static void ane_bo_stays_mapped_test(struct kunit *test)
@@ -1084,6 +1079,7 @@ static void ane_dart_drain_fault_shift_and_tlb_err_test(struct kunit *test)
 }
 
 static struct kunit_case ane_bo_test_cases[] = {
+	KUNIT_CASE(ane_bo_bytes_cap_test),
 	KUNIT_CASE(ane_bo_stays_mapped_test),
 	KUNIT_CASE(ane_bo_iova_size_test),
 	KUNIT_CASE_PARAM(ane_bo_check_size_test, ane_bo_size_gen_params),
@@ -1107,8 +1103,7 @@ static struct kunit_suite ane_bo_test_suite = {
 	.test_cases = ane_bo_test_cases,
 };
 
-kunit_test_suites(&ane_submit_test_suite, &ane_recovery_test_suite,
-		  &ane_bo_test_suite);
+kunit_test_suites(&ane_submit_test_suite, &ane_bo_test_suite);
 
 MODULE_DESCRIPTION("KUnit tests for the Apple Neural Engine SUBMIT checks");
 MODULE_LICENSE("Dual MIT/GPL");

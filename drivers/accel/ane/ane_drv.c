@@ -26,6 +26,7 @@
 #include <drm/drm_ioctl.h>
 
 #include "ane.h"
+#include "ane_mem.h"
 #include "ane_tm.h"
 
 /*
@@ -141,6 +142,48 @@ VISIBLE_IF_KUNIT int ane_bo_check_size(u64 size, u64 iova_span)
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_bo_check_size);
+
+/*
+ * Overflow-safe device-wide BO byte accounting. Rejects allocations that
+ * would push total live + preserved BO bytes above @limit before any pages
+ * are allocated.
+ */
+VISIBLE_IF_KUNIT int ane_bo_bytes_try_add(atomic64_t *total, u64 bytes,
+					  u64 limit)
+{
+	s64 cur, next;
+
+	if (!bytes)
+		return -EINVAL;
+	if (limit > (u64)S64_MAX || bytes > limit)
+		return -ENOSPC;
+
+	cur = atomic64_read(total);
+	do {
+		if (cur < 0 || (u64)cur > limit - bytes)
+			return -ENOSPC;
+		next = cur + (s64)bytes;
+	} while (!atomic64_try_cmpxchg(total, &cur, next));
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_bytes_try_add);
+
+VISIBLE_IF_KUNIT void ane_bo_bytes_sub(atomic64_t *total, u64 bytes)
+{
+	s64 cur, next;
+
+	if (!bytes)
+		return;
+	cur = atomic64_read(total);
+	do {
+		if (WARN_ON_ONCE(cur < 0 || (u64)cur < bytes))
+			next = 0;
+		else
+			next = cur - (s64)bytes;
+	} while (!atomic64_try_cmpxchg(total, &cur, next));
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_bytes_sub);
 
 /* Unmap every valid PTE in [start, end) and return how many there were. */
 static unsigned long ane_iommu_clear_range(struct ane_device *ane, u64 start,
@@ -474,6 +517,7 @@ struct ane_preserved {
 	struct list_head list;
 	struct drm_mm_node *mm;
 	struct page **pages;
+	u64 accounted_bytes;
 	u32 npages;
 	/* The BO's pages were in the DART, not only drain pages. */
 	bool mapped;
@@ -489,20 +533,24 @@ static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
 	p = kzalloc_obj(*p);
 	if (!p) {
 		/* Fail closed the old way: the node stays inserted and the
-		 * pages leak until reboot - safe, just unreclaimable.
+		 * pages leak until reboot - safe, just unreclaimable. Keep
+		 * their bytes accounted against the device cap.
 		 */
 		dev_err(ane->dev, "wedged: preserve registry full, leaking\n");
 		bo->mm = NULL;
 		bo->pages = NULL;
+		bo->accounted_bytes = 0;
 		return;
 	}
 	p->mm = bo->mm;
 	p->pages = bo->pages;
+	p->accounted_bytes = bo->accounted_bytes;
 	p->npages = bo->npages;
 	p->mapped = bo->mapped;
 	list_add_tail(&p->list, &ane->preserved_list);
 	bo->mm = NULL;
 	bo->pages = NULL;
+	bo->accounted_bytes = 0;
 }
 
 VISIBLE_IF_KUNIT void ane_release_preserved_pages(struct page **pages,
@@ -568,8 +616,10 @@ int ane_reclaim_preserved(struct ane_device *ane)
 
 		if (!retained)
 			kfree(p->mm);
-		if (!unmap_short)
+		if (!unmap_short) {
 			ane_release_preserved_pages(p->pages, p->npages);
+			ane_bo_bytes_sub(&ane->bo_bytes, p->accounted_bytes);
+		}
 		list_del(&p->list);
 		kfree(p);
 		count++;
@@ -650,6 +700,8 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 		drm_gem_put_pages(gem, bo->pages, true, true);
 		bo->pages = NULL;
 	}
+	ane_bo_bytes_sub(&ane->bo_bytes, bo->accounted_bytes);
+	bo->accounted_bytes = 0;
 	drm_gem_object_release(gem);
 	kfree(bo);
 }
@@ -721,6 +773,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 	struct drm_ane_bo_init *args = data;
 	struct drm_gem_object *gem;
 	struct ane_bo *bo;
+	u64 alloc_size, cap;
 	int err;
 
 	if (args->pad)
@@ -729,16 +782,29 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 	if (err)
 		return err;
 
-	bo = kzalloc_obj(*bo);
-	if (!bo)
+	alloc_size = round_up(args->size, PAGE_SIZE);
+	cap = ane->bo_bytes_max ?: ANE_BO_TOTAL_MAX;
+	err = ane_bo_bytes_try_add(&ane->bo_bytes, alloc_size, cap);
+	if (err)
+		return err;
+	if (!ane_mem_has_headroom(alloc_size)) {
+		ane_bo_bytes_sub(&ane->bo_bytes, alloc_size);
 		return -ENOMEM;
+	}
+
+	bo = kzalloc_obj(*bo);
+	if (!bo) {
+		ane_bo_bytes_sub(&ane->bo_bytes, alloc_size);
+		return -ENOMEM;
+	}
 	INIT_LIST_HEAD(&bo->node);
 	INIT_LIST_HEAD(&bo->mapped_node);
 	bo->client_id = file->client_id;
+	bo->accounted_bytes = alloc_size;
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
-	err = drm_gem_object_init(drm, gem, round_up(args->size, PAGE_SIZE));
+	err = drm_gem_object_init(drm, gem, alloc_size);
 	if (err < 0) {
 		drm_gem_private_object_fini(gem);
 		goto free;
@@ -785,6 +851,7 @@ put:
 	drm_gem_object_put(gem); /* routes through ane_gem_free_object() */
 	return err;
 free:
+	ane_bo_bytes_sub(&ane->bo_bytes, bo->accounted_bytes);
 	kfree(bo);
 	return err;
 }
@@ -1347,6 +1414,8 @@ static int ane_iommu_domain_init(struct ane_device *ane)
 	ane->domain = domain;
 	ane->shift = PAGE_SHIFT;
 	ane->iova_span = limit - min_iova;
+	atomic64_set(&ane->bo_bytes, 0);
+	ane->bo_bytes_max = min_t(u64, ANE_BO_TOTAL_MAX, ane->iova_span);
 	drm_mm_init(&ane->mm, min_iova, ane->iova_span);
 
 	return 0;
@@ -2391,6 +2460,63 @@ static void ane_system_resume_defers_recovery_test(struct kunit *test)
 	pm_runtime_disable(&ctx->pdev->dev);
 }
 
+/*
+ * BO_INIT rejects requests exceeding bo_bytes_max with -ENOSPC before
+ * allocating pages, and wedge-preserved BOs stay accounted until reclaimed.
+ */
+static void ane_bo_cap_and_preserved_accounting_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_ane_bo_init args = { .size = 3 * PAGE_SIZE };
+	struct drm_file *file;
+	struct drm_mm_node *node;
+	struct ane_bo *bo;
+
+	file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	node = kzalloc_obj(*node);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+
+	ane->drm.dev_private = ane;
+	ane->iova_span = 16 * PAGE_SIZE;
+	ane->bo_bytes_max = 2 * PAGE_SIZE;
+	atomic64_set(&ane->bo_bytes, 0);
+	drm_mm_init(&ane->mm, PAGE_SIZE, 16 * PAGE_SIZE);
+
+	/* Exceeds device BO cap: fails with -ENOSPC and leaves counter at 0. */
+	KUNIT_EXPECT_EQ(test, ane_bo_init(&ane->drm, &args, file), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane->bo_bytes), 0LL);
+
+	/* Preserved BO transfers its bytes until ane_reclaim_preserved(). */
+	node->start = PAGE_SIZE;
+	node->size = 2 * PAGE_SIZE;
+	node->color = ANE_MM_BO_UNMAPPED;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+	KUNIT_ASSERT_EQ(test,
+			ane_bo_bytes_try_add(&ane->bo_bytes, 2 * PAGE_SIZE,
+					     ane->bo_bytes_max),
+			0);
+	bo->mm = node;
+	bo->accounted_bytes = 2 * PAGE_SIZE;
+	bo->mapped = false;
+
+	mutex_lock(&ane->engine_lock);
+	ane_preserve_bo(ane, bo);
+	KUNIT_EXPECT_EQ(test, bo->accounted_bytes, 0ULL);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane->bo_bytes),
+			(s64)(2 * PAGE_SIZE));
+
+	KUNIT_EXPECT_EQ(test, ane_reclaim_preserved(ane), 0);
+	mutex_unlock(&ane->engine_lock);
+
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane->bo_bytes), 0LL);
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+	drm_mm_takedown(&ane->mm);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
@@ -2402,6 +2528,7 @@ static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_retained_host_range_stays_reserved_test),
 	KUNIT_CASE(ane_t8103_required_darts_test),
 	KUNIT_CASE(ane_system_resume_defers_recovery_test),
+	KUNIT_CASE(ane_bo_cap_and_preserved_accounting_test),
 	{}
 };
 

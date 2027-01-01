@@ -632,7 +632,6 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 		goto wedge;
 	}
 	ane_dart_unmask(ane);
-	ane->recovery_unproven = 0;
 	return 0;
 
 wedge:
@@ -651,15 +650,6 @@ static void ane_tm_wedge_and_recover(struct ane_device *ane,
 		dev_err(ane->dev,
 			"tm completion failed: %d, finish lines=%x (q%d nid=%#x)\n",
 			err, finished, req->qid, req->nid);
-	}
-
-	if (!ane_tm_failure_recoverable(ane->tm_retention,
-					ane->recovery_unproven, err,
-					finished)) {
-		ane_tm_wedge_final(ane, ane->tm_retention ?
-				   "jobs keep hanging without an event after every recovery" :
-				   "the first job after a recovery hung without an event");
-		return;
 	}
 
 	/* Stop the hung queue cleanly first where the task manager still
@@ -763,36 +753,52 @@ static bool ane_partitions_off(struct ane_device *ane)
 	return true;
 }
 
+struct ane_pd_cycle_ctx {
+	struct ane_device *ane;
+	bool poweroff_failed;
+};
+
 static int ane_verify_off(void *ctx)
 {
-	struct ane_device *ane = ctx;
+	struct ane_pd_cycle_ctx *c = ctx;
+	struct ane_device *ane = c->ane;
 	bool off;
 	int err;
 
 	/* genpd may retain a shared or busy parent even after suspend succeeds.
 	 * Only PMGR and provider state are safe to read while the engine is off.
 	 */
-	if (!ane->ps)
+	if (!ane->ps) {
+		c->poweroff_failed = true;
 		return -EOPNOTSUPP;
+	}
 	err = read_poll_timeout(ane_partitions_off, off, off,
 				100, 100000, false, ane);
+	if (err)
+		c->poweroff_failed = true;
 	dev_info(ane->dev, "recovery: engine power-off actual=%#x rc=%d\n",
 		 ane_ps_act(ane), err);
 	return err;
 }
 
-static int ane_pd_cycle(struct ane_device *ane)
+static int ane_pd_cycle(struct ane_device *ane, bool *poweroff_failed)
 {
+	struct ane_pd_cycle_ctx ctx = { .ane = ane };
 	int err;
 
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(ane_pd_cycle, ane, poweroff_failed);
+#endif
 	lockdep_assert_held(&ane->pm_lock);
+	*poweroff_failed = false;
 	ane->recovering = true;
 	/* Release the performance request before the domains go down. */
 	err = ane_perf_suspend(ane);
 	if (!err)
 		err = ane_pm_cycle(ane->dev, ane->pd_dev, ane->pd_count,
-				   ane_verify_off, ane);
+				   ane_verify_off, &ctx);
 	ane->recovering = false;
+	*poweroff_failed = ctx.poweroff_failed;
 	return err;
 }
 
@@ -897,6 +903,7 @@ static void ane_tm_drain_retained(struct ane_device *ane)
 
 int ane_tm_recover(struct ane_device *ane)
 {
+	bool poweroff_failed = false;
 	u32 status;
 	int err;
 
@@ -914,10 +921,13 @@ int ane_tm_recover(struct ane_device *ane)
 
 	dev_err(ane->dev, "recovering: power-cycling engine partitions\n");
 
-	err = ane_pd_cycle(ane);
+	err = ane_pd_cycle(ane, &poweroff_failed);
 	if (err) {
 		dev_err(ane->dev, "recovery: engine power cycle failed: %d\n",
 			err);
+		if (poweroff_failed)
+			ane_tm_wedge_final(ane,
+					   "engine partitions did not power off during recovery");
 		return err;
 	}
 
@@ -969,8 +979,6 @@ int ane_tm_recover(struct ane_device *ane)
 
 	if (atomic_xchg(&ane->wedged, 0)) {
 		module_put(THIS_MODULE); /* verified reset releases the wedge pin */
-		/* Idle is all a reset can show; the next job proves it. */
-		ane->recovery_unproven++;
 		dev_info(ane->dev, "tm recovered: idle, accepting work again\n");
 	}
 	return 0;
@@ -1096,8 +1104,72 @@ static void ane_tm_collect_events_checks_latch_every_read_test(struct kunit *tes
 	}
 }
 
+struct ane_tm_recover_test_ctx {
+	int pd_cycle_ret;
+	bool poweroff_failed;
+	unsigned int pd_cycle_calls;
+};
+
+static int ane_tm_test_pd_cycle_stub(struct ane_device *ane,
+				     bool *poweroff_failed)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_tm_recover_test_ctx *ctx = test->priv;
+
+	ctx->pd_cycle_calls++;
+	*poweroff_failed = ctx->poweroff_failed;
+	return ctx->pd_cycle_ret;
+}
+
+/*
+ * wedge_final must follow only a failed power-off check in recovery. Transient
+ * power-cycle errors leave the engine retryable without setting wedge_final.
+ */
+static void ane_tm_recover_wedge_final_only_on_poweroff_fail_test(struct kunit *test)
+{
+	struct ane_tm_recover_test_ctx ctx = {};
+	struct ane_device *ane;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "ane-tm-recover-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	ane->dev = dev;
+	mutex_init(&ane->engine_lock);
+	mutex_init(&ane->pm_lock);
+	atomic_set(&ane->wedged, 1);
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ane_pd_cycle,
+				   ane_tm_test_pd_cycle_stub);
+
+	/* 1. Transient suspend failure: stays wedged, but NOT wedge_final. */
+	ctx.pd_cycle_ret = -EBUSY;
+	ctx.poweroff_failed = false;
+	mutex_lock(&ane->engine_lock);
+	KUNIT_EXPECT_EQ(test, ane_tm_recover(ane), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx.pd_cycle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ane->wedged), 1);
+	KUNIT_EXPECT_FALSE(test, ane->wedge_final);
+
+	/* 2. Failed power-off check: sets wedge_final and blocks retries. */
+	ctx.pd_cycle_ret = -ETIMEDOUT;
+	ctx.poweroff_failed = true;
+	KUNIT_EXPECT_EQ(test, ane_tm_recover(ane), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.pd_cycle_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, ane->wedge_final);
+	KUNIT_EXPECT_NOT_NULL(test, ane->wedge_reason);
+
+	KUNIT_EXPECT_EQ(test, ane_tm_recover(ane), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.pd_cycle_calls, 2U);
+	mutex_unlock(&ane->engine_lock);
+}
+
 static struct kunit_case ane_tm_test_cases[] = {
 	KUNIT_CASE(ane_tm_collect_events_checks_latch_every_read_test),
+	KUNIT_CASE(ane_tm_recover_wedge_final_only_on_poweroff_fail_test),
 	{}
 };
 

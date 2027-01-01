@@ -22,6 +22,11 @@
 #define ANE_DART_MAX 3
 #define ANE_DART_SCRATCH_MAX 16
 #define ANE_CLIENT_FAULTS_MAX 3
+/*
+ * Device-wide cap on allocated BO bytes (well below the 32-bit 4 GiB IOVA
+ * aperture so neither IOVA space nor host RAM can be exhausted).
+ */
+#define ANE_BO_TOTAL_MAX (2ULL * SZ_1G)
 
 /*
  * What owns a node of ane_device.mm, kept in drm_mm_node.color (the
@@ -76,6 +81,9 @@ struct ane_device {
 	struct drm_mm mm;
 	/* Size of the device address range that mm manages. */
 	u64 iova_span;
+	/* Total BO bytes currently allocated (including wedge-preserved BOs). */
+	atomic64_t bo_bytes;
+	u64 bo_bytes_max;
 	struct iommu_domain *domain;
 	unsigned long shift;
 	struct ane_dart {
@@ -168,21 +176,13 @@ struct ane_device {
 	bool tm_retention;
 
 	/*
-	 * Set under engine_lock when a failure is known to survive the
-	 * recovery power cycle: the engine stays wedged, recovery and the
-	 * reset attribute refuse, and only a reboot brings it back.
+	 * Set under engine_lock when recovery's power-off check fails and
+	 * quiescence cannot be established: the engine stays wedged, recovery
+	 * and the reset attribute refuse, and only a reboot brings it back.
 	 * wedge_reason names why for the wedge_reason sysfs file.
 	 */
 	bool wedge_final;
 	const char *wedge_reason;
-
-	/*
-	 * Recoveries since the last completed job: raised by a recovery that
-	 * reported the engine idle, cleared by the next completed job. A
-	 * recovery that only looks successful is caught by the jobs after it
-	 * hanging the same way.
-	 */
-	unsigned int recovery_unproven;
 
 	/* Protected independently of engine_lock so idle work can release votes. */
 	struct ane_perf {
@@ -249,6 +249,7 @@ struct ane_bo {
 	u32 npages;
 	struct page **pages;
 	dma_addr_t iova;
+	u64 accounted_bytes;
 	u64 job_seq;
 	/* drm_file.client_id of the creator; ids are never reused. */
 	u64 client_id;
@@ -287,34 +288,6 @@ struct ane_request {
 	u32 bar[DRM_ANE_TILE_COUNT];
 };
 
-/*
- * Recoveries in a row without one completed job that a T600x engine gets
- * before it is declared wedged until reboot: a run this long means the
- * recovery does not bring the engine back.
- */
-#define ANE_TM_RECOVERIES_MAX 3
-
-/*
- * Can a power cycle bring the engine back after a failed job? A job that
- * timed out without one completion event (@finished == 0) left the task
- * manager stopped mid-program. The cycle stops it; a hang on a job after a
- * recovery (@unproven recoveries since the last completed job) shows that
- * the recovery did not bring the engine back. T8103 allows no such repeat.
- * T600x (@tm_retention), whose recovery also drains and re-arms the tm/tq
- * file, allows up to ANE_TM_RECOVERIES_MAX in a row, so back-to-back bad
- * programs do not cost a reboot. Every other failure is worth a recovery.
- */
-static inline bool ane_tm_failure_recoverable(bool tm_retention,
-					      unsigned int unproven, int err,
-					      u32 finished)
-{
-	if (err != -ETIMEDOUT || finished)
-		return true;
-	if (tm_retention)
-		return unproven < ANE_TM_RECOVERIES_MAX;
-	return !unproven;
-}
-
 #if IS_ENABLED(CONFIG_KUNIT)
 struct file_operations;
 
@@ -323,6 +296,8 @@ extern const struct file_operations ane_drm_fops;
 
 u64 ane_bo_iova_size(u32 npages, unsigned int shift);
 int ane_bo_check_size(u64 size, u64 iova_span);
+int ane_bo_bytes_try_add(atomic64_t *total, u64 bytes, u64 limit);
+void ane_bo_bytes_sub(atomic64_t *total, u64 bytes);
 bool ane_bo_stays_mapped(const struct ane_bo *bo, u64 job_seq, u64 client_id);
 struct page *ane_dart_alloc_scratch_page(void);
 int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
