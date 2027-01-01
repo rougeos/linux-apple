@@ -768,6 +768,7 @@ static void ane_gem_mmap_success_and_munmap_test(struct kunit *test)
 struct ane_test_iommu_domain {
 	struct iommu_domain domain;
 	unsigned int map_calls;
+	unsigned int sync_map_calls;
 	unsigned int unmap_calls;
 	int map_err;
 	bool fail_unmap;
@@ -788,6 +789,16 @@ static int ane_test_iommu_map_pages(struct iommu_domain *domain,
 	return 0;
 }
 
+static int ane_test_iommu_iotlb_sync_map(struct iommu_domain *domain,
+					 unsigned long iova, size_t size)
+{
+	struct ane_test_iommu_domain *td =
+		container_of(domain, struct ane_test_iommu_domain, domain);
+
+	td->sync_map_calls++;
+	return 0;
+}
+
 static size_t ane_test_iommu_unmap_pages(struct iommu_domain *domain,
 					 unsigned long iova, size_t pgsize,
 					 size_t pgcount,
@@ -804,6 +815,7 @@ static size_t ane_test_iommu_unmap_pages(struct iommu_domain *domain,
 
 static const struct iommu_domain_ops ane_test_iommu_ops = {
 	.map_pages = ane_test_iommu_map_pages,
+	.iotlb_sync_map = ane_test_iommu_iotlb_sync_map,
 	.unmap_pages = ane_test_iommu_unmap_pages,
 };
 
@@ -869,7 +881,7 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	ane->scratch[0].iova = node->start;
 	ane->scratch[0].node = node;
 	ane->scratch[0].page = page;
-	ane_dart_release_scratch(ane, ane->scratch, 1);
+	KUNIT_EXPECT_EQ(test, ane_dart_release_scratch(ane, ane->scratch, 1), 0);
 
 	KUNIT_EXPECT_EQ(test, td->unmap_calls, 1U);
 	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_SEL / 4], BIT(3));
@@ -879,7 +891,7 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 	__free_page(page);
 
-	/* 2. Failed TLB invalidate must retain both the drm_mm node and backing page. */
+	/* 2. Failed TLB invalidate must return -EIO and retain node + page. */
 	node = kzalloc_obj(*node);
 	KUNIT_ASSERT_NOT_NULL(test, node);
 	node->start = 5 * PAGE_SIZE;
@@ -898,11 +910,13 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	ane->scratch[0].iova = node->start;
 	ane->scratch[0].node = node;
 	ane->scratch[0].page = page;
-	ane_dart_release_scratch(ane, ane->scratch, 1);
+	KUNIT_EXPECT_EQ(test, ane_dart_release_scratch(ane, ane->scratch, 1),
+			-EIO);
 
 	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
 			(u32)ANE_TEST_DART_CMD_INV);
 	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
+	KUNIT_EXPECT_EQ(test, node->color, (unsigned long)ANE_MM_RETAINED);
 	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
 	ane->dart_count = 1;
 	drm_mm_remove_node(node);
@@ -910,7 +924,7 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	put_page(page);
 	__free_page(page);
 
-	/* 3. Short unmap must retain both the drm_mm node and backing page fail-closed. */
+	/* 3. Short unmap must return -EIO and retain node + page fail-closed. */
 	node = kzalloc_obj(*node);
 	KUNIT_ASSERT_NOT_NULL(test, node);
 	node->start = 6 * PAGE_SIZE;
@@ -927,16 +941,64 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	ane->scratch[0].iova = node->start;
 	ane->scratch[0].node = node;
 	ane->scratch[0].page = page;
-	ane_dart_release_scratch(ane, ane->scratch, 1);
+	KUNIT_EXPECT_EQ(test, ane_dart_release_scratch(ane, ane->scratch, 1),
+			-EIO);
 
 	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
+	KUNIT_EXPECT_EQ(test, node->color, (unsigned long)ANE_MM_RETAINED);
 	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
 	drm_mm_remove_node(node);
 	kfree(node);
 	put_page(page);
 	__free_page(page);
 
-	/* 4. pages > ANE_DART_SCRATCH_MAX must be clamped cleanly without OOB. */
+	/*
+	 * 4. Host-backed scratch release failure (short unmap or TLB
+	 * invalidate error) must return -EIO and mark the host BO's node
+	 * ANE_MM_RETAINED so its range cannot be returned to drm_mm.
+	 */
+	node = kzalloc_obj(*node);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	node->start = 7 * PAGE_SIZE;
+	node->size = PAGE_SIZE;
+	node->color = ANE_MM_BO_UNMAPPED;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	get_page(page);
+
+	td->fail_unmap = true;
+	ane->scratch[0].iova = node->start;
+	ane->scratch[0].node = NULL;
+	ane->scratch[0].host = node;
+	ane->scratch[0].page = page;
+	KUNIT_EXPECT_EQ(test, ane_dart_release_scratch(ane, ane->scratch, 1),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, node->color, (unsigned long)ANE_MM_RETAINED);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+
+	/* Also verify host-backed retention on failed TLB invalidate. */
+	td->fail_unmap = false;
+	node->color = ANE_MM_BO_UNMAPPED;
+	ane->dart_count = 2;
+	ane->darts[1].regs = (__force void __iomem *)regs;
+	ane->darts[1].sid = 32;
+	ane->scratch[0].iova = node->start;
+	ane->scratch[0].node = NULL;
+	ane->scratch[0].host = node;
+	ane->scratch[0].page = page;
+	KUNIT_EXPECT_EQ(test, ane_dart_release_scratch(ane, ane->scratch, 1),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, node->color, (unsigned long)ANE_MM_RETAINED);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+	ane->dart_count = 1;
+	drm_mm_remove_node(node);
+	kfree(node);
+	put_page(page);
+	__free_page(page);
+
+	/* 5. pages > ANE_DART_SCRATCH_MAX must be clamped cleanly without OOB. */
 	td->fail_unmap = false;
 	td->unmap_calls = 0;
 	for (int i = 0; i < ANE_DART_SCRATCH_MAX; i++) {
@@ -945,7 +1007,10 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 		ane->scratch[i].host = NULL;
 		ane->scratch[i].page = NULL;
 	}
-	ane_dart_release_scratch(ane, ane->scratch, ANE_DART_SCRATCH_MAX + 5);
+	KUNIT_EXPECT_EQ(test,
+			ane_dart_release_scratch(ane, ane->scratch,
+						 ANE_DART_SCRATCH_MAX + 5),
+			0);
 	KUNIT_EXPECT_EQ(test, td->unmap_calls, (unsigned int)ANE_DART_SCRATCH_MAX);
 
 	drm_mm_takedown(&ane->mm);
@@ -969,33 +1034,45 @@ static void ane_dart_drain_fault_shift_and_tlb_err_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, td->map_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 0);
 
-	/* Successful drain maps scratch page and invalidates DART TLB. */
+	/*
+	 * Successful drain maps scratch page via iommu_map_nosync() (no core
+	 * iotlb_sync_map) and invalidates our armed DART directly.
+	 */
 	ane->shift = PAGE_SHIFT;
 	regs[ANE_TEST_DART_STREAM_CMD / 4] = 0;
 	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 4 * PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, td->map_calls, 1U);
+	KUNIT_EXPECT_EQ(test, td->sync_map_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 1);
 	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_SEL / 4], BIT(3));
 	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
 			(u32)ANE_TEST_DART_CMD_INV);
-	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	KUNIT_EXPECT_EQ(test,
+			ane_dart_release_scratch(ane, ane->scratch,
+						 ane->scratch_pages),
+			0);
 	ane->scratch_pages = 0;
 	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 
 	/*
 	 * TLB invalidation failure on any DART must fail with -EIO (never 0
-	 * and never -ETIMEDOUT, which ane_tm_execute() reserves for hung jobs).
+	 * and never -ETIMEDOUT) and keep the scratch entry + page retained.
 	 */
 	ane->dart_count = 2;
 	ane->darts[1].regs = (__force void __iomem *)regs;
 	ane->darts[1].sid = 32;
 	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 5 * PAGE_SIZE), -EIO);
+	KUNIT_EXPECT_EQ(test, td->sync_map_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 1);
 	ane->dart_count = 1;
-	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	KUNIT_EXPECT_EQ(test,
+			ane_dart_release_scratch(ane, ane->scratch,
+						 ane->scratch_pages),
+			0);
 	ane->scratch_pages = 0;
 	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 
-	/* iommu_map() -ETIMEDOUT must also map to -EIO and roll back cleanly. */
+	/* iommu_map_nosync() -ETIMEDOUT must also map to -EIO and roll back cleanly. */
 	td->map_err = -ETIMEDOUT;
 	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 6 * PAGE_SIZE), -EIO);
 	td->map_err = 0;

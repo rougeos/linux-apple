@@ -38,6 +38,8 @@ enum ane_mm_owner {
 	ANE_MM_SCRATCH,
 	/* The range of a BO freed while wedged (ane_preserve_bo()). */
 	ANE_MM_PRESERVED,
+	/* A range whose translation could not be retired; kept reserved. */
+	ANE_MM_RETAINED,
 };
 
 /*
@@ -327,7 +329,7 @@ void ane_release_preserved_pages(struct page **pages, u32 npages);
  * Only legal once DMA is provably quiescent: after a successful
  * recovery power cycle, or at driver remove. Callers hold engine_lock.
  */
-void ane_reclaim_preserved(struct ane_device *ane);
+int ane_reclaim_preserved(struct ane_device *ane);
 
 int ane_perf_init(struct ane_device *ane, unsigned int high_level);
 int ane_perf_exit(struct ane_device *ane);
@@ -346,8 +348,8 @@ void ane_dart_mask(struct ane_device *ane);
 void ane_dart_unmask(struct ane_device *ane);
 bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status);
 int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova);
-void ane_dart_release_scratch(struct ane_device *ane,
-			      struct ane_dart_scratch *scratch, int pages);
+int ane_dart_release_scratch(struct ane_device *ane,
+			     struct ane_dart_scratch *scratch, int pages);
 bool ane_dart_scratch_in(struct ane_device *ane, struct drm_mm_node *host);
 
 #endif /* __ANE_H__ */

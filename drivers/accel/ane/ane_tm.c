@@ -599,12 +599,19 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 			err = -EIO;
 			goto wedge;
 		}
-		ane_dart_release_scratch(ane, scratch, ane->scratch_pages);
-		ane_dart_unmask(ane);
-		dev_err(ane->dev,
-			"DART fault contained: status=%#x iova=%#llx scratch=%d\n",
-			fault_status, fault_iova, ane->scratch_pages);
-		ane->scratch_pages = 0;
+		{
+			int scratch_pages = ane->scratch_pages;
+
+			err = ane_dart_release_scratch(ane, scratch,
+						       scratch_pages);
+			ane->scratch_pages = 0;
+			if (err)
+				goto wedge;
+			ane_dart_unmask(ane);
+			dev_err(ane->dev,
+				"DART fault contained: status=%#x iova=%#llx scratch=%d\n",
+				fault_status, fault_iova, scratch_pages);
+		}
 		return -EIO;
 	}
 	if (err)
@@ -949,16 +956,19 @@ int ane_tm_recover(struct ane_device *ane)
 		return err;
 	}
 
+	/* The power cycle above quiesced every transaction, so the
+	 * wedge-preserved mappings and scratch pages can now be released
+	 * before returning the engine to service. If scratch release fails,
+	 * keep the engine wedged fail-closed.
+	 */
+	err = ane_reclaim_preserved(ane);
+	if (err) {
+		dev_err(ane->dev, "recovery: scratch release failed: %d\n", err);
+		return err;
+	}
+
 	if (atomic_xchg(&ane->wedged, 0)) {
 		module_put(THIS_MODULE); /* verified reset releases the wedge pin */
-		/* The power cycle above quiesced every transaction, so the
-		 * wedge-preserved mappings (dead BOs kept alive only to
-		 * stop IOVA teardown under active DMA) can now be unmapped
-		 * and their ranges handed back to the allocator. Without
-		 * this reclaim the ranges would stay pinned for the whole
-		 * module lifetime.
-		 */
-		ane_reclaim_preserved(ane);
 		/* Idle is all a reset can show; the next job proves it. */
 		ane->recovery_unproven++;
 		dev_info(ane->dev, "tm recovered: idle, accepting work again\n");

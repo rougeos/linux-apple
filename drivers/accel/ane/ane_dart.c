@@ -325,13 +325,19 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 		}
 	}
 
-	ret = iommu_map(ane->domain, iova, page_to_phys(page),
-			page_size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	/*
+	 * Install the scratch PTE without calling the IOMMU core's
+	 * iotlb_sync_map() (which would touch the faulted DARTs through the
+	 * provider and unmap on error). Invalidate our armed DART streams
+	 * directly below; if invalidation fails, keep the scratch entry and
+	 * page reserved so the caller wedges fail-closed.
+	 */
+	ret = iommu_map_nosync(ane->domain, iova, page_to_phys(page),
+			       page_size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 	if (ret) {
 		/*
 		 * Do not return -ETIMEDOUT: ane_tm_execute() reserves it for a
-		 * hung job with no finish event, which wedges M1 until reboot
-		 * when recovery_unproven is set.
+		 * hung job with no finish event.
 		 */
 		if (ret == -ETIMEDOUT)
 			ret = -EIO;
@@ -366,17 +372,21 @@ refuse:
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_dart_drain_fault);
 
-void ane_dart_release_scratch(struct ane_device *ane,
-			      struct ane_dart_scratch *scratch, int pages)
+int ane_dart_release_scratch(struct ane_device *ane,
+			     struct ane_dart_scratch *scratch, int pages)
 {
 	struct drm_mm_node *nodes_to_free[ANE_DART_SCRATCH_MAX];
+	struct drm_mm_node *hosts_unmapped[ANE_DART_SCRATCH_MAX];
 	struct page *to_free[ANE_DART_SCRATCH_MAX];
-	int i, d, nnodes = 0, nfree = 0, inv_ret = 0;
+	int i, d, nnodes = 0, nhosts = 0, nfree = 0;
+	int unmap_err = 0, inv_ret = 0;
 	u64 page_size;
 
-	if (!scratch || pages <= 0 || !ane->shift || ane->shift > PAGE_SHIFT ||
+	if (pages <= 0)
+		return 0;
+	if (!scratch || !ane->shift || ane->shift > PAGE_SHIFT ||
 	    ane->shift >= BITS_PER_LONG)
-		return;
+		return -EINVAL;
 	pages = min(pages, ANE_DART_SCRATCH_MAX);
 	page_size = BIT_ULL(ane->shift);
 	mutex_lock(&ane->iommu_lock);
@@ -387,24 +397,32 @@ void ane_dart_release_scratch(struct ane_device *ane,
 				       page_size);
 		if (unmapped != page_size) {
 			/*
-			 * Retain the backing page and any dedicated scratch
-			 * drm_mm node fail-closed so a live PTE cannot DMA
-			 * into freed RAM; for host-backed entries, the host
-			 * BO owns the drm_mm node.
+			 * Retain the backing page and keep the drm_mm range
+			 * permanently reserved (both dedicated scratch nodes
+			 * and host BO nodes) so no later BO can claim an IOVA
+			 * whose translation may still stand.
 			 */
 			dev_err(ane->dev,
 				"scratch unmap short at %#llx: %zu; retaining range\n",
 				scratch[i].iova, unmapped);
+			if (scratch[i].node)
+				scratch[i].node->color = ANE_MM_RETAINED;
+			if (scratch[i].host)
+				scratch[i].host->color = ANE_MM_RETAINED;
 			scratch[i].node = NULL;
 			scratch[i].host = NULL;
 			scratch[i].page = NULL;
+			unmap_err = -EIO;
 			continue;
 		}
 		if (scratch[i].node) {
 			nodes_to_free[nnodes++] = scratch[i].node;
 			scratch[i].node = NULL;
 		}
-		scratch[i].host = NULL;
+		if (scratch[i].host) {
+			hosts_unmapped[nhosts++] = scratch[i].host;
+			scratch[i].host = NULL;
+		}
 		if (scratch[i].page) {
 			to_free[nfree++] = scratch[i].page;
 			scratch[i].page = NULL;
@@ -418,10 +436,16 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			inv_ret = ret;
 	}
 	if (inv_ret) {
+		mutex_lock(&ane->iommu_lock);
+		for (i = 0; i < nnodes; i++)
+			nodes_to_free[i]->color = ANE_MM_RETAINED;
+		for (i = 0; i < nhosts; i++)
+			hosts_unmapped[i]->color = ANE_MM_RETAINED;
+		mutex_unlock(&ane->iommu_lock);
 		dev_err(ane->dev,
-			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s) and %d page(s)\n",
-			inv_ret, nnodes, nfree);
-		return;
+			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s), %d host range(s), and %d page(s)\n",
+			inv_ret, nnodes, nhosts, nfree);
+		return -EIO;
 	}
 	if (nnodes) {
 		mutex_lock(&ane->iommu_lock);
@@ -433,5 +457,6 @@ void ane_dart_release_scratch(struct ane_device *ane,
 	}
 	for (i = 0; i < nfree; i++)
 		__free_page(to_free[i]);
+	return unmap_err;
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_dart_release_scratch);

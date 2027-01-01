@@ -328,6 +328,10 @@ static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
 		return -EBUSY;
 
 	mutex_lock(&ane->iommu_lock);
+	if (bo->mm->color != ANE_MM_BO_UNMAPPED) {
+		mutex_unlock(&ane->iommu_lock);
+		return -EBUSY;
+	}
 	if (READ_ONCE(map_batch))
 		err = ane_iommu_map_batch(ane, bo, bo->prot);
 	else
@@ -390,6 +394,7 @@ static void ane_dart_unmap_all(struct ane_device *ane)
 static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 {
 	struct drm_mm_node *mm = bo->mm;
+	bool retained;
 
 	lockdep_assert_held(&ane->engine_lock);
 
@@ -401,12 +406,15 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 	/* ane_gem_free_object() preserves a range that holds a drain page. */
 	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	mutex_lock(&ane->iommu_lock);
-	drm_mm_remove_node(mm);
+	retained = mm->color == ANE_MM_RETAINED;
+	if (!retained)
+		drm_mm_remove_node(mm);
 	bo->mm = NULL;
 	bo->iova = 0;
 	mutex_unlock(&ane->iommu_lock);
 
-	kfree(mm);
+	if (!retained)
+		kfree(mm);
 }
 
 /*
@@ -520,17 +528,21 @@ VISIBLE_IF_KUNIT void ane_release_preserved_pages(struct page **pages,
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_release_preserved_pages);
 
-void ane_reclaim_preserved(struct ane_device *ane)
+int ane_reclaim_preserved(struct ane_device *ane)
 {
 	struct ane_preserved *p, *tmp;
 	unsigned long count = 0;
+	int scratch_err;
 
 	lockdep_assert_held(&ane->engine_lock);
-	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	scratch_err = ane_dart_release_scratch(ane, ane->scratch,
+					       ane->scratch_pages);
 	ane->scratch_pages = 0;
 
 	list_for_each_entry_safe(p, tmp, &ane->preserved_list, list) {
 		u64 iova = p->mm->start;
+		bool retained;
+		bool unmap_short = false;
 
 		mutex_lock(&ane->iommu_lock);
 		/* Its drain pages went with the scratch release above. */
@@ -540,16 +552,24 @@ void ane_reclaim_preserved(struct ane_device *ane)
 			unmapped = iommu_unmap(ane->domain,
 					       iova + ((u64)i << ane->shift),
 					       1UL << ane->shift);
-			if (unmapped != 1UL << ane->shift)
+			if (unmapped != 1UL << ane->shift) {
 				dev_err(ane->dev,
 					"preserved unmap short at %#llx: %zu\n",
 					iova + ((u64)i << ane->shift), unmapped);
+				unmap_short = true;
+			}
 		}
-		drm_mm_remove_node(p->mm);
+		if (unmap_short)
+			p->mm->color = ANE_MM_RETAINED;
+		retained = p->mm->color == ANE_MM_RETAINED;
+		if (!retained)
+			drm_mm_remove_node(p->mm);
 		mutex_unlock(&ane->iommu_lock);
 
-		kfree(p->mm);
-		ane_release_preserved_pages(p->pages, p->npages);
+		if (!retained)
+			kfree(p->mm);
+		if (!unmap_short)
+			ane_release_preserved_pages(p->pages, p->npages);
 		list_del(&p->list);
 		kfree(p);
 		count++;
@@ -558,6 +578,7 @@ void ane_reclaim_preserved(struct ane_device *ane)
 		dev_info(ane->dev,
 			 "reclaimed %lu wedge-preserved mapping(s) after quiesce\n",
 			 count);
+	return scratch_err;
 }
 
 static vm_fault_t ane_gem_vm_fault(struct vm_fault *vmf)
@@ -1612,7 +1633,11 @@ static void ane_platform_remove(struct platform_device *pdev)
 	ane_reclaim_preserved(ane);
 	list_for_each_entry_safe(bo, tmp, &ane->bo_list, node)
 		ane_iommu_unmap_pages(ane, bo);
-	drm_mm_takedown(&ane->mm);
+	if (drm_mm_clean(&ane->mm))
+		drm_mm_takedown(&ane->mm);
+	else
+		dev_warn(ane->dev,
+			 "retaining unretired IOVA ranges across removal\n");
 
 	ane_detach_genpd(ane);
 
@@ -2174,6 +2199,54 @@ static void ane_submit_enqueue_prelatched_fault_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&bo->base.refcount), 1U);
 }
 
+/*
+ * A BO whose drm_mm range was marked ANE_MM_RETAINED after a failed scratch
+ * release must not be mapped again and must keep its range reserved in drm_mm
+ * when freed, so no later BO can claim that IOVA.
+ */
+static void ane_retained_host_range_stays_reserved_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_mm_node *node;
+	struct ane_bo *bo;
+	struct drm_mm_node probe = {};
+
+	drm_mm_init(&ane->mm, PAGE_SIZE, 8 * PAGE_SIZE);
+	node = kzalloc_obj(*node);
+	bo = kunit_kzalloc(test, sizeof(*bo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	KUNIT_ASSERT_NOT_NULL(test, bo);
+
+	node->start = 2 * PAGE_SIZE;
+	node->size = PAGE_SIZE;
+	node->color = ANE_MM_RETAINED;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+
+	bo->mm = node;
+	bo->iova = node->start;
+	bo->npages = 1;
+	INIT_LIST_HEAD(&bo->node);
+	INIT_LIST_HEAD(&bo->mapped_node);
+
+	mutex_lock(&ane->engine_lock);
+	KUNIT_EXPECT_EQ(test, ane_bo_dart_map(ane, bo), -EBUSY);
+	ane_iommu_unmap_pages(ane, bo);
+	mutex_unlock(&ane->engine_lock);
+
+	KUNIT_EXPECT_NULL(test, bo->mm);
+	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
+
+	/* Another buffer cannot reserve the retained range. */
+	probe.start = 2 * PAGE_SIZE;
+	probe.size = PAGE_SIZE;
+	KUNIT_EXPECT_NE(test, drm_mm_reserve_node(&ane->mm, &probe), 0);
+
+	drm_mm_remove_node(node);
+	kfree(node);
+	drm_mm_takedown(&ane->mm);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
@@ -2182,6 +2255,7 @@ static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_system_suspend_unmaps_mapped_bos_test),
 	KUNIT_CASE(ane_submit_client_fault_limit_test),
 	KUNIT_CASE(ane_submit_enqueue_prelatched_fault_test),
+	KUNIT_CASE(ane_retained_host_range_stays_reserved_test),
 	{}
 };
 
