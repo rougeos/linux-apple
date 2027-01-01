@@ -1004,6 +1004,29 @@ put:
 }
 
 /*
+ * Run a system-sleep deferred recovery once outside the system-resume
+ * callback, where the PM core no longer holds its own runtime-PM reference.
+ * Callers hold pm_lock and exactly one runtime-PM reference on ane->dev,
+ * and must not hold engine_lock.
+ */
+static void ane_recover_deferred(struct ane_device *ane)
+{
+	lockdep_assert_held(&ane->pm_lock);
+
+	mutex_lock(&ane->engine_lock);
+	if (!ane->recover_pending || ane->removed) {
+		mutex_unlock(&ane->engine_lock);
+		return;
+	}
+	ane->recover_pending = false;
+	if (atomic_read(&ane->wedged) && !ane->wedge_final &&
+	    ane_tm_recover(ane) < 0)
+		dev_err_ratelimited(ane->dev,
+				    "deferred recovery after system sleep failed; submissions stay disabled\n");
+	mutex_unlock(&ane->engine_lock);
+}
+
+/*
  * Run one request with the device powered and pm_lock held. The DRM core calls
  * this after it copied the arguments in, and copies them out after it: a fault
  * on user memory can wait for as long as whoever backs it likes (FUSE), and
@@ -1019,6 +1042,8 @@ static int ane_powered(struct drm_device *drm, void *data, struct drm_file *file
 	err = pm_runtime_resume_and_get(ane->dev);
 	if (err < 0)
 		return err;
+	if (atomic_read(&ane->wedged))
+		ane_recover_deferred(ane);
 	err = fn(drm, data, file);
 	pm_runtime_put_autosuspend(ane->dev);
 	return err;
@@ -1087,8 +1112,10 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 		goto out_pm;
 
 	mutex_lock(&ane->engine_lock);
-	if (!ane->removed)
+	if (!ane->removed) {
+		ane->recover_pending = false;
 		err = ane_tm_recover(ane);
+	}
 	mutex_unlock(&ane->engine_lock);
 	pm_runtime_put_autosuspend(dev);
 out_pm:
@@ -1155,8 +1182,11 @@ static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 	 */
 	mutex_lock(&ane->pm_lock);
 	err = pm_runtime_resume_and_get(ane->dev);
-	if (err >= 0)
+	if (err >= 0) {
+		if (atomic_read(&ane->wedged))
+			ane_recover_deferred(ane);
 		pm_runtime_put_autosuspend(ane->dev);
+	}
 
 	mutex_unlock(&ane->pm_lock);
 	if (err < 0) {
@@ -1182,6 +1212,7 @@ static void ane_drm_postclose(struct drm_device *drm, struct drm_file *file)
 		return;
 	}
 
+	ane->recover_pending = false;
 	ane_tm_recover(ane);
 
 	mutex_unlock(&ane->engine_lock);
@@ -1713,8 +1744,12 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 			eng);
 	}
 
-	/* Recovery verifies the power-on ACK before its first engine access. */
-	if (ane->recovering)
+	/*
+	 * Recovery verifies the power-on ACK before its first engine access,
+	 * and a wedged engine waking from system sleep defers its recovery to
+	 * the next open or submit.
+	 */
+	if (ane->recovering || atomic_read(&ane->wedged))
 		return 0;
 
 	ane_tm_enable(ane, first);
@@ -1739,11 +1774,12 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 }
 
 /*
- * A wedged engine (a job hung and recovery failed or gave up) no longer
- * refuses system sleep. Its partitions go off with the sleep, consumer
- * before its DART suppliers, the same power-off a recovery cycle performs.
- * On resume an engine whose recovery may still help gets one more
- * attempt, as from the reset file; a final wedge stays until reboot.
+ * A wedged engine no longer refuses system sleep. Its partitions go off with
+ * the sleep, consumer before its DART suppliers, the same power-off a
+ * recovery cycle performs. Recovery cannot run inside .resume() itself
+ * because the PM core holds its own runtime-PM reference until .complete();
+ * instead, mark recovery pending so the next open or submit runs one clean
+ * recovery cycle outside system sleep. A final wedge stays until reboot.
  */
 static int __maybe_unused ane_system_suspend(struct device *dev)
 {
@@ -1769,23 +1805,27 @@ static int __maybe_unused ane_system_suspend(struct device *dev)
 static int __maybe_unused ane_system_resume(struct device *dev)
 {
 	struct ane_device *ane = dev_get_drvdata(dev);
-	bool wedged = ane->sleep_wedged;
+	bool wedged, deferred = false;
 	int ret;
 
+	mutex_lock(&ane->engine_lock);
+	wedged = ane->sleep_wedged;
+	mutex_unlock(&ane->engine_lock);
+
 	ret = pm_runtime_force_resume(dev);
+
+	mutex_lock(&ane->engine_lock);
 	ane->sleep_wedged = false;
-	if (ret || !wedged)
-		return ret;
-	mutex_lock(&ane->pm_lock);
-	if (pm_runtime_resume_and_get(dev) >= 0) {
-		mutex_lock(&ane->engine_lock);
-		if (!ane->removed && !ane->wedge_final && ane_tm_recover(ane) < 0)
-			dev_err(dev, "recovery after system sleep failed; submissions stay disabled\n");
-		mutex_unlock(&ane->engine_lock);
-		pm_runtime_put_autosuspend(dev);
+	if (!ret && wedged && atomic_read(&ane->wedged) && !ane->wedge_final) {
+		ane->recover_pending = true;
+		deferred = true;
 	}
-	mutex_unlock(&ane->pm_lock);
-	return 0;
+	mutex_unlock(&ane->engine_lock);
+
+	if (deferred)
+		dev_info_ratelimited(dev,
+				     "wedged engine resumed from sleep; recovery deferred to next use\n");
+	return ret;
 }
 
 // clang-format off
@@ -2287,6 +2327,70 @@ static void ane_t8103_required_darts_test(struct kunit *test)
 			0);
 }
 
+/*
+ * System resume must defer recovery out of .resume() (where the PM core holds
+ * a runtime-PM reference) to the next open or powered ioctl (submit).
+ */
+static void ane_system_resume_defers_recovery_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_file *file;
+
+	file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	ane->drm.dev_private = ane;
+	kunit_activate_static_stub(test, ane_tm_recover,
+				   ane_remove_test_recover_stub);
+
+	pm_runtime_enable(&ctx->pdev->dev);
+
+	/* 1. Wedged suspend + resume defers recovery to next open. */
+	atomic_set(&ane->wedged, 1);
+	KUNIT_EXPECT_EQ(test, ane_system_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ane->sleep_wedged);
+	KUNIT_EXPECT_EQ(test, ane_system_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ane->sleep_wedged);
+	KUNIT_EXPECT_TRUE(test, ane->recover_pending);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, ane_drm_open(&ane->drm, file), 0);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->recover_usage_count, 1);
+	KUNIT_EXPECT_FALSE(test, ane->recover_pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ane->wedged), 0);
+	kfree(file->driver_priv);
+	file->driver_priv = NULL;
+
+	/* 2. Existing open fd triggers deferred recovery on next powered ioctl. */
+	ctx->recover_calls = 0;
+	atomic_set(&ane->wedged, 1);
+	KUNIT_EXPECT_EQ(test, ane_system_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, ane_system_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ane->recover_pending);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, ane_powered(&ane->drm, NULL, NULL,
+					  ane_powered_test_fn), 1);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->recover_usage_count, 1);
+	KUNIT_EXPECT_FALSE(test, ane->recover_pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ane->wedged), 0);
+
+	/* 3. A final wedge must not schedule deferred recovery. */
+	ctx->recover_calls = 0;
+	atomic_set(&ane->wedged, 1);
+	ane->wedge_final = true;
+	KUNIT_EXPECT_EQ(test, ane_system_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, ane_system_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ane->recover_pending);
+	KUNIT_EXPECT_EQ(test, ctx->recover_calls, 0U);
+
+	ane->wedge_final = false;
+	atomic_set(&ane->wedged, 0);
+	pm_runtime_disable(&ctx->pdev->dev);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
@@ -2297,6 +2401,7 @@ static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_submit_enqueue_prelatched_fault_test),
 	KUNIT_CASE(ane_retained_host_range_stays_reserved_test),
 	KUNIT_CASE(ane_t8103_required_darts_test),
+	KUNIT_CASE(ane_system_resume_defers_recovery_test),
 	{}
 };
 

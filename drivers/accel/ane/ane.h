@@ -136,9 +136,17 @@ struct ane_device {
 	/*
 	 * Set by system suspend for an engine that was wedged when it began:
 	 * the sleep powers its partitions off as a recovery cycle does, so
-	 * runtime suspend lets it go, and resume tries one recovery.
+	 * runtime suspend lets it go.
 	 */
 	bool sleep_wedged;
+
+	/*
+	 * Set by system resume when a non-final wedged engine wakes from
+	 * sleep. Recovery cannot run inside .resume() because the PM core
+	 * holds its own runtime-PM reference until .complete(); the next
+	 * open or submit runs one recovery outside system sleep.
+	 */
+	bool recover_pending;
 
 	/*
 	 * TM_STATUS sampled right after the first tm_enable at probe: the
