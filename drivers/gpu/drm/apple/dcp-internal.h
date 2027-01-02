@@ -2581,6 +2581,8 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
 struct dcp_swap_v13_3;
+u32 iomfb_test_swap_sdr_brightness_v13(struct apple_dcp *dcp,
+				       struct dcp_swap_v13_3 *swap);
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
 				  bool carries, u32 sdr);

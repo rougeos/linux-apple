@@ -1010,7 +1010,8 @@ static void dcp_dac_fade_step(struct apple_dcp *dcp)
 	level = dcp_bl_ramp_step(&b->ramp, b->level_q16, b->fade_to * DCP_BL_NIT,
 				 ktime_to_us(ktime_get()));
 	dac = calculate_dac(dcp, level);
-	if (level == b->level_q16 || (dac == b->dac && b->ramp.running))
+	if (level == b->level_q16 ||
+	    (dcp->fw_compat != DCP_FIRMWARE_V_13_5 && dac == b->dac && b->ramp.running))
 		return;
 	b->level_q16 = level;
 	b->dac = dac;
@@ -1053,8 +1054,8 @@ static void dcp_dac_fade_work(struct work_struct *work)
 	if (READ_ONCE(b->update) && READ_ONCE(dcp->mode_state.valid)) {
 		if (dcp_backlight_frames_flow(dcp))
 			running = true;
-		else
-			drm_crtc_set_brightness(dcp);
+		else if (drm_crtc_set_brightness(dcp) && READ_ONCE(b->update))
+			running = true;
 	}
 	if (running)
 		queue_delayed_work(system_freezable_wq, &b->fade_work,
@@ -1270,6 +1271,19 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	}
 
+	if (!dcp_backlight_active(dcp) &&
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		struct dcp_brightness *b = &dcp->brightness;
+
+		spin_lock_irqsave(&dcp->backlight.lock, flags);
+		if (!b->level_q16 && !b->off) {
+			b->level_q16 = clamp(READ_ONCE(b->nits), 0, U16_MAX) *
+				       DCP_BL_NIT;
+			b->dac = calculate_dac(dcp, b->level_q16);
+		}
+		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	}
+
 	bl_dev = devm_backlight_device_register(dev, "apple-panel-bl", dev, dcp,
 						dcp_backlight_select_ops(dcp),
 						&props);
@@ -1287,13 +1301,6 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 	/* A hint may have arrived between the property snapshot and registration. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp_backlight_sync_hint(dcp);
-	if (!dcp_backlight_active(dcp) &&
-	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
-		dcp->brightness.level_q16 = clamp(dcp->brightness.nits, 0, U16_MAX) *
-					    DCP_BL_NIT;
-		dcp->brightness.dac = calculate_dac(dcp, dcp->brightness.level_q16);
-	}
-
 	return 0;
 }
 
@@ -1755,11 +1762,51 @@ static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, state->dirty);
 }
 
+static void dcp_backlight_v13_5_fade_step_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	unsigned long flags;
+	u32 before_level;
+	u64 now_us;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	spin_lock_init(&dcp->backlight.lock);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.level_q16 = 1 * DCP_BL_NIT;
+	dcp->brightness.fade_to = 420;
+	now_us = ktime_to_us(ktime_get());
+	dcp_bl_ramp_to(&dcp->brightness.ramp, dcp->brightness.level_q16,
+		       dcp->brightness.fade_to * DCP_BL_NIT,
+		       dcp->brightness.maximum * DCP_BL_NIT,
+		       now_us - DCP_BL_STEP_US);
+	/* Force dac to match the next step so the legacy DAC skip would trigger. */
+	before_level = dcp->brightness.level_q16;
+	{
+		struct dcp_bl_ramp probe = dcp->brightness.ramp;
+		u32 next = dcp_bl_ramp_step(&probe, before_level,
+					    dcp->brightness.fade_to * DCP_BL_NIT,
+					    ktime_to_us(ktime_get()));
+
+		KUNIT_ASSERT_TRUE(test, probe.running);
+		KUNIT_ASSERT_NE(test, next, before_level);
+		dcp->brightness.dac = calculate_dac(dcp, next);
+	}
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp_dac_fade_step(dcp);
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+
+	KUNIT_EXPECT_NE(test, dcp->brightness.level_q16, before_level);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
 	KUNIT_CASE(dcp_backlight_off_before_registration_test),
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
+	KUNIT_CASE(dcp_backlight_v13_5_fade_step_test),
 	{}
 };
 

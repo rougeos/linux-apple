@@ -61,6 +61,27 @@ static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits
 	put_unaligned_le64(dcp_nits_binary64(nits_q16), &swap->bl_nits);
 }
 
+static u32 dcp_swap_apply_sdr_brightness_v13(struct apple_dcp *dcp,
+					     struct DCP_FW_NAME(dcp_swap) *swap)
+{
+	unsigned long flags;
+	bool off;
+	u32 nits_q16;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	off = dcp->brightness.off;
+	nits_q16 = off ? 0 : dcp->brightness.level_q16;
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+
+	if (!off && !nits_q16)
+		nits_q16 = clamp(READ_ONCE(dcp->brightness.nits), 0, U16_MAX) *
+			   DCP_BL_NIT;
+
+	dcp_swap_set_brightness(swap, nits_q16);
+	dcp_backlight_presented(dcp, nits_q16);
+	return nits_q16;
+}
+
 /*
  * Firmware 13.5 has no gated backlight-on message (unlike desktop 26.x's
  * edr_bl_off hold), so restart resumes ramping on the first lit swap.
@@ -115,6 +136,12 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+u32 iomfb_test_swap_sdr_brightness_v13(struct apple_dcp *dcp,
+				       struct dcp_swap_v13_3 *swap)
+{
+	return dcp_swap_apply_sdr_brightness_v13(dcp, swap);
+}
+
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
 				  bool carries, u32 sdr)
@@ -5998,17 +6025,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			dcp_backlight_presented(dcp, nits_q16);
 		}
 #elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
-		/*
-		 * calculate_dac() produces bits 55..24 of the IEEE-754 binary64
-		 * nit value with exponent byte 0x40 in bits 63..56 (the same
-		 * binary64 field written by dcp_swap_set_brightness()).
-		 * Keep the exact pre-EDR wire bytes when brightness.off is set.
-		 */
-		req->swap.bl_flags[0] = 1;
-		put_unaligned_le64(((u64)(dcp->brightness.off ? 0 : 0x40) << 56) |
-				   ((u64)dcp->brightness.dac << 24),
-				   &req->swap.bl_nits);
-		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
+		dcp_swap_apply_sdr_brightness_v13(dcp, &req->swap);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;

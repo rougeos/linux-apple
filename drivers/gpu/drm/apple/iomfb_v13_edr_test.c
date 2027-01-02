@@ -725,7 +725,82 @@ static void v13_edr_prepare_carries_and_exit_test(struct kunit *test)
 			dcp_binary64_ratio(1000, 1000));
 }
 
+static void v13_sdr_swap_brightness_test(struct kunit *test)
+{
+	static const struct {
+		u32 bl;
+		u64 expected_f64;
+	} cases[] = {
+		{ 0,   0x0000000000000000ULL },
+		{ 1,   0x3ff0000000000000ULL },
+		{ 235, 0x406d600000000000ULL },
+		{ 373, 0x4077500000000000ULL },
+		{ 394, 0x4078a00000000000ULL },
+		{ 420, 0x407a400000000000ULL },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_swap_v13_3 *swap = kunit_kzalloc(test, sizeof(*swap), GFP_KERNEL);
+	const u64 max_f64 = dcp_binary64_ratio(420, 1);
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, swap);
+	spin_lock_init(&dcp->backlight.lock);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 420;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		u64 encoded;
+		u32 nits_q16;
+
+		memset(swap, 0, sizeof(*swap));
+		dcp->brightness.off = (cases[i].bl == 0);
+		dcp->brightness.level_q16 = cases[i].bl * DCP_BL_NIT;
+		dcp->brightness.nits = cases[i].bl;
+
+		nits_q16 = iomfb_test_swap_sdr_brightness_v13(dcp, swap);
+		encoded = get_unaligned_le64(&swap->bl_nits);
+		KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 1U);
+		KUNIT_EXPECT_EQ(test, nits_q16, cases[i].bl * DCP_BL_NIT);
+		KUNIT_EXPECT_EQ(test, encoded, cases[i].expected_f64);
+		/* IEEE-754 non-negative doubles order identically as u64: no overshoot above max. */
+		KUNIT_EXPECT_LE(test, encoded, max_f64);
+		KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&dcp->brightness.presented, -1),
+				(int)cases[i].bl);
+	}
+
+	/* off=true must encode 0ULL regardless of cached level_q16 or nits. */
+	memset(swap, 0, sizeof(*swap));
+	dcp->brightness.off = true;
+	dcp->brightness.level_q16 = 394 * DCP_BL_NIT;
+	dcp->brightness.nits = 394;
+	KUNIT_EXPECT_EQ(test, iomfb_test_swap_sdr_brightness_v13(dcp, swap), 0U);
+	KUNIT_EXPECT_EQ(test, swap->bl_flags[0], 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->bl_nits), 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&dcp->brightness.presented, -1), 0);
+
+	/* Pre-registration swap (level_q16=0, off=false) falls back to brightness.nits. */
+	memset(swap, 0, sizeof(*swap));
+	dcp->brightness.off = false;
+	dcp->brightness.level_q16 = 0;
+	dcp->brightness.nits = 235;
+	KUNIT_EXPECT_EQ(test, iomfb_test_swap_sdr_brightness_v13(dcp, swap),
+			235U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->bl_nits),
+			0x406d600000000000ULL);
+	KUNIT_EXPECT_EQ(test, dcp_bl_presented_actual(&dcp->brightness.presented, -1), 235);
+
+	/* Negative brightness.nits in fallback clamps to 0. */
+	memset(swap, 0, sizeof(*swap));
+	dcp->brightness.off = false;
+	dcp->brightness.level_q16 = 0;
+	dcp->brightness.nits = -10;
+	KUNIT_EXPECT_EQ(test, iomfb_test_swap_sdr_brightness_v13(dcp, swap), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(&swap->bl_nits), 0ULL);
+}
+
 static struct kunit_case v13_edr_cases[] = {
+	KUNIT_CASE(v13_sdr_swap_brightness_test),
 	KUNIT_CASE(v13_color_chain_roundtrip_test),
 	KUNIT_CASE(v13_color_chain_transient_get_retry_test),
 	KUNIT_CASE(v13_color_chain_partial_set_retry_and_restore_test),
