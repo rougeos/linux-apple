@@ -620,15 +620,14 @@ fn encode_change_secret_13(user_handle: i32, old: &[u8], new: &[u8]) -> Result<c
     Ok(body)
 }
 
-/// The 13.5 reply: version 1, then the generation out-value (0).
+/// The 13.5 reply: version 1, then the 4-byte generation out-value.
 fn decode_change_secret_reply_13(body: &[u8]) -> bool {
-    body.len() == 8
-        && body[..4] == CHANGE_VARIANT_13.to_le_bytes()
-        && body[4..].iter().all(|b| *b == 0)
+    body.len() == 8 && body[..4] == CHANGE_VARIANT_13.to_le_bytes()
 }
 
+/// Variant 5 reply: version 3, then the 8-byte generation trailer.
 fn decode_change_secret_reply(body: &[u8]) -> bool {
-    body == [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    body.len() == 12 && body[..4] == CHANGE_VARIANT.to_le_bytes()
 }
 
 /// Encodes `OP_SKS_CHANGE_SECRET` (`0x07`) for `key_store` (Variant 5 v3 or
@@ -3373,8 +3372,11 @@ mod tests {
         assert_eq!(&body.as_slice()[..44], &golden[..44]);
         assert_eq!(body.as_slice().len(), 48);
         assert!(decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(decode_change_secret_reply_13(&[1, 0, 0, 0, 5, 0, 0, 0]));
+        assert!(decode_change_secret_reply_13(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]));
         assert!(!decode_change_secret_reply_13(&[3, 0, 0, 0, 0, 0, 0, 0]));
-        assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0, 5, 0, 0, 0]));
+        assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0]));
+        assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -3572,6 +3574,19 @@ mod tests {
         );
         assert!(decode_change_secret_reply(&[
             3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(decode_change_secret_reply(&[
+            3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(decode_change_secret_reply(&[
+            3, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0
+        ]));
+        assert!(!decode_change_secret_reply(&[
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(!decode_change_secret_reply(&[3, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!decode_change_secret_reply(&[
+            3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ]));
     }
 

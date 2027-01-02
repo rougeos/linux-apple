@@ -95,11 +95,9 @@ const FEATURES: u32 = FEATURE_CANCEL
 /// `UNSEAL_PASSWORD` are available (per-user key bags: the variant-5 key
 /// store only).
 pub(crate) const FEATURE_PASSWORD: u32 = 4;
-/// `INFO.features`: a user bag's failed-password count persists across
-/// restart/reload in the host-state store when persistence is enabled and
-/// permitted (`!keystore_only`, `xart_guard == 0`, writable xART & host
-/// store). When `xart_guard=1` or `keystore_only=1`, accounting stays
-/// read-only/in-memory-only and this bit stays clear.
+/// `INFO.features`: a user bag's failed-password count is hardware/xART
+/// persisted across restart/reload. Not advertised from host-filesystem
+/// `store.rs` accounting alone.
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
 /// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
 /// are accepted, as `key_device` gates them.
@@ -2852,10 +2850,9 @@ impl SepData {
         match read_request(cmd, arg)? {
             // Password keys live in per-user bags (see `userbag`).
             KeyRequest::Info => {
-                let mut info = info_for_policy(
-                    self.profile.per_user_keybags(),
-                    self.persistent_attempts_enabled(),
-                );
+                // Leave FEATURE_PERSISTENT_ATTEMPTS clear until hardware/xART-persisted
+                // attempt counting is wired; host-filesystem store.rs alone is not root-proof.
+                let mut info = info_for_policy(self.profile.per_user_keybags(), false);
                 if crate::key_device::contexts_supported(self) {
                     info.features |= FEATURE_CONTEXTS;
                 }
