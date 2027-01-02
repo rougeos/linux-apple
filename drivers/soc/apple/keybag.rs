@@ -110,6 +110,16 @@ pub(crate) struct StoredKeyBag {
 }
 
 impl StoredKeyBag {
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    pub(crate) fn for_test() -> Self {
+        StoredKeyBag {
+            wrapped: KVec::new(),
+            uuid: [0u8; UUID_LEN],
+            secret: crate::Secret(KVec::new()),
+            provenance: UuidProvenance::AsGenerated,
+        }
+    }
+
     pub(crate) fn wrapped(&self) -> &[u8] {
         &self.wrapped
     }

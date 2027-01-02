@@ -78,12 +78,15 @@ pub(crate) const FEATURE_ATTEST: u32 = 0x40;
 /// `INFO.features`: `SYSKEY_PUB` (`oskgp`) and `SYSKEY_CERT` (`oskc2`) are
 /// available (read-only committed/factory system-key queries).
 pub(crate) const FEATURE_SYSKEY_INFO: u32 = 0x80;
+/// `INFO.features`: `SEP_KEY_REINIT` (re-provision identity keybag & machine ref-key) is available.
+pub(crate) const FEATURE_REINIT: u32 = 0x2000_0000;
 /// `INFO.features`: `SEP_KEY_DERIVE` (in-enclave P-256 ECDH `ock`) is available.
 pub(crate) const FEATURE_DERIVE: u32 = 0x4000_0000;
 /// `INFO.features`: `SEP_KEY_CLEAR` (identity keybag secret & ref-key rotation) is available.
 pub(crate) const FEATURE_CLEAR: u32 = 0x8000_0000;
 const FEATURES: u32 = FEATURE_CANCEL
     | FEATURE_SEAL
+    | FEATURE_REINIT
     | FEATURE_DERIVE
     | FEATURE_CLEAR
     | FEATURE_ATTEST
@@ -390,6 +393,14 @@ pub(crate) struct Clear {
     pub(crate) reserved: [u32; 2],
 }
 
+/// `SEP_KEY_REINIT`: re-provisions a fresh identity keybag and machine ref-key
+/// after stale on-disk state has been moved aside by userspace.
+#[repr(C)]
+pub(crate) struct Reinit {
+    pub(crate) flags: u32,
+    pub(crate) reserved: [u32; 3],
+}
+
 /// Test only (module parameter `key_selftest`, root): sign with a
 /// biometric key under a deliberately unsuitable context.
 #[repr(C)]
@@ -524,6 +535,7 @@ static_assert!(core::mem::size_of::<SyskeyPub>() == 24 + SYSKEY_PUB_MAX);
 static_assert!(core::mem::size_of::<SyskeyCert>() == 32 + ATTEST_SALT_MAX + SYSKEY_CERT_MAX);
 static_assert!(core::mem::size_of::<Derive>() == 2156);
 static_assert!(core::mem::size_of::<Clear>() == 16);
+static_assert!(core::mem::size_of::<Reinit>() == 16);
 
 // SAFETY: `repr(C)` with no padding (the asserts above), so each value is a
 // faithful byte image and every bit pattern is a valid value.
@@ -579,6 +591,10 @@ unsafe impl kernel::transmute::FromBytes for Derive {}
 unsafe impl kernel::transmute::AsBytes for Clear {}
 // SAFETY: as above.
 unsafe impl kernel::transmute::FromBytes for Clear {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for Reinit {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for Reinit {}
 
 pub(crate) const IOC_INFO: u32 = _IOR::<Info>(MAGIC, 0x20);
 pub(crate) const IOC_CREATE: u32 = _IOWR::<Create>(MAGIC, 0x21);
@@ -596,6 +612,7 @@ pub(crate) const IOC_SYSKEY_PUB: u32 = _IOWR::<SyskeyPub>(MAGIC, 0x2c);
 pub(crate) const IOC_SYSKEY_CERT: u32 = _IOWR::<SyskeyCert>(MAGIC, 0x2d);
 pub(crate) const IOC_DERIVE: u32 = _IOWR::<Derive>(MAGIC, 0x70);
 pub(crate) const IOC_CLEAR: u32 = _IOWR::<Clear>(MAGIC, 0x71);
+pub(crate) const IOC_REINIT: u32 = _IOWR::<Reinit>(MAGIC, 0x72);
 
 // Compile-time check that no two ioctl numbers or feature bits collide.
 const _: () = {
@@ -616,6 +633,7 @@ const _: () = {
         IOC_SYSKEY_CERT,
         IOC_DERIVE,
         IOC_CLEAR,
+        IOC_REINIT,
     ];
     let mut i = 0;
     while i < ALL_IOCS.len() {
@@ -635,6 +653,7 @@ const _: () = {
         FEATURE_CONTEXTS,
         FEATURE_ATTEST,
         FEATURE_SYSKEY_INFO,
+        FEATURE_REINIT,
         FEATURE_DERIVE,
         FEATURE_CLEAR,
     ];
@@ -730,6 +749,7 @@ pub(crate) enum KeyRequest {
     SyskeyCert(KBox<SyskeyCert>),
     Derive(KBox<Derive>),
     Clear(KBox<Clear>),
+    Reinit(KBox<Reinit>),
 }
 
 /// The enclave record in a request's handle, refused unless it is a ref-key
@@ -910,6 +930,14 @@ pub(crate) fn check_clear(req: &Clear) -> Result<(bool, bool)> {
     ))
 }
 
+/// Validates a `SEP_KEY_REINIT` request: all flags and reserved words must be zero.
+pub(crate) fn check_reinit(req: &Reinit) -> Result<()> {
+    if req.flags != 0 || req.reserved != [0; 3] {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// Copies in and checks the request `cmd` at `arg`. This is the whole of
 /// what `/dev/sep-key` does with user memory before it acts.
 pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
@@ -984,6 +1012,11 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
             let req = read_user_boxed::<Clear>(user)?;
             check_clear(&req)?;
             KeyRequest::Clear(req)
+        }
+        IOC_REINIT => {
+            let req = read_user_boxed::<Reinit>(user)?;
+            check_reinit(&req)?;
+            KeyRequest::Reinit(req)
         }
         _ => return Err(ENOTTY),
     })
@@ -1657,7 +1690,7 @@ mod tests {
         assert_eq!(i.version, 4);
         assert_eq!(info_for(true).features, i.features | FEATURE_PASSWORD);
         assert_eq!(info_for(true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
-        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_DERIVE | FEATURE_CLEAR | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
+        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_REINIT | FEATURE_DERIVE | FEATURE_CLEAR | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
         assert_eq!(IOC_CANCEL, 0xb125);
         assert_eq!(IOC_SEAL >> 16 & 0x3fff, 2384);
         assert_eq!(IOC_UNSEAL & 0xff, 0x27);
@@ -2991,6 +3024,12 @@ impl SepData {
                 req.generation = self.refkey_clear_machine(rotate_keybag, rotate_refkey)?;
                 write_user(user, &*req)
             }
+            KeyRequest::Reinit(req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                check_reinit(&req)?;
+                self.refkey_reinit_machine()?;
+                write_user(user, &*req)
+            }
         }
     }
 }
@@ -3718,9 +3757,24 @@ mod fuzz_tests {
         c.reserved = [1, 0];
         assert_eq!(check_clear(&c), Err(EINVAL));
 
-        // INFO advertises FEATURE_DERIVE and FEATURE_CLEAR.
+        // INFO advertises FEATURE_REINIT, FEATURE_DERIVE and FEATURE_CLEAR.
         let info = info();
+        assert_ne!(info.features & FEATURE_REINIT, 0);
         assert_ne!(info.features & FEATURE_DERIVE, 0);
         assert_ne!(info.features & FEATURE_CLEAR, 0);
+
+        // Valid and invalid SEP_KEY_REINIT requests.
+        let mut r = zeroed::<Reinit>();
+        assert_eq!(check_reinit(&r), Ok(()));
+        r.flags = 1;
+        assert_eq!(check_reinit(&r), Err(EINVAL));
+        r.flags = 0;
+        for idx in 0..3 {
+            r.reserved = [0; 3];
+            r.reserved[idx] = 1;
+            assert_eq!(check_reinit(&r), Err(EINVAL));
+        }
+        assert_eq!(IOC_REINIT & 0xff, 0x72);
+        assert_eq!((IOC_REINIT >> 16) & 0x3fff, 16);
     }
 }

@@ -771,6 +771,20 @@ impl SepData {
     }
 
     pub(crate) fn sks_provision_identity_keybag(&self) -> bool {
+        self.sks_provision_identity_keybag_inner(None)
+    }
+
+    pub(crate) fn sks_provision_identity_keybag_for_reinit(
+        &self,
+        reinit_window: &mut crate::xart_guard::KeybagReinitWindow,
+    ) -> bool {
+        self.sks_provision_identity_keybag_inner(Some(reinit_window))
+    }
+
+    fn sks_provision_identity_keybag_inner(
+        &self,
+        mut reinit_window: Option<&mut crate::xart_guard::KeybagReinitWindow>,
+    ) -> bool {
         let identity = keybag::Slot::Identity;
         let proof = match keybag::read(identity) {
             Ok(keybag::State::Present(_)) => return true,
@@ -817,7 +831,12 @@ impl SepData {
 
         // Hold the setup window across CREATE_KEYBAG and COPY_KEYBAG, and arm
         // first activation only once the new identity keybag is persisted.
-        let mut setup_window = crate::xart_guard::KeybagSetupWindow::open();
+        // During SEP_KEY_REINIT the caller holds a bounded KeybagReinitWindow.
+        let mut setup_window = if reinit_window.is_none() {
+            crate::xart_guard::KeybagSetupWindow::open()
+        } else {
+            None
+        };
         let first = &self.profile.keybag_create;
         let created = crate::identity_create::create(proof, first, |form| {
             self.sks_send_identity_create(form, &secret, &uuid, &mut intent)
@@ -857,6 +876,9 @@ impl SepData {
         };
         if let Some(window) = setup_window.as_mut() {
             window.enter_copy_phase();
+        }
+        if let Some(window) = reinit_window.as_deref_mut() {
+            window.enter_setup_phase();
         }
         // A bag the enclave keeps is named by the UUID it was created with, so
         // none is read back: saving the identity is just the copy below, then
@@ -912,15 +934,12 @@ impl SepData {
         self.sks_exchange_patient(r.name, r.msg, &r.img, 0, true, true)
     }
 
-    pub(crate) fn sks_designate_user_keybag(
+    pub(crate) fn sks_designate_user_keybag_result(
         &self,
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
-    ) {
-        let Some(user) = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID) else {
-            return;
-        };
-
+    ) -> Result<()> {
+        let user = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
         let designation = crate::sks::Designation::new(handle, user);
 
         let Some(out) = self.sks_send(self.sks_req_designate(&designation, secret)) else {
@@ -928,23 +947,39 @@ impl SepData {
                 self.dev,
                 "sks: DESIGNATE_KEYBAG did not complete; enrolment will refuse\n"
             );
-            return;
+            return Err(EIO);
         };
+        if out.reply.status != 0 {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: DESIGNATE_KEYBAG refused by enclave (status {})\n",
+                out.reply.status
+            );
+            return Err(EKEYREJECTED);
+        }
         let Some(body) = self.sks_report_response(crate::sks::SKS_DESIGNATE_NAME, &out) else {
-            return;
+            return Err(EIO);
         };
 
         if body.len() != crate::sks::SKS_DESIGNATE_REPLY_LEN {
-            return;
+            return Err(EIO);
         }
         let variant = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         if variant != self.sks_designate_variant() {
-            return;
+            return Err(EIO);
         }
 
         self.keybag_designated.store(true, Relaxed);
-
         self.sks_remember_enrolment_material(designation.user().special_handle(), secret);
+        Ok(())
+    }
+
+    pub(crate) fn sks_designate_user_keybag(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+    ) {
+        let _ = self.sks_designate_user_keybag_result(handle, secret);
     }
 
     pub(crate) fn sks_remember_enrolment_material(&self, special: crate::sks::SpecialHandle, secret: &[u8]) {
@@ -1082,10 +1117,10 @@ impl SepData {
         Some(Healthy(()))
     }
 
-    pub(crate) fn sks_recover(
+    pub(crate) fn sks_recover_result(
         &self,
         stored: &keybag::StoredKeyBag,
-    ) -> Option<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN])> {
+    ) -> Result<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN])> {
         // Opening a 13.5 identity addresses an enclave-resident identity bag by
         // its generated UUID. Older J313 records instead store the bag's
         // read-back UUID and a wrapped bag, which must be loaded as a blob.
@@ -1104,10 +1139,12 @@ impl SepData {
                     "sks: could not build LOAD_KEYBAG request: {:?}\n",
                     e
                 );
-                return None;
+                return Err(EIO);
             }
         };
-        let out = self.sks_exchange(request.name, request.msg, &request.img)?;
+        let Some(out) = self.sks_exchange(request.name, request.msg, &request.img) else {
+            return Err(EIO);
+        };
 
         dev_dbg!(
             self.dev,
@@ -1117,59 +1154,59 @@ impl SepData {
             out.response.len()
         );
 
-        let body = match self.sks_report_response(crate::sks::SKS_LOAD_NAME, &out) {
-            Some(body) => body,
-            None => {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "sks: LOAD_KEYBAG reply image was empty or malformed\n"
-                );
-                return None;
-            }
-        };
-
         if out.reply.status != 0 {
             dev_warn_ratelimited!(
                 self.dev,
                 "sks: LOAD_KEYBAG mailbox status {}; no handle\n",
                 out.reply.status
             );
-            return None;
+            return Err(EKEYREJECTED);
         }
-        if body.len() != SKS_LOAD_REPLY_LEN {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sks: LOAD_KEYBAG returned {} bytes, expected {}\n",
-                body.len(),
-                SKS_LOAD_REPLY_LEN
-            );
-            return None;
-        }
-        let status = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        let handle = i32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-        if status != 0 || handle < 0 {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sks: LOAD_KEYBAG operation status {}, handle {}\n",
-                status,
-                handle
-            );
-            return None;
-        }
-        let handle = crate::sks::KeyBagHandle::from_load_reply(handle);
+
+        let body = self.sks_report_response(crate::sks::SKS_LOAD_NAME, &out);
+        let handle = match classify_load_keybag_reply(out.reply.status, body) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if body.is_none() {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: LOAD_KEYBAG reply image was empty or malformed\n"
+                    );
+                } else if let Some(b) = body {
+                    if b.len() != SKS_LOAD_REPLY_LEN {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "sks: LOAD_KEYBAG returned {} bytes, expected {}\n",
+                            b.len(),
+                            SKS_LOAD_REPLY_LEN
+                        );
+                    } else {
+                        let status = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        let raw_handle = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "sks: LOAD_KEYBAG operation status {}, handle {}\n",
+                            status,
+                            raw_handle
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         if uuid_load {
-            return Some((handle, *stored.uuid()));
+            return Ok((handle, *stored.uuid()));
         }
 
         let Some(uuid) = self.sks_read_uuid(handle) else {
             dev_warn_ratelimited!(self.dev, "sks: loaded keybag has no readable UUID\n");
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-            return None;
+            return Err(EIO);
         };
 
         if uuid == *stored.uuid() {
-            Some((handle, uuid))
+            Ok((handle, uuid))
         } else {
             dev_err_ratelimited!(
                 self.dev,
@@ -1178,8 +1215,15 @@ impl SepData {
                 Hex(&uuid)
             );
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-            None
+            Err(EKEYREJECTED)
         }
+    }
+
+    pub(crate) fn sks_recover(
+        &self,
+        stored: &keybag::StoredKeyBag,
+    ) -> Option<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN])> {
+        self.sks_recover_result(stored).ok()
     }
 
     pub(crate) fn resnapshot_identity_keybag(&self) -> bool {
@@ -1697,6 +1741,27 @@ pub(crate) fn decode_sks(msg: &Message) -> SksReply {
     }
 }
 
+fn classify_load_keybag_reply(
+    mailbox_status: i8,
+    body: Option<&[u8]>,
+) -> Result<KeyBagHandle> {
+    if mailbox_status != 0 {
+        return Err(EKEYREJECTED);
+    }
+    let Some(body) = body else {
+        return Err(EIO);
+    };
+    if body.len() != SKS_LOAD_REPLY_LEN {
+        return Err(EIO);
+    }
+    let status = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    let handle = i32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+    if status != 0 || handle < 0 {
+        return Err(EKEYREJECTED);
+    }
+    Ok(KeyBagHandle::from_load_reply(handle))
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_sks)]
 mod tests {
@@ -1844,5 +1909,41 @@ mod tests {
         assert_eq!(h.wedged.load(Acquire), 0);
         assert_eq!(*h.ool.lock(), [0u8; 16]);
         Ok(())
+    }
+
+    #[test]
+    fn load_keybag_reply_distinguishes_enclave_refusal_from_transport_io() {
+        // Non-zero mailbox status -> EKEYREJECTED even without body.
+        assert_eq!(classify_load_keybag_reply(-1, None).err(), Some(EKEYREJECTED));
+        assert_eq!(classify_load_keybag_reply(5, Some(&[0; 8])).err(), Some(EKEYREJECTED));
+
+        // Zero mailbox status with empty or short body -> EIO.
+        assert_eq!(classify_load_keybag_reply(0, None).err(), Some(EIO));
+        assert_eq!(classify_load_keybag_reply(0, Some(&[0; 4])).err(), Some(EIO));
+        assert_eq!(classify_load_keybag_reply(0, Some(&[0; 12])).err(), Some(EIO));
+
+        // Zero mailbox status with non-zero op_status or negative handle -> EKEYREJECTED.
+        let mut bad_status = [0u8; 8];
+        bad_status[..4].copy_from_slice(&(-5i32).to_le_bytes());
+        bad_status[4..8].copy_from_slice(&3i32.to_le_bytes());
+        assert_eq!(
+            classify_load_keybag_reply(0, Some(&bad_status)).err(),
+            Some(EKEYREJECTED)
+        );
+
+        let mut neg_handle = [0u8; 8];
+        neg_handle[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(
+            classify_load_keybag_reply(0, Some(&neg_handle)).err(),
+            Some(EKEYREJECTED)
+        );
+
+        // Zero mailbox status, zero op_status, non-negative handle -> Ok(handle).
+        let mut ok_body = [0u8; 8];
+        ok_body[4..8].copy_from_slice(&7i32.to_le_bytes());
+        assert_eq!(
+            classify_load_keybag_reply(0, Some(&ok_body)).unwrap().value(),
+            7
+        );
     }
 }

@@ -310,7 +310,39 @@ fn record_identity_unlock(body: &[u8]) -> bool {
     record_identity_unlock_with(body, crate::diag::clear_trusted_refusal)
 }
 
+fn is_corrupt_keybag_error(err: Error) -> bool {
+    err == EINVAL || err == EEXIST || err == EBADMSG || err == ENOTSYNC
+}
+
+fn classify_corrupt_state(sks_healthy: bool) -> Error {
+    if sks_healthy {
+        EKEYREJECTED
+    } else {
+        EIO
+    }
+}
+
+fn reinit_require_absent(read_result: Result<keybag::State>) -> Result<()> {
+    match read_result {
+        Ok(keybag::State::Absent(_)) => Ok(()),
+        Ok(keybag::State::Present(_)) => Err(EEXIST),
+        Err(e) if is_corrupt_keybag_error(e) => Err(EEXIST),
+        Err(e) => Err(e),
+    }
+}
+
 impl SepData {
+    fn read_identity_keybag(&self) -> Result<keybag::StoredKeyBag> {
+        match keybag::read(keybag::Slot::Identity) {
+            Ok(keybag::State::Present(stored)) => Ok(stored),
+            Ok(keybag::State::Absent(_)) => Err(ENODEV),
+            Err(e) if is_corrupt_keybag_error(e) => Err(classify_corrupt_state(
+                self.sks_health_check(c"corrupt identity keybag").is_some(),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Keep only decoded bytes across switch-root, never an open initrd file.
     fn with_identity_keybag<T>(
         &self,
@@ -319,17 +351,13 @@ impl SepData {
         let mut cache = self.identity_keybag.lock();
         if self.keystore_only.load(Relaxed) {
             if cache.is_none() {
-                let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
-                    return Err(ENODEV);
-                };
+                let stored = self.read_identity_keybag()?;
                 *cache = Some(stored);
             }
             return f(cache.as_ref().ok_or(ENODEV)?);
         }
         drop(cache);
-        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
-            return Err(ENODEV);
-        };
+        let stored = self.read_identity_keybag()?;
         f(&stored)
     }
 
@@ -356,31 +384,32 @@ impl SepData {
         &self,
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
-    ) -> bool {
+    ) -> Result<()> {
         if !self.keybag_designated.load(Relaxed) {
-            self.sks_designate_user_keybag(handle, secret);
+            if let Err(e) = self.sks_designate_user_keybag_result(handle, secret) {
+                dev_warn_ratelimited!(self.dev, "sks: ref-key identity designation failed ({:?})\n", e);
+                return Err(e);
+            }
         }
         if !self.keybag_designated.load(Relaxed) {
             dev_warn_ratelimited!(self.dev, "sks: ref-key identity designation failed\n");
-            return false;
+            return Err(EIO);
         }
         self.sks_unlock_designated_identity(secret)
     }
 
-    fn sks_unlock_designated_identity(&self, secret: &[u8]) -> bool {
-        let Some(user) = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID) else {
-            return false;
-        };
-        let Some(healthy) = self.sks_health_check(c"ref-key identity unlock") else {
-            return false;
-        };
+    fn sks_unlock_designated_identity(&self, secret: &[u8]) -> Result<()> {
+        let user = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
+        let healthy = self
+            .sks_health_check(c"ref-key identity unlock")
+            .ok_or(EIO)?;
         let Some(out) = self.sks_send(self.sks_req_unlock_special(
             user.special_handle(),
             secret,
             healthy,
         )) else {
             dev_warn_ratelimited!(self.dev, "sks: ref-key identity unlock got no reply\n");
-            return false;
+            return Err(EIO);
         };
         dev_dbg!(
             self.dev,
@@ -396,20 +425,26 @@ impl SepData {
             // An answer, not a lost reply: the enclave decided on this bag.
             // diag/trusted lets readers stop on it instead of asking again.
             crate::diag::trusted(crate::diag::Trusted::Refused(out.reply.status));
-            return false;
+            return Err(EKEYREJECTED);
         }
-        let Some(body) = self.sks_report_response(c"DEVICE_STATE_TRANSITION", &out) else {
-            return false;
-        };
-        record_identity_unlock(body)
+        let body = self
+            .sks_report_response(c"DEVICE_STATE_TRANSITION", &out)
+            .ok_or(EIO)?;
+        if body.len() != 20 {
+            return Err(EIO);
+        }
+        if !record_identity_unlock(body) {
+            return Err(EKEYREJECTED);
+        }
+        Ok(())
     }
 
-    fn sks_create_refkey(
+    fn sks_create_refkey_result(
         &self,
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
         acl: Option<&[u8]>,
-    ) -> Option<KVec<u8>> {
+    ) -> Result<KVec<u8>> {
         // J313 accepted protection class 9 and the 13.5 EC key type (4) for
         // creation, same-boot unseal, and post-reboot unseal; Variant 5 uses
         // class 9 and key type 5.
@@ -421,21 +456,13 @@ impl SepData {
         // missing machine ref-key, use the boot's one policy window instead.
         // Drop both before creating the ref-key so a newly created key belongs
         // strictly to the current boot policy.
-        let prepared = {
+        let prepared: Result<()> = {
             let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
             if self.profile.key_store == profile::KeyStore::Variant5 {
                 // On variant 5 the ref-key is bound to the unlocked identity bag.
                 crate::xart_guard::policy_window(|| {
-                    if let Some(healthy) = self.sks_health_check(c"ref-key create") {
-                        let _ = self.sks_send(self.sks_req_change_lock_state(
-                            handle,
-                            LockState::Unlocked,
-                            secret,
-                            healthy,
-                        ));
-                    }
-                });
-                true
+                    self.sks_unlock_variant5_result(handle, secret, c"ref-key create")
+                })
             } else {
                 crate::xart_guard::policy_window(|| {
                     self.sks_prepare_identity_refkey(handle, secret)
@@ -444,11 +471,11 @@ impl SepData {
         };
         // A ref-key created this boot belongs to the current boot policy.
         crate::xart_guard::close_policy_window();
-        if !prepared {
-            return None;
-        }
+        crate::xart_guard::close_reinit_window();
+        prepared?;
 
         self.sks_create_refkey_at(handle.value(), protection_class, key_type, acl)
+            .ok_or(EIO)
     }
 
     /// The ref-key create itself, with `handle` as the outer key-bag handle:
@@ -533,71 +560,102 @@ impl SepData {
     /// Loads an existing persisted machine ref-key read-only without ever
     /// provisioning new material. Returns `Err(ENOENT)` only when no file
     /// exists at the active path, and `Err(EKEYREJECTED)` if the on-disk blob
-    /// fails the post-clear epoch pin check.
+    /// fails the post-clear epoch pin check or is corrupt/malformed while SKS
+    /// is healthy.
     pub(crate) fn load_cached_machine_refkey(&self) -> Result<()> {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
         let f = shim::StoreFile::open_readonly(Self::machine_refkey_path())?;
-        let sz = f.size().unwrap_or(0);
-        if (1..=8192).contains(&sz) {
-            let mut blob: KVec<u8> = KVec::new();
-            if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
-                && f.read_exact(0, &mut blob).is_ok()
-            {
-                let admitted = image::sha256(&blob)
-                    .and_then(|hash| self.machine_secret_epoch.lock().admit_refkey_hash(&hash));
-                if admitted.is_err() {
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "sks: machine ref-key rejected by post-clear epoch pin; refusing replayed blob\n"
-                    );
-                    return Err(EKEYREJECTED);
-                }
-                if self.cache_machine_refkey(blob) {
-                    return Ok(());
-                }
-            }
+        let sz = f.size().map_err(|_| EIO)?;
+        if !(1..=8192).contains(&sz) {
+            return Err(classify_corrupt_state(
+                self.sks_health_check(c"corrupt machine ref-key").is_some(),
+            ));
         }
-        Err(EIO)
+        let mut blob: KVec<u8> = KVec::new();
+        blob.resize(sz as usize, 0u8, GFP_KERNEL)?;
+        f.read_exact(0, &mut blob).map_err(|_| EIO)?;
+        let hash = image::sha256(&blob)?;
+        if self.machine_secret_epoch.lock().admit_refkey_hash(&hash).is_err() {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: machine ref-key rejected by post-clear epoch pin; refusing replayed blob\n"
+            );
+            return Err(EKEYREJECTED);
+        }
+        if self.cache_machine_refkey(blob) {
+            return Ok(());
+        }
+        Err(classify_corrupt_state(
+            self.sks_health_check(c"corrupt machine ref-key").is_some(),
+        ))
     }
 
-    pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
+    pub(crate) fn sks_machine_refkey(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.sks_machine_refkey_inner(handle, secret, false)
+    }
+
+    fn sks_machine_refkey_inner(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+        force_mint: bool,
+    ) -> Result<()> {
         let path = Self::machine_refkey_path();
-        match self.load_cached_machine_refkey() {
-            Ok(()) => return,
-            Err(ENOENT) => {}
-            Err(EKEYREJECTED) => return,
-            Err(error) => {
-                dev_err_ratelimited!(
-                    self.dev,
-                    "sks: cannot read existing machine ref-key: {:?}; refusing replacement\n",
-                    error
-                );
-                return;
+        if !force_mint {
+            match self.load_cached_machine_refkey() {
+                Ok(()) => return Ok(()),
+                Err(ENOENT) => {}
+                Err(EKEYREJECTED) => return Err(EKEYREJECTED),
+                Err(error) => {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sks: cannot read existing machine ref-key: {:?}; refusing replacement\n",
+                        error
+                    );
+                    return Err(error);
+                }
             }
         }
 
         if self.keystore_only.load(Relaxed) {
             // A missing initrd copy is never permission to replace an identity.
-            return;
+            return Err(EROFS);
         }
-        let Some(blob) = self.sks_create_refkey(handle, secret, None) else {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sks: could not create the machine ref-key; trusted-key sealing is unavailable this boot.\n"
-            );
-            return;
+        let blob = match self.sks_create_refkey_result(handle, secret, None) {
+            Ok(blob) => blob,
+            Err(e) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: could not create the machine ref-key ({:?}); trusted-key sealing is unavailable this boot.\n",
+                    e
+                );
+                return Err(e);
+            }
         };
-        let Ok(f) = shim::StoreFile::open(path) else {
+        let f = if force_mint {
+            shim::StoreFile::open_trunc(path)
+        } else {
+            shim::StoreFile::open(path)
+        };
+        let Ok(f) = f else {
             dev_err_ratelimited!(self.dev, "sks: could not persist machine ref-key\n");
-            return;
+            return Err(EIO);
         };
         if f.write_all(0, &blob).is_err() || f.sync().is_err() {
             dev_err_ratelimited!(self.dev, "sks: machine ref-key persistence failed\n");
-            return;
+            return Err(EIO);
         }
-        let _ = self.cache_machine_refkey(blob);
+        let _ = f.sync_parent();
+        if !self.cache_machine_refkey(blob) {
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     fn cache_machine_refkey(&self, blob: KVec<u8>) -> bool {
@@ -625,10 +683,10 @@ impl SepData {
         // them is using.
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let (handle, _uuid) = self.sks_recover(stored).ok_or(EIO)?;
-            self.sks_machine_refkey(handle, stored.secret());
+            let (handle, _uuid) = self.sks_recover_result(stored)?;
+            let res = self.sks_machine_refkey(handle, stored.secret());
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-            Ok(())
+            res
         })?;
         if self.machine_refkey.lock().is_some() {
             Ok(())
@@ -683,20 +741,12 @@ impl SepData {
         // See `ensure_machine_refkey`.
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let (handle, _uuid) = self.sks_recover(stored).ok_or(EIO)?;
+            let (handle, _uuid) = self.sks_recover_result(stored)?;
             // The first unlock under a changed boot policy rewrites one session
             // record; see crate::xart_guard.
-            let unlock = || {
+            let unlock = || -> Result<()> {
                 if self.profile.key_store == profile::KeyStore::Variant5 {
-                    if let Some(healthy) = self.sks_health_check(c"trusted-key unseal") {
-                        let _ = self.sks_send(self.sks_req_change_lock_state(
-                            handle,
-                            LockState::Unlocked,
-                            stored.secret(),
-                            healthy,
-                        ));
-                    }
-                    true
+                    self.sks_unlock_variant5_result(handle, stored.secret(), c"trusted-key unseal")
                 } else {
                     self.sks_prepare_identity_refkey(handle, stored.secret())
                 }
@@ -707,9 +757,9 @@ impl SepData {
             } else {
                 crate::xart_guard::policy_window(unlock)
             };
-            if !unlocked {
+            if let Err(e) = unlocked {
                 let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-                return Err(EIO);
+                return Err(e);
             }
             let recovered = self.sks_refkey_unseal(handle, &blob, sealed);
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
@@ -783,10 +833,8 @@ impl SepData {
         };
         // See `ensure_machine_refkey`.
         let _bag = self.key_bag_lock.lock();
-        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
-            return Err(ENODEV);
-        };
-        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+        let stored = self.read_identity_keybag()?;
+        let (handle, _uuid) = self.sks_recover_result(&stored)?;
         crate::xart_guard::policy_window(|| {
             if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
                 let _ = self.sks_send(self.sks_req_change_lock_state(
@@ -812,32 +860,21 @@ impl SepData {
     ) -> Result<T> {
         self.wait_for_trusted_ready()?;
         let _bag = self.key_bag_lock.lock();
-        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
-            return Err(ENODEV);
-        };
-        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+        let stored = self.read_identity_keybag()?;
+        let (handle, _uuid) = self.sks_recover_result(&stored)?;
         let unlocked = {
             let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
-            crate::xart_guard::policy_window(|| {
+            crate::xart_guard::policy_window(|| -> Result<()> {
                 if self.profile.key_store == profile::KeyStore::Variant5 {
-                    if let Some(healthy) = self.sks_health_check(c"sep-key unlock") {
-                        let _ = self.sks_send(self.sks_req_change_lock_state(
-                            handle,
-                            LockState::Unlocked,
-                            stored.secret(),
-                            healthy,
-                        ));
-                    }
-                    true
+                    self.sks_unlock_variant5_result(handle, stored.secret(), c"sep-key unlock")
                 } else {
                     self.sks_prepare_identity_refkey(handle, stored.secret())
                 }
             })
         };
-        let result = if unlocked {
-            op(handle, stored.secret())
-        } else {
-            Err(EIO)
+        let result = match unlocked {
+            Ok(()) => op(handle, stored.secret()),
+            Err(e) => Err(e),
         };
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
         result
@@ -852,7 +889,7 @@ impl SepData {
         acl: Option<&[u8]>,
     ) -> Result<(KVec<u8>, [u8; refkey_seal::POINT_LEN])> {
         let blob = self.with_identity_bag(|handle, secret| {
-            self.sks_create_refkey(handle, secret, acl).ok_or(EIO)
+            self.sks_create_refkey_result(handle, secret, acl)
         })?;
         let mut point = [0u8; refkey_seal::POINT_LEN];
         point.copy_from_slice(Self::refkey_pub(&blob).ok_or(EIO)?);
@@ -988,15 +1025,15 @@ impl SepData {
         Ok(owned)
     }
 
-    fn sks_unlock_variant5(
+    fn sks_unlock_variant5_result(
         &self,
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
         why: &CStr,
-    ) -> bool {
+    ) -> Result<()> {
         let Some(healthy) = self.sks_health_check(why) else {
             dev_warn_ratelimited!(self.dev, "sks: {}: health check failed\n", why);
-            return false;
+            return Err(EIO);
         };
         let Some(out) = self.sks_send(self.sks_req_change_lock_state(
             handle,
@@ -1005,7 +1042,7 @@ impl SepData {
             healthy,
         )) else {
             dev_warn_ratelimited!(self.dev, "sks: {}: unlock got no reply\n", why);
-            return false;
+            return Err(EIO);
         };
         if !crate::attest::variant5_unlock_ok(out.reply.status) {
             dev_warn_ratelimited!(
@@ -1015,9 +1052,9 @@ impl SepData {
                 out.reply.status,
                 out.response.len()
             );
-            return false;
+            return Err(EKEYREJECTED);
         }
-        true
+        Ok(())
     }
 
     /// Attestation borrows a previously provisioned machine key without
@@ -1034,16 +1071,20 @@ impl SepData {
         self.wait_for_trusted_ready()?;
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let Some((handle, _)) = self.sks_recover(stored) else {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "sks: machine attest could not recover identity keybag\n"
-                );
-                return Err(EIO);
+            let (handle, _) = match self.sks_recover_result(stored) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: machine attest could not recover identity keybag ({:?})\n",
+                        e
+                    );
+                    return Err(e);
+                }
             };
             let unlock = || match self.profile.key_store {
                 profile::KeyStore::Variant5 => {
-                    self.sks_unlock_variant5(handle, stored.secret(), c"attest unlock")
+                    self.sks_unlock_variant5_result(handle, stored.secret(), c"attest unlock")
                 }
                 profile::KeyStore::Sepos13 { .. } => {
                     self.sks_prepare_identity_refkey(handle, stored.secret())
@@ -1055,12 +1096,11 @@ impl SepData {
             } else {
                 crate::xart_guard::policy_window(unlock)
             };
-            let result = if unlocked {
-                self.sks_readonly_blob_op(
+            let result = match unlocked {
+                Ok(()) => self.sks_readonly_blob_op(
                     handle, "machine attest", ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED, &der,
-                )
-            } else {
-                Err(EIO)
+                ),
+                Err(e) => Err(e),
             };
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
             result
@@ -1270,10 +1310,8 @@ impl SepData {
         self.wait_for_trusted_ready()?;
 
         let _bag = self.key_bag_lock.lock();
-        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
-            return Err(ENODEV);
-        };
-        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+        let stored = self.read_identity_keybag()?;
+        let (handle, _uuid) = self.sks_recover_result(&stored)?;
 
         let result: Result<Option<[u8; image::SHA256_LEN]>> = (|| {
             let user = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
@@ -1283,32 +1321,22 @@ impl SepData {
             // and sks_create_refkey_at run against an authenticated session.
             // Continue a pending first-activation setup window or open the
             // boot's policy window if clear is the first operation this boot.
-            let prepared = {
+            let prepared: Result<()> = {
                 let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
                 if self.profile.key_store == profile::KeyStore::Variant5 {
                     crate::xart_guard::policy_window(|| {
                         if !self.keybag_designated.load(Relaxed) {
-                            self.sks_designate_user_keybag(handle, stored.secret());
+                            self.sks_designate_user_keybag_result(handle, stored.secret())?;
                         }
-                        if let Some(healthy) = self.sks_health_check(c"sep-key clear") {
-                            let _ = self.sks_send(self.sks_req_change_lock_state(
-                                handle,
-                                LockState::Unlocked,
-                                stored.secret(),
-                                healthy,
-                            ));
-                        }
-                    });
-                    true
+                        self.sks_unlock_variant5_result(handle, stored.secret(), c"sep-key clear")
+                    })
                 } else {
                     crate::xart_guard::policy_window(|| {
                         self.sks_prepare_identity_refkey(handle, stored.secret())
                     })
                 }
             };
-            if !prepared {
-                return Err(EIO);
-            }
+            prepared?;
 
             if rotate_keybag {
                 let _clear_window = crate::xart_guard::KeybagClearWindow::open(10_000);
@@ -1409,6 +1437,67 @@ impl SepData {
             u8::from(rotate_refkey)
         );
         Ok(gen)
+    }
+
+    /// Re-initializes the machine identity keybag and ref-key after stale or
+    /// rejected on-disk state has been moved aside by userspace.
+    ///
+    /// Refuses with `EEXIST` if `aurora-sep-keybag.bin` is still present on
+    /// disk so an active identity keybag is never overwritten or orphaned.
+    pub(crate) fn refkey_reinit_machine(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
+        if self.keystore_only.load(Relaxed) || !self.xart_writable() {
+            return Err(EROFS);
+        }
+        self.wait_for_trusted_ready()?;
+        if self.sks_health_check(c"sep-key reinit").is_none() {
+            return Err(EIO);
+        }
+
+        let _bag = self.key_bag_lock.lock();
+        reinit_require_absent(keybag::read(keybag::Slot::Identity))?;
+
+        // Reset all stale in-memory state before provisioning fresh material.
+        *self.machine_refkey.lock() = None;
+        *self.identity_keybag.lock() = None;
+        self.keybag_designated.store(false, Relaxed);
+        *self.enrol_material.lock() = None;
+        *self.host_store.lock() = None;
+        let new_host_store = crate::store::Store::open().ok();
+        *self.host_store.lock() = new_host_store;
+        *self.machine_secret_epoch.lock() = MachineSecretEpoch::new();
+        *self.bio_index.lock() = crate::bio::IdentityIndex::new();
+        *self.persistent_attempts.lock() = crate::userbag::PersistentAttempts::new();
+        crate::diag::trusted(crate::diag::Trusted::Unknown);
+
+        // Use a dedicated bounded KeybagReinitWindow so xart_guard=1 admits
+        // the fresh identity keybag's kind-4 setup writes even if a prior
+        // SEP_KEY_DERIVE probe already consumed WINDOW_STARTED.
+        let mut reinit_window = crate::xart_guard::KeybagReinitWindow::open(20_000);
+        if !self.sks_provision_identity_keybag_for_reinit(&mut reinit_window) {
+            crate::diag::keybag(crate::diag::Keybag::Failed);
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: machine reinit failed to provision fresh identity keybag\n"
+            );
+            return Err(EIO);
+        }
+        crate::diag::keybag(crate::diag::Keybag::Present);
+
+        let stored = self.read_identity_keybag()?;
+        let (handle, _uuid) = self.sks_recover_result(&stored)?;
+        let mint = self.sks_machine_refkey_inner(handle, stored.secret(), true);
+        drop(reinit_window);
+        let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+        mint?;
+
+        dev_info_ratelimited!(
+            self.dev,
+            "sks: machine identity keybag and ref-key re-initialized\n"
+        );
+        Ok(())
     }
 
     /// `/dev/sep-key` unseal of `sealed` (from `refkey_seal::ecies_seal` to
@@ -1799,5 +1888,29 @@ mod tests {
             corrupt: true,
         };
         assert_eq!(corrupt.admit_refkey_hash(&new_hash), Err(EKEYREJECTED));
+    }
+
+    #[test]
+    fn reinit_requires_absent_keybag_and_corrupt_state_classification() {
+        // Present keybag must be refused with EEXIST so it is never overwritten.
+        assert_eq!(
+            reinit_require_absent(Ok(keybag::State::Present(keybag::StoredKeyBag::for_test()))),
+            Err(EEXIST)
+        );
+        // Corrupt or unfinished keybag still on disk must also be moved aside first (EEXIST).
+        assert_eq!(reinit_require_absent(Err(EINVAL)), Err(EEXIST));
+        assert_eq!(reinit_require_absent(Err(EEXIST)), Err(EEXIST));
+        assert_eq!(reinit_require_absent(Err(ENOTSYNC)), Err(EEXIST));
+        // Unrelated I/O errors propagate as-is.
+        assert_eq!(reinit_require_absent(Err(EIO)), Err(EIO));
+        // Absent keybag allows reinit to proceed.
+        assert_eq!(
+            reinit_require_absent(Ok(keybag::State::Absent(keybag::NoStoredKeyBag::for_test()))),
+            Ok(())
+        );
+
+        // Corrupt on-disk state classifies as EKEYREJECTED when SKS is healthy, else EIO.
+        assert_eq!(classify_corrupt_state(true), EKEYREJECTED);
+        assert_eq!(classify_corrupt_state(false), EIO);
     }
 }

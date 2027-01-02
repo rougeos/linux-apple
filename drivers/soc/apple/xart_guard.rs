@@ -102,6 +102,8 @@ pub(crate) enum Rewrite {
     KeybagSetup = 4,
     /// Rotating Linux's identity keybag secret (`SEP_KEY_CLEAR` / `OP_SKS_CHANGE_SECRET`).
     KeybagClear = 5,
+    /// Re-provisioning Linux's identity keybag (`SEP_KEY_REINIT`).
+    KeybagReinit = 6,
 }
 
 impl Rewrite {
@@ -112,6 +114,7 @@ impl Rewrite {
             3 => Some(Rewrite::BootPolicy),
             4 => Some(Rewrite::KeybagSetup),
             5 => Some(Rewrite::KeybagClear),
+            6 => Some(Rewrite::KeybagReinit),
             _ => None,
         }
     }
@@ -124,6 +127,7 @@ impl Rewrite {
             Rewrite::BootPolicy => "for a boot-policy request from root",
             Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
             Rewrite::KeybagClear => "while rotating Linux's identity keybag secret",
+            Rewrite::KeybagReinit => "while re-initializing Linux's identity keybag",
         }
     }
 }
@@ -298,6 +302,86 @@ impl KeybagClearWindow {
 impl Drop for KeybagClearWindow {
     fn drop(&mut self) {
         KEYBAG_CLEAR_UNTIL.store(0, Relaxed);
+    }
+}
+
+/// Phase of a bounded [`KeybagReinitWindow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReinitPhase {
+    /// `CREATE_KEYBAG` phase: at most one pre-Linux kind-4 record (and repeats
+    /// of that same key) may be rewritten, with its previous value saved first.
+    Create = 1,
+    /// `COPY_KEYBAG` / initial designate-unlock phase: only pre-Linux kind-4
+    /// records already read this boot or rewritten during `Create` may be
+    /// rewritten.
+    Setup = 2,
+}
+
+impl ReinitPhase {
+    fn from_raw(raw: u32) -> Option<ReinitPhase> {
+        match raw {
+            1 => Some(ReinitPhase::Create),
+            2 => Some(ReinitPhase::Setup),
+            _ => None,
+        }
+    }
+}
+
+/// Until when (boot time, ns) a `SEP_KEY_REINIT` window is open; 0 when closed.
+static KEYBAG_REINIT_UNTIL: Atomic<u64> = Atomic::new(0);
+/// Current phase of the active `SEP_KEY_REINIT` window (0 when closed).
+static KEYBAG_REINIT_PHASE: Atomic<u32> = Atomic::new(0);
+
+/// Maximum pre-Linux kind-4 rewrites allowed across `SEP_KEY_REINIT` in one
+/// boot: matches [`MAX_KEYBAG_SETUP_REWRITES`], saving each previous value in
+/// [`PREVIOUS_PATH`].
+pub(crate) const MAX_KEYBAG_REINIT_REWRITES: u32 = MAX_KEYBAG_SETUP_REWRITES;
+
+fn keybag_reinit_open() -> Option<ReinitPhase> {
+    if crate::shim::boottime_ns() >= KEYBAG_REINIT_UNTIL.load(Relaxed) {
+        return None;
+    }
+    ReinitPhase::from_raw(KEYBAG_REINIT_PHASE.load(Relaxed))
+}
+
+/// Closes any active [`KeybagReinitWindow`] immediately (for example before
+/// minting the new machine ref-key so it belongs strictly to the current boot
+/// policy).
+pub(crate) fn close_reinit_window() {
+    KEYBAG_REINIT_PHASE.store(0, Relaxed);
+    KEYBAG_REINIT_UNTIL.store(0, Relaxed);
+}
+
+/// Guarded window covering root-only `SEP_KEY_REINIT` (`refkey_reinit_machine()`):
+/// permits re-provisioning Linux's identity keybag under `key_bag_lock` even
+/// after `WINDOW_STARTED` is already `true` (e.g. after a `SEP_KEY_DERIVE`
+/// pre-check consumed the boot's one policy window). Never permits deleting any
+/// record, rewriting non-kind-4 records, or rewriting arbitrary unread macOS
+/// slots; bounded by [`MAX_KEYBAG_REINIT_REWRITES`] and its deadline, and
+/// closes unconditionally on drop.
+pub(crate) struct KeybagReinitWindow(());
+
+impl KeybagReinitWindow {
+    /// Opens the window in the `CREATE_KEYBAG` phase for at most `ms`.
+    /// The caller holds `key_bag_lock`.
+    pub(crate) fn open(ms: u32) -> KeybagReinitWindow {
+        let until = crate::shim::boottime_ns().saturating_add(u64::from(ms) * 1_000_000);
+        KEYBAG_REINIT_PHASE.store(ReinitPhase::Create as u32, Relaxed);
+        KEYBAG_REINIT_UNTIL.store(until, Relaxed);
+        KeybagReinitWindow(())
+    }
+
+    /// Advances the reinit window past `CREATE_KEYBAG` to `COPY_KEYBAG` and
+    /// initial designate/unlock, where only pre-Linux kind-4 records read this
+    /// boot or rewritten during `CREATE_KEYBAG` may be rewritten.
+    pub(crate) fn enter_setup_phase(&mut self) {
+        KEYBAG_REINIT_PHASE.store(ReinitPhase::Setup as u32, Relaxed);
+    }
+}
+
+impl Drop for KeybagReinitWindow {
+    fn drop(&mut self) {
+        close_reinit_window();
     }
 }
 
@@ -673,6 +757,12 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     keybag_clear: fn() -> bool,
     /// Rewrites `SEP_KEY_CLEAR` windows let through so far.
     keybag_clear_rewrites: u32,
+    /// Active `SEP_KEY_REINIT` window phase; tests set their own.
+    keybag_reinit: fn() -> Option<ReinitPhase>,
+    /// Pre-Linux kind-4 record rewritten during `ReinitPhase::Create`.
+    reinit_rewritten: Option<Key>,
+    /// Rewrites `SEP_KEY_REINIT` windows let through so far.
+    keybag_reinit_rewrites: u32,
 }
 
 impl Guard {
@@ -715,6 +805,9 @@ impl<F: ListFile> Guard<F> {
             boot_policy_rewrites: 0,
             keybag_clear: keybag_clear_open,
             keybag_clear_rewrites: 0,
+            keybag_reinit: keybag_reinit_open,
+            reinit_rewritten: None,
+            keybag_reinit_rewrites: 0,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -923,6 +1016,28 @@ impl<F: ListFile> Guard<F> {
             self.keybag_clear_rewrites += 1;
             return Some(Rewrite::KeybagClear);
         }
+        if let Some(phase) = (self.keybag_reinit)() {
+            if self.keybag_reinit_rewrites >= MAX_KEYBAG_REINIT_REWRITES {
+                return None;
+            }
+            let allowed = match phase {
+                ReinitPhase::Create => match self.reinit_rewritten {
+                    None => {
+                        self.reinit_rewritten = Some(*key);
+                        true
+                    }
+                    Some(prev) => prev == *key,
+                },
+                ReinitPhase::Setup => {
+                    self.was_read(key) || self.reinit_rewritten == Some(*key)
+                }
+            };
+            if !allowed {
+                return None;
+            }
+            self.keybag_reinit_rewrites += 1;
+            return Some(Rewrite::KeybagReinit);
+        }
         let why = (self.window)()?;
         match why {
             Rewrite::PolicyChange => {
@@ -958,7 +1073,7 @@ impl<F: ListFile> Guard<F> {
                 self.setup_rewrites += 1;
                 Some(Rewrite::KeybagSetup)
             }
-            Rewrite::BootPolicy | Rewrite::KeybagClear => None,
+            Rewrite::BootPolicy | Rewrite::KeybagClear | Rewrite::KeybagReinit => None,
         }
     }
 
@@ -2045,6 +2160,76 @@ mod tests {
         assert_eq!(guard.check(&read_locker, true), Err(EPERM));
         // Nothing adopted as Linux-owned.
         assert!(listed(&bytes).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn keybag_reinit_window_works_after_window_started_protects_macos_and_closes_on_drop() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (create_slot, other_unread, read_slot) = (session(30), session(31), session(32));
+        let kind3 = Key::new(3, [9; 16]);
+        let mut guard = Guard::with_file(
+            1,
+            keys(&[create_slot, other_unread, read_slot, kind3])?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_read(&read_slot);
+
+        // Simulate a prior SEP_KEY_DERIVE pre-check that already consumed this
+        // boot's one policy window (WINDOW_STARTED == true, window_used == true).
+        WINDOW_STARTED.store(true, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        guard.window_used = true;
+        assert!(KeybagSetupWindow::open().is_none());
+        assert_eq!(guard.check(&create_slot, true), Err(EPERM));
+
+        // Open KeybagReinitWindow even while WINDOW_STARTED == true.
+        {
+            let mut rw = KeybagReinitWindow::open(10_000);
+            assert_eq!(keybag_reinit_open(), Some(ReinitPhase::Create));
+
+            // Non-kind-4 macOS records and deletes are strictly refused.
+            assert_eq!(guard.check(&kind3, true), Err(EPERM));
+            assert_eq!(guard.check(&create_slot, false), Err(EPERM));
+            assert_eq!(guard.check(&read_slot, false), Err(EPERM));
+
+            // Create phase allows rewriting at most one pre-Linux kind-4 slot
+            // (and repeat rewrites of that same slot), refusing any second
+            // distinct unread pre-Linux slot.
+            assert_eq!(guard.check(&create_slot, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagReinit));
+            assert_eq!(guard.check(&create_slot, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagReinit));
+            assert_eq!(guard.check(&other_unread, true), Err(EPERM));
+
+            // Setup phase allows read pre-Linux kind-4 slots and create_slot,
+            // while still refusing unread slots, non-kind-4 slots, and deletes.
+            rw.enter_setup_phase();
+            assert_eq!(keybag_reinit_open(), Some(ReinitPhase::Setup));
+            assert_eq!(guard.check(&other_unread, true), Err(EPERM));
+            assert_eq!(guard.check(&kind3, true), Err(EPERM));
+            assert_eq!(guard.check(&read_slot, false), Err(EPERM));
+            assert_eq!(guard.check(&read_slot, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagReinit));
+            assert_eq!(guard.check(&create_slot, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagReinit));
+
+            // Remaining budget up to MAX_KEYBAG_REINIT_REWRITES, then capped.
+            while guard.keybag_reinit_rewrites < MAX_KEYBAG_REINIT_REWRITES {
+                assert_eq!(guard.check(&read_slot, true), Ok(()));
+                assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagReinit));
+            }
+            assert_eq!(guard.check(&read_slot, true), Err(EPERM));
+        }
+
+        // Dropping KeybagReinitWindow closes it unconditionally.
+        assert_eq!(keybag_reinit_open(), None);
+        guard.keybag_reinit_rewrites = 0;
+        assert_eq!(guard.check(&read_slot, true), Err(EPERM));
+        assert!(listed(&bytes).is_empty());
+
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
         Ok(())
     }
 }

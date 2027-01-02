@@ -324,6 +324,8 @@ pub(crate) fn xart_guard_refused() {
 /// `SEP_DIAG_TRUSTED_*` in `shim.h` spells it.
 #[derive(Clone, Copy)]
 pub(crate) enum Trusted {
+    /// No trusted-key result recorded yet (or reset during re-initialization).
+    Unknown,
     /// A trusted-key unseal, on its own or as a seal's round trip, worked.
     Ready,
     /// The enclave answered the identity key-bag unlock that every seal and
@@ -334,6 +336,7 @@ pub(crate) enum Trusted {
 impl Trusted {
     fn raw(self) -> (c_int, c_int) {
         match self {
+            Trusted::Unknown => (0, 0),
             Trusted::Ready => (1, 0),
             Trusted::Refused(status) => (2, c_int::from(status)),
         }

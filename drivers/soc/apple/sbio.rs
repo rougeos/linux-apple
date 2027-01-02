@@ -3496,6 +3496,16 @@ impl SepData {
                 "bringup: identity-keybag provisioning failed; no retry this boot\n"
             );
             diag::keybag(diag::Keybag::Failed);
+            // Still publish /dev/sep-key while SKS is up so userspace can
+            // observe EKEYREJECTED on stale state and invoke SEP_KEY_REINIT.
+            if let Err(e) = self.register_key() {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "bringup: could not publish /dev/{} after identity-keybag failure: {:?}\n",
+                    crate::key::DEVICE_NAME,
+                    e
+                );
+            }
             return;
         }
         // Either one was already persisted or one has just been.
@@ -3646,7 +3656,7 @@ impl SepData {
         crate::xart_guard::policy_window(|| {
             self.sks_designate_user_keybag(handle, stored.secret())
         });
-        self.sks_machine_refkey(handle, stored.secret());
+        let _ = self.sks_machine_refkey(handle, stored.secret());
         let prepared = self.cold_match_continue(handle, uuid, stored.uuid_provenance());
         self.ensure_restored_after(prepared);
         if self.attach_bringup() {

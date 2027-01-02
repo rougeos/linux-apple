@@ -360,6 +360,7 @@ struct sep_bio_rearm {
 #define SEP_KEY_FEATURE_PASSWORD 0x4
 #define SEP_KEY_FEATURE_PERSISTENT_ATTEMPTS 0x8
 #define SEP_KEY_FEATURE_CONTEXTS 0x20 /* authorization contexts, below */
+#define SEP_KEY_FEATURE_REINIT   0x20000000U /* SEP_KEY_REINIT (re-provision identity keybag & machine ref-key) */
 #define SEP_KEY_FEATURE_DERIVE   0x40000000U /* SEP_KEY_DERIVE (in-enclave P-256 ECDH ock) */
 #define SEP_KEY_FEATURE_CLEAR    0x80000000U /* SEP_KEY_CLEAR (identity keybag secret & refkey rotation) */
 #define SEP_KEY_PASSWORD_MAX 256
@@ -494,8 +495,14 @@ struct sep_key_clear {
 	__u32 reserved[2]; /* in: 0 */
 };
 
+struct sep_key_reinit {
+	__u32 flags;       /* in: 0 */
+	__u32 reserved[3]; /* in: 0 */
+};
+
 #define SEP_KEY_DERIVE _IOWR(SEP_BIO_IOC_MAGIC, 0x70, struct sep_key_derive)
 #define SEP_KEY_CLEAR  _IOWR(SEP_BIO_IOC_MAGIC, 0x71, struct sep_key_clear)
+#define SEP_KEY_REINIT _IOWR(SEP_BIO_IOC_MAGIC, 0x72, struct sep_key_reinit)
 
 /*
  * Authorization contexts (SEP_KEY_FEATURE_CONTEXTS, offered on every key
