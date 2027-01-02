@@ -58,6 +58,8 @@ struct sep_bio_info {
 /* SEP_BIO_VERIFY_START takes SEP_BIO_VERIFY_ACCOUNT (only where per-user
  * key bags are supported). */
 #define SEP_BIO_INFO_VERIFY_ACCOUNT   2u
+/* SEP_BIO_VERIFY_START takes SEP_BIO_VERIFY_REQUIRE_LIFT. */
+#define SEP_BIO_INFO_VERIFY_REQUIRE_LIFT 4u
 
 struct sep_bio_list {
 	__u32 count;
@@ -131,7 +133,14 @@ struct sep_bio_enrol_poll {
  * password (its unlock) clears its state and no other; SEP_BIO_LOCKOUT_STATE
  * and SEP_BIO_REARM report and clear only the configured user's.
  */
-#define SEP_BIO_VERIFY_ACCOUNT 1u
+#define SEP_BIO_VERIFY_ACCOUNT      1u
+/*
+ * flags SEP_BIO_VERIFY_REQUIRE_LIFT: require the sensor to report no finger
+ * present before arming the verify capture. If a finger is already resting on
+ * the sensor, emit SEP_BIO_GUIDANCE_LIFT until it is lifted, and fail closed
+ * with a timeout status rather than matching a resting finger.
+ */
+#define SEP_BIO_VERIFY_REQUIRE_LIFT 2u
 
 struct sep_bio_verify_start {
 	__u32 flags;

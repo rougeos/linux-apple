@@ -485,10 +485,11 @@ static void sep_bio_session_rules(struct kunit *test)
 	bio = sep_kunit_bio_new();
 	KUNIT_ASSERT_NOT_NULL(test, bio);
 	/*
-	 * VERIFY_START: no flag but VERIFY_ACCOUNT, and an account only with
-	 * it. (This session offers VERIFY_ACCOUNT.)
+	 * VERIFY_START: no flag outside VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT,
+	 * and an account only with VERIFY_ACCOUNT. (This session offers
+	 * VERIFY_ACCOUNT.)
 	 */
-	req[0] = 2;
+	req[0] = 4;
 	put(test, &m, 1, req, 40);
 	KUNIT_EXPECT_EQ(test, sep_kunit_bio_ioctl(bio, SB_VERIFY_START, m.base + 1), -EINVAL);
 	memset(req, 0, sizeof(req));

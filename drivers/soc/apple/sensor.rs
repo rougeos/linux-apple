@@ -194,7 +194,7 @@ const CMD_GET_NONCE: [u8; CMD_LEN] = [0x80, 0x35, 0x00, 0x07, 0x00, 0x00, 0x00];
 const READ_CMD_LEN: usize = 11;
 const CMD_READ_PREFIX: [u8; CMD_LEN] = [0x80, 0x13, 0x00, 0x0b, 0x00, 0x00, 0x00];
 
-const STATUS_XFER_LEN: usize = 23;
+pub(crate) const STATUS_XFER_LEN: usize = 23;
 const STATUS_AT: usize = 7;
 pub(crate) const STATUS_LEN: usize = 16;
 static_assert!(STATUS_AT + STATUS_LEN == STATUS_XFER_LEN);
@@ -1279,7 +1279,7 @@ pub(crate) fn status() -> Result<Status> {
 
 impl Status {
     /// Decodes the 23 bytes a GET_STATUS transfer reads back.
-    fn parse(rx: &[u8; STATUS_XFER_LEN]) -> Status {
+    pub(crate) fn parse(rx: &[u8; STATUS_XFER_LEN]) -> Status {
         let mut raw = [0u8; STATUS_LEN];
         raw.copy_from_slice(&rx[STATUS_AT..STATUS_AT + STATUS_LEN]);
 

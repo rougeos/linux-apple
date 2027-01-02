@@ -168,8 +168,12 @@ struct VerifyStart {
 
 /// `VerifyStart.flags`: `account_uid` is the Unix account to match for.
 const VERIFY_ACCOUNT: u32 = 1;
+/// `VerifyStart.flags`: require the sensor to report finger-off before capture.
+const VERIFY_REQUIRE_LIFT: u32 = 2;
 /// `Info.reserved[0]`: this kernel takes `VERIFY_ACCOUNT`.
 const INFO_VERIFY_ACCOUNT: u32 = 2;
+/// `Info.reserved[0]`: this kernel takes `VERIFY_REQUIRE_LIFT`.
+const INFO_VERIFY_REQUIRE_LIFT: u32 = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -565,6 +569,8 @@ enum Op {
         nonce: [u8; NONCE_LEN],
         /// The Unix account to match for (`VERIFY_ACCOUNT`), if named.
         account: Option<u32>,
+        /// Whether the sensor must report finger-off before capture (`VERIFY_REQUIRE_LIFT`).
+        require_lift: bool,
         terminal: Option<VerifyOutcome>,
         guidance: Guidance,
     },
@@ -717,8 +723,8 @@ pub(crate) fn ioctl(ctx: &mut Context<'_>, cmd: u32, arg: usize) -> Result<Handl
     }
 }
 
-fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    let info = Info {
+fn build_info(ctx: &Context<'_>) -> Info {
+    Info {
         version: IFACE_VERSION,
         sensor_present: u32::from(ctx.sensor_present),
         enrolled: ctx.index.total() as u32,
@@ -729,11 +735,16 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
         // kernels and unavailable SEP contexts leave this flag clear.
         reserved: [
             u32::from(ctx.live_identity_count.is_some())
-                | if ctx.verify_account { INFO_VERIFY_ACCOUNT } else { 0 },
+                | if ctx.verify_account { INFO_VERIFY_ACCOUNT } else { 0 }
+                | INFO_VERIFY_REQUIRE_LIFT,
             ctx.live_identity_count.unwrap_or(0) as u32,
             0,
         ],
-    };
+    }
+}
+
+fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+    let info = build_info(ctx);
     UserSlice::new(user, core::mem::size_of::<Info>())
         .writer()
         .write(&info)?;
@@ -955,6 +966,14 @@ pub(crate) fn verify_account(session: &Session) -> Option<u32> {
     }
 }
 
+/// Whether the running verify requires finger-off before capture (`VERIFY_REQUIRE_LIFT`).
+pub(crate) fn verify_require_lift(session: &Session) -> bool {
+    match session.op {
+        Op::Verify { require_lift, terminal: None, .. } => require_lift,
+        _ => false,
+    }
+}
+
 /// The account of the enrolment the worker runs, if it runs one.
 pub(crate) fn enrol_account(session: &Session) -> Option<u32> {
     match session.op {
@@ -1151,12 +1170,20 @@ fn verify_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 fn verify_start_request(ctx: &mut Context<'_>, request: &VerifyStart) -> Result<Handled> {
     // VERIFY_ACCOUNT names the Unix account in `account_uid`: the match runs
     // in that user's own domain when their key bag is loaded.
-    let account = match request.flags {
-        0 if request.account_uid == 0 => None,
-        VERIFY_ACCOUNT if ctx.verify_account && request.account_uid != u32::MAX => {
-            Some(request.account_uid)
+    // VERIFY_REQUIRE_LIFT requires the sensor to report finger-off before capture.
+    if request.flags & !(VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT) != 0 {
+        return Err(EINVAL);
+    }
+    let require_lift = request.flags & VERIFY_REQUIRE_LIFT != 0;
+    let account = if request.flags & VERIFY_ACCOUNT != 0 {
+        if !ctx.verify_account || request.account_uid == u32::MAX {
+            return Err(EINVAL);
         }
-        _ => return Err(EINVAL),
+        Some(request.account_uid)
+    } else if request.account_uid == 0 {
+        None
+    } else {
+        return Err(EINVAL);
     };
     require_sensor(ctx.sensor_present)?;
 
@@ -1171,6 +1198,7 @@ fn verify_start_request(ctx: &mut Context<'_>, request: &VerifyStart) -> Result<
         ctx.session.op = Op::Verify {
             nonce: request.nonce,
             account: None,
+            require_lift,
             terminal: Some(VerifyOutcome::NoMatch),
             guidance: Guidance::None,
         };
@@ -1190,6 +1218,7 @@ fn verify_start_request(ctx: &mut Context<'_>, request: &VerifyStart) -> Result<
     ctx.session.op = Op::Verify {
         nonce: request.nonce,
         account,
+        require_lift,
         terminal: None,
         guidance: Guidance::Place,
     };
@@ -1651,6 +1680,85 @@ mod verify_start_tests {
         worker_stopped(ctx.session, epoch);
         assert!(idle_for_mutation(ctx.session));
         assert!(delete_all(&mut ctx).is_ok());
+    }
+
+    #[test]
+    fn verify_require_lift_flags_and_info_bit() {
+        let mut session = Session::new();
+        let mut index = IdentityIndex::new();
+        assert!(index.insert(Identity { uuid: [0x11; UUID_LEN], label: [0; LABEL_LEN] }).is_ok());
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        let info = build_info(&ctx);
+        assert_ne!(info.reserved[0] & INFO_VERIFY_REQUIRE_LIFT, 0);
+        assert_ne!(info.reserved[0] & INFO_VERIFY_ACCOUNT, 0);
+
+        // Standalone VERIFY_REQUIRE_LIFT with account_uid == 0 is accepted.
+        let req_lift = VerifyStart {
+            flags: VERIFY_REQUIRE_LIFT,
+            account_uid: 0,
+            nonce: [1; NONCE_LEN],
+        };
+        assert!(verify_start_request(&mut ctx, &req_lift).is_ok());
+        assert!(verify_require_lift(ctx.session));
+        assert_eq!(verify_account(ctx.session), None);
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(abort_capture(ctx.session));
+        worker_stopped(ctx.session, epoch);
+
+        // VERIFY_REQUIRE_LIFT OR'd with VERIFY_ACCOUNT is accepted.
+        let req_both = VerifyStart {
+            flags: VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT,
+            account_uid: 1000,
+            nonce: [2; NONCE_LEN],
+        };
+        assert!(verify_start_request(&mut ctx, &req_both).is_ok());
+        assert!(verify_require_lift(ctx.session));
+        assert_eq!(verify_account(ctx.session), Some(1000));
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(abort_capture(ctx.session));
+        worker_stopped(ctx.session, epoch);
+
+        // Without VERIFY_REQUIRE_LIFT, verify_require_lift() is false.
+        assert!(verify_start_request(&mut ctx, &default_req(3)).is_ok());
+        assert!(!verify_require_lift(ctx.session));
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(abort_capture(ctx.session));
+        worker_stopped(ctx.session, epoch);
+
+        // Non-zero account_uid without VERIFY_ACCOUNT is rejected.
+        let bad_uid = VerifyStart {
+            flags: VERIFY_REQUIRE_LIFT,
+            account_uid: 1000,
+            nonce: [4; NONCE_LEN],
+        };
+        assert_eq!(verify_start_request(&mut ctx, &bad_uid).err(), Some(EINVAL));
+
+        // Unknown flag bits are rejected.
+        let bad_flag = VerifyStart {
+            flags: VERIFY_REQUIRE_LIFT | 4,
+            account_uid: 0,
+            nonce: [5; NONCE_LEN],
+        };
+        assert_eq!(verify_start_request(&mut ctx, &bad_flag).err(), Some(EINVAL));
+
+        // VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT with u32::MAX uid is rejected.
+        let bad_max_uid = VerifyStart {
+            flags: VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT,
+            account_uid: u32::MAX,
+            nonce: [6; NONCE_LEN],
+        };
+        assert_eq!(verify_start_request(&mut ctx, &bad_max_uid).err(), Some(EINVAL));
+
+        // VERIFY_ACCOUNT | VERIFY_REQUIRE_LIFT when verify_account is disabled is rejected,
+        // while standalone VERIFY_REQUIRE_LIFT still works.
+        ctx.verify_account = false;
+        let info_no_acct = build_info(&ctx);
+        assert_ne!(info_no_acct.reserved[0] & INFO_VERIFY_REQUIRE_LIFT, 0);
+        assert_eq!(info_no_acct.reserved[0] & INFO_VERIFY_ACCOUNT, 0);
+        assert_eq!(verify_start_request(&mut ctx, &req_both).err(), Some(EINVAL));
+        assert!(verify_start_request(&mut ctx, &req_lift).is_ok());
     }
 }
 
